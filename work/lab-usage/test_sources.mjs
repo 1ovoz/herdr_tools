@@ -34,7 +34,7 @@ function start(props = {}) {
     notify() {}
   };
   const context = {
-    View:class {}, Date:Clock, console:{error: message => messages.push(message)}, div:element, svg:element, h_flex:element, v_flex:element,
+    View:class {}, Date:Clock, console:{error: message => messages.push(message)}, div:element, svg:element, image:element, h_flex:element, v_flex:element,
     appHome:() => "/app", checking:() => false, props:() => props, theme:() => ({}), machines:() => machines,
     shared:key => structuredClone(store.get(key)), setShared:(key,value) => store.set(key, structuredClone(value)),
     openOverlay: spec => overlays.push(structuredClone(spec)), closeOverlay() {},
@@ -77,28 +77,32 @@ const panel = start();
 await update(panel);
 assert.equal(calls.length, 1, "Same-machine providers share one collector");
 assert.equal(calls[0].host, config.machine);
-assert.deepEqual(calls[0].providers, ["codex", "claude"]);
+assert.deepEqual(calls[0].providers, ["codex", "claude", "antigravity"]);
 assert.equal(calls[0].isolated, true, "The token reader takes no modules from its working directory");
 if (staged) assert.equal(calls[0].command, config.python);
-calls[0].reply({at:now/1000,codex:{used:12},claude:{used:35,fable:{used:5}}});
+calls[0].reply({at:now/1000,codex:{used:12},claude:{used:35,fable:{used:5}},antigravity:{groups:{gemini:{five_hour:{used:32},weekly:{used:12}},claude_gpt:{five_hour:{used:68},weekly:{used:45}}}}});
 await update(panel);
 panel.click("weekly-claude");
 assert.deepEqual(overlays.at(-1).props,{details:true});
 const details = start(overlays.at(-1).props);
 await tick();
+assert.match(details.render(), /Gemini Models.*5H.*32%.*W.*12%.*Claude & GPT Models.*5H.*68%.*W.*45%/);
+assert.match(panel.render(), /5H.*32%.*W.*12%.*5H.*68%.*W.*45%/);
+panel.click("ag-claude_gpt");
 details.click("details-sources");
 assert.equal(overlays.at(-1).mod, mod);
 assert.equal(overlays.at(-1).kind, "popup");
 const sources = start(overlays.at(-1).props);
 await tick();
 assert.match(sources.render(),/Install default/);
+sources.click("source-antigravity-1");
 sources.click("source-codex-1"); // explicit local
 sources.click("source-claude-2"); // registered lab
 await update(panel);
 const split = calls.at(-1);
 assert.equal(calls.length, 2, "Changing one effective host only fetches the affected provider");
 assert.equal(split.host, staged ? "lab" : null);
-assert.deepEqual(split.providers, staged ? ["claude"] : ["codex"]);
+assert.deepEqual(split.providers, staged ? ["claude"] : ["codex","antigravity"]);
 assert.doesNotMatch(details.render(),staged ? /35% used/ : /12% used/, "Old host's reading must disappear immediately");
 split.reply({[split.providers[0]]:{used:41}});
 await update(panel);
@@ -119,7 +123,7 @@ panel.poll();
 await update(panel);
 const [local,lab] = calls.slice(-2);
 assert.equal(local.host,null); assert.equal(lab.host,"lab");
-assert.deepEqual(local.providers,["codex"]); assert.deepEqual(lab.providers,["claude"]);
+assert.deepEqual(local.providers,["codex","antigravity"]); assert.deepEqual(lab.providers,["claude"]);
 if (staged) { assert.equal(local.command,config.python); assert.equal(lab.command,"python3"); }
 local.reply({codex:{used:18}});
 await update(panel);
@@ -142,13 +146,13 @@ await update(panel);
 assert.match(details.render(), /Check usage host/);
 assert.match(details.render(), /Rate limited/);
 assert.match(details.render(), /67% used/);
-assert.match(details.render(), /Fable 9%/);
+assert.match(details.render(), /F .*9% used/);
 if (staged) assert.ok(logs.some(entry => entry[0] === "codex" && entry[1] === "collector_unreachable"));
 now += 900000;
 const beforeRetry = calls.length;
 panel.poll(); await update(panel);
 assert.equal(calls.length,beforeRetry+1);
-assert.deepEqual(calls.at(-1).providers,["codex"]);
+assert.deepEqual(calls.at(-1).providers,["codex","antigravity"]);
 calls.at(-1).reply({codex:{used:24}});
 await update(panel);
 sources.click("source-claude-0");
@@ -183,7 +187,7 @@ panel.poll();
 await update(panel);
 const batch = calls.at(-1);
 assert.equal(batch.host, null);
-assert.deepEqual(batch.providers, ["codex", "claude"]);
+assert.deepEqual(batch.providers, ["codex", "claude", "antigravity"]);
 batch.reply({codex:{error:"Rate limited",status:429,retry_after:1400},claude:{unexpected:true}});
 await update(panel);
 assert.match(details.render(), /Rate limited/);
@@ -195,8 +199,9 @@ details.click("details-refresh");
 await update(panel);
 await update(panel);
 assert.equal(calls.length, beforeManual + 1);
-assert.deepEqual(calls.at(-1).providers, ["claude"]);
-calls.at(-1).reply({claude:{used:7}});
+assert.deepEqual(calls.at(-1).providers, ["claude","antigravity"]);
+calls.at(-1).reply({claude:{used:7},antigravity:{error:"Install Antigravity CLI"}});
 await update(panel);
 assert.match(details.render(), /7% used/);
+assert.match(details.render(), /Install Antigravity CLI/);
 console.log("Usage Sources passed for " + mod);

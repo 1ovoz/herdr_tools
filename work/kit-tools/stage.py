@@ -199,7 +199,8 @@ usage_main = adapt(
       .then(result => { if (result.code !== 0) fallback(); }, fallback);'''),
 )
 write(usage / "main.js", usage_main)
-shutil.copy2(work / "lab-usage" / "codex.svg", usage / "codex.svg")
+for icon in ("codex.svg", "gemini.svg", "gemini-claude.svg"):
+    shutil.copy2(work / "lab-usage" / icon, usage / icon)
 collector = adapt(
     read(work / "lab-usage" / "collect.py"),
     ('Run on lab', 'Run on the configured usage host'),

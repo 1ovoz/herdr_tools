@@ -2,14 +2,20 @@
 
 Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
 
+## v1.9.3 · Antigravity 사용량
+
+하단바에서 Gemini와 Claude & GPT 각각의 **5시간(5H)·주간(W) 사용률**을 확인할 수 있습니다. Gemini 별과 Gemini·Claude 꽃게를 반씩 조합한 15px 아이콘을 누르면 상세 창이 열립니다. [실제 Usage 창](docs/screenshots/antigravity-usage.png)
+
+[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.3.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.3.zip) · [SHA-256](outputs/SHA256SUMS)
+
+설치 ZIP의 압축을 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행하세요. 기존 설치도 같은 방법으로 업데이트합니다.
+
+![Antigravity 두 그룹을 표시하는 Herdr 하단바](docs/screenshots/antigravity-status-bar.png)
+
 ## **v1.9.2** 변경 사항
 
 - **파일 전송** 중에는 업로드와 다운로드 창에서 전송량·퍼센트·진행 막대를 함께 볼 수 있습니다. [진행률 50% 화면](docs/screenshots/transfer-progress.png)
 - **HTML 미리보기**는 Microsoft Edge로 CSS와 이미지를 그립니다. 파일을 저장하거나 탭 크기를 바꾸면 화면을 갱신합니다. **Source**는 원문을 보여 주고 **Open in browser**는 링크나 폼을 사용할 때 문서를 브라우저에서 엽니다.
-
-[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.2.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.2.zip) · [SHA-256](outputs/SHA256SUMS)
-
-설치 ZIP의 압축을 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행하세요. 기존 설치도 같은 방법으로 업데이트합니다.
 
 ![Herdr 탭에서 CSS 색상과 별도 PNG 차트를 표시한 HTML 문서](docs/screenshots/html-browser-preview.png)
 
@@ -38,7 +44,7 @@ v1.9.0에서 HTML 파일(`.html`, `.htm`)을 더블클릭해 기본 서식으로
 - **Files** — 파일·폴더 생성, 드래그 이동, 업로드·다운로드. 폴더 우클릭 → **Download as ZIP…**으로 폴더 전체를 저장합니다.
 - **문서 뷰어** — PDF·HTML·Markdown·텍스트·PNG·JPEG를 탭에서 열고, PDF는 Ctrl+휠로 확대·축소합니다.
 - **분할 탭** — 창마다 파일 탭을 따로 관리하고, 같은 파일을 다시 열면 기존 탭으로 이동합니다.
-- **사용량** — 하단바에서 Codex·Claude 사용량을 확인하고, **Sources**에서 각각의 조회 머신을 선택합니다.
+- **사용량** — 하단바에서 Codex·Claude Code·Antigravity 사용량을 확인하고, **Sources**에서 각각의 조회 머신을 선택합니다.
 
 ![Files 상단 왼쪽의 세 아이콘과 오른쪽의 선택한 파일명, HTML 미리보기](docs/screenshots/html-preview.png)
 

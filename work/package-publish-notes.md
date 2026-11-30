@@ -25,3 +25,5 @@ Windows x64 v1.9.0 adds a two-row Files toolbar with icon actions and a selectio
 Windows x64 v1.9.1 adds replace and numbered-copy choices to file and folder ZIP downloads and closes the native Save As picker on cancellation. Increment the patch number for each subsequent release as requested.
 
 Windows x64 v1.9.2 shows transfer progress bars and renders local and remote HTML documents with Microsoft Edge.
+
+Windows x64 v1.9.3 adds separate five-hour and weekly usage meters for the two Antigravity quota groups.

@@ -1,6 +1,6 @@
-# Herdr Mod Kit · Windows x64 v1.9.2
+# Herdr Mod Kit · Windows x64 v1.9.3
 
-Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, PDF 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명은 v1.9.2이며, 기존 설치를 구분하는 내부 버전은 1.9.2입니다.
+Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, PDF 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명은 v1.9.3이며, 기존 설치를 구분하는 내부 버전은 1.9.3입니다.
 
 ## 새 Windows PC에 설치하기
 
@@ -14,7 +14,7 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 
 `py`가 없는 PC에서는 `python`을 사용합니다. Windows에 Codex·Claude Code를 직접 로그인해 사용하는 경우 `--usage-machine local`을 지정할 수 있습니다. 원격 조회는 해당 머신의 `python3` 및 두 CLI의 구독 로그인 파일이 필요합니다. Fable은 계정에서 별도 한도를 제공하는 경우에 표시됩니다. 로그인 파일이나 원격 연결 정보는 ZIP에 들어 있지 않습니다.
 
-업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.2`이 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex와 Claude Code가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다.
+업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.3`이 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다.
 
 ## 기능
 
@@ -32,7 +32,7 @@ PNG·JPEG와 Markdown 파일도 문서 탭에서 열립니다. 사진은 창에 
 
 | 기능 | 동작 | 코드 | 로그 |
 | --- | --- | --- | --- |
-| `usage` | 오른쪽에 Codex 막대와 Claude `W`·`F` 두 줄, 사용률과 초기화까지 남은 시간 표시 | `mods/herdr-kit-usage/` | `usage.jsonl` |
+| `usage` | Codex와 Claude Code 사용률, Antigravity의 Gemini 및 Claude & GPT 그룹별 5H·W 사용률 | `mods/herdr-kit-usage/` | `usage.jsonl` |
 | `transfer` | Files에 파일 드롭, 폴더 간 드래그 이동, 우클릭 다운로드·다운로드 후 열기, 전송 시 덮어쓰기 확인, 전송 취소와 이어 보내기 | `mods/herdr-kit-files/` | `transfer.jsonl` |
 | `pdf` | 파일 링크를 `Ctrl+클릭`해 PDF·텍스트 탭 열기, PDF·Files 항목을 좌우로 드래그해 분할, Ctrl+휠 확대·축소, 고해상도 렌더링, 연속 세로 스크롤, 파일 자동 갱신, 텍스트 선택 | `mods/herdr-kit-pdf/`, `mods/herdr-kit-tabs/`, `mods/herdr-kit-links/` | `pdf.jsonl` |
 | `tabs` | 상단 Layout으로 좌우·상하 분할과 한 창 확대·복원, 분할 창 제목을 탭 줄에 드롭해 새 탭으로 이동, `Ctrl+W`로 현재 탭 닫기 | `mods/herdr-kit-pane/` | `tabs.jsonl` |

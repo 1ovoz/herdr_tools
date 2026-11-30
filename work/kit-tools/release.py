@@ -14,11 +14,11 @@ parser.add_argument('--out-dir',type=Path,default=workspace/'outputs')
 outputs=parser.parse_args().out_dir
 outputs.mkdir(parents=True,exist_ok=True)
 root_files=['kit.py','Install-Windows.cmd','Diagnose-Windows.cmd','README.md','AGENT_INSTALL.md',
-            'licenses/Herdr-Apache-2.0.txt','common/actions.js','common/document-drag.js',
+            'licenses/Herdr-Apache-2.0.txt','licenses/LobeHub-MIT.txt','common/actions.js','common/document-drag.js',
             'common/document-flow.js','common/bridge.py','common/file_host.py','common/html_preview.py','common/kit_log.py','common/default-windows-keys.json']
 manifests={
     'herdr-kit-version': ['mod.json','main.js'],
-    'herdr-kit-usage': ['mod.json','main.js','collect.py','codex.svg'],
+    'herdr-kit-usage': ['mod.json','main.js','collect.py','codex.svg','gemini.svg','gemini-claude.svg'],
     'herdr-kit-files': ['mod.json','main.js', 'file-plus.svg', 'folder-plus.svg', 'refresh.svg'],
     'herdr-kit-pdf': ['mod.json','main.js','pdf-geometry.js'],
     'herdr-kit-tabs': ['mod.json','main.js'],

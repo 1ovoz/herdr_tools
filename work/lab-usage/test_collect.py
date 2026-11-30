@@ -9,6 +9,16 @@ from unittest.mock import patch
 import collect
 
 class Limits(unittest.TestCase):
+    def test_antigravity_reads_each_group_and_window_independently(self):
+        report = ("Claude and GPT models\tWeekly Limit Remaining\t25%\t1970-01-01T00:00:00Z\n"
+                  "Gemini Models\tFive Hour Limit Remaining\t87.25%\t2030-01-01T00:00:00Z\n"
+                  "Gemini Models\tWeekly Limit Remaining\t100%\tbad\n"
+                  "Claude and GPT models\tFive Hour Limit Remaining\t103%\tbad\n")
+        groups = collect.antigravity_windows(report)
+        self.assertEqual(groups, {
+            'gemini': {'five_hour': {'used': 12.75, 'reset': 1893456000},
+                       'weekly': {'used': 0, 'reset': None}},
+            'claude_gpt': {'weekly': {'used': 75, 'reset': None}}})
     def test_credentials_use_verified_tls_and_redirects_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CODEX_HOME':directory}):
             (Path(directory)/'auth.json').write_text(json.dumps({'tokens':{'access_token':'fixture'}}))

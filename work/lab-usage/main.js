@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, machines, exec, appHome, readTextFile, checking, openOverlay, closeOverlay, props, shared, setShared } from "herdr";
 
@@ -11,8 +11,8 @@ function remaining(reset) {
 }
 
 const MOD = "lab-weekly-usage";
-const PROVIDERS = ["codex", "claude"];
-const LABELS = {codex:"Codex", claude:"Claude Code"};
+const PROVIDERS = ["codex", "claude", "antigravity"];
+const LABELS = {codex:"Codex", claude:"Claude Code", antigravity:"Antigravity"};
 const REFRESH = MOD + ".refresh";
 
 async function readConfig() {
@@ -58,6 +58,15 @@ const CODEX_COLOR = "#72ADFA";
 const CLAUDE_COLOR = "#F0A477";
 const FABLE_COLOR = "#C6A4F5";
 
+const AG_GROUPS = [
+  {key:"gemini", label:"Gemini Models", icon:"gemini.svg", color:"#8DD7BF"},
+  {key:"claude_gpt", label:"Claude & GPT Models", icon:"gemini-claude.svg", color:"#BDACFB"}
+];
+
+function agIcon(group) {
+  return image(`mods/${MOD}/${group.icon}`).size(15).flex_none();
+}
+
 function usagePercent(item) {
   return Number.isFinite(item?.used) ? Math.max(0, Math.min(100, item.used)) : null;
 }
@@ -74,11 +83,18 @@ function usageRow(t, label, item, color, compact = false) {
   const size = compact ? 10.1 : 11.5;
   const height = compact ? 11 : 16;
   const reset = percent !== null ? remaining(item.reset) : item?.status === 429 ? `Retry ${remaining(item.next)}` : item?.error || "—";
-  return h_flex().h(height).gap(7).items_center().text_size(size).text_color(t.muted)
-    .when(Boolean(label), row => row.child(div().w(12).flex_none().text_center().font_semibold().text_color(color).child(label)))
-    .child(meter(t,item,color,compact?81:90,compact?4:6))
-    .child(div().w(32).flex_none().text_right().text_color(t.foreground).child(percent===null ? "—" : `${percent}%`))
-    .child(div().max_w(68).flex_none().truncate().child(reset));
+  return h_flex().tooltip(reset).h(height).gap(compact ? 2 : 7).items_center().text_size(size).text_color(t.muted)
+    .when(Boolean(label), row => row.child(div().w(compact ? 14 : 18).flex_none().text_center().font_semibold().text_color(color).child(label)))
+    .child(meter(t,item,color,compact?24:145,compact?4:6))
+    .child(div().w(compact ? 33 : 76).flex_none().text_right().text_color(t.foreground).child(percent===null ? "—" : `${percent}%${compact ? "" : " used"}`))
+    .when(!compact, row => row.child(div().max_w(115).flex_none().truncate().child(reset)));
+}
+
+function agRows(t, group, item, compact) {
+  const limits = item?.groups?.[group.key];
+  return v_flex().gap(compact ? 2 : 4)
+    .child(usageRow(t,"5H",limits?.five_hour,group.color,compact))
+    .child(usageRow(t,"W",limits?.weekly,group.color,compact));
 }
 
 export default class LabUsage extends View {
@@ -138,7 +154,7 @@ export default class LabUsage extends View {
           const last = cached(provider, host);
           if (last.flight?.id !== id) continue;
           const entry = result?.[provider];
-          const item = Number.isFinite(entry?.used) || typeof entry?.error === "string"
+          const item = (provider === "antigravity" && AG_GROUPS.some(g => entry?.groups?.[g.key])) || Number.isFinite(entry?.used) || typeof entry?.error === "string"
             ? entry : {error:"Check usage host", code:"collector_unreachable"};
           this.logResult(host, provider, item.code || (item.error ? "usage_unavailable" : "ok"));
           setShared(cacheKey(provider, host), {item:reading(provider, item, last.item, Date.now() / 1000)});
@@ -212,22 +228,33 @@ export default class LabUsage extends View {
     if (props()?.sources) return this.config ? this.sources(t) : div().p(16).child(loading);
     const requestRefresh = () => setShared(REFRESH, String(Date.now()) + "-" + Math.random());
     if (props()?.details) {
-      return v_flex().p(16).gap(12).bg(t.popover).text_color(t.foreground).text_size(13)
+      return v_flex().size_full().id("usage-details").overflow_y_scroll().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
         .child(div().font_semibold().child("Usage"))
         .children(PROVIDERS.map(provider => {
           const item = data[provider], reset = item?.reset;
           const label = this.config ? `${LABELS[provider]} · ${hostLabel(hosts[provider])}` : LABELS[provider];
+          if (provider === "antigravity") {
+            return v_flex().gap(5)
+              .child(div().font_semibold().child(label + " · Used"))
+              .when(!item || item.error, el => el.child(div().text_color(t.muted).child(item?.error || loading)))
+              .children(AG_GROUPS.map(group => v_flex().gap(3)
+                .child(h_flex().gap(6).items_center().child(agIcon(group))
+                  .child(div().font_semibold().text_color(group.color).child(group.label)))
+                .child(agRows(t,group,item,false))));
+          }
           return v_flex().gap(4)
             .child(div().font_semibold().text_color(provider === "codex" ? CODEX_COLOR : CLAUDE_COLOR).child(label))
-            .child(div().child(!item ? loading : Number.isFinite(item.used) ? `${usagePercent(item)}% used · ${remaining(reset)}` : item.error))
+            .when(Number.isFinite(item?.used), el => el.child(usageRow(t,"W",item,provider === "codex" ? CODEX_COLOR : CLAUDE_COLOR)))
+            .when(!Number.isFinite(item?.used), el => el.child(div().child(item?.error || loading)))
             .when(item?.status===429, el=>el.child(div().text_color(t.muted).child(`Rate limited · retry ${remaining(item.next)}`)))
             .when(item?.code === "collector_unreachable" && Number.isFinite(item.used),
               el => el.child(div().text_color(t.muted).child(item.error + " · showing last reading")))
-            .when(provider === "claude" && Number.isFinite(item?.used), el => el.child(div().text_color(FABLE_COLOR).child(item.fable ? `Fable ${usagePercent(item.fable)}% · ${remaining(item.fable.reset)}` : "Fable: unavailable")))
+            .when(provider === "claude" && Number.isFinite(item?.used) && !item.fable, el => el.child(div().text_color(t.muted).child("Fable: unavailable")))
+            .when(provider === "claude" && Number.isFinite(item?.fable?.used), el => el.child(usageRow(t,"F",item.fable,FABLE_COLOR)))
             .when(Number.isFinite(reset), el => el.child(div().text_color(t.muted).child(`Reset: ${new Date(reset * 1000).toLocaleString()}`)))
             .when(Number.isFinite(item?.at), el => el.child(div().text_color(t.dim).text_size(11).child(`Updated: ${new Date(item.at * 1000).toLocaleString()}`)));
         }))
-        .child(div().text_color(t.dim).child("Codex every 2 min · Claude at least 5 min apart"))
+        .child(div().text_color(t.dim).child("Codex & Antigravity every 2 min · Claude Code at least 5 min apart"))
         .child(h_flex().gap(20)
           .child(div().id("details-refresh").cursor_pointer().on_click(requestRefresh).child(busy ? "Loading…" : "Refresh"))
           .child(div().id("details-sources").cursor_pointer().on_click(() => {
@@ -236,12 +263,12 @@ export default class LabUsage extends View {
           }).child("Sources"))
           .child(div().id("details-close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child("Close")));
     }
-    const showDetails = () => openOverlay({ mod: MOD, props: { details: true }, kind: "popup", width: 510, height: 375 });
-    return h_flex().size_full().min_w(0).px(8).gap(8).items_center().justify_end().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
+    const showDetails = () => openOverlay({ mod: MOD, props: { details: true }, kind: "popup", width: 510, height: 515 });
+    return h_flex().size_full().min_w(0).px(4).gap(4).items_center().justify_end().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
       .child(h_flex().id("weekly-codex").gap(5).items_center().cursor_pointer().text_color(CODEX_COLOR)
         .tooltip("Codex usage details").on_click(showDetails)
         .child(svg("mods/lab-weekly-usage/codex.svg").size(15).flex_none())
-        .child(usageRow(t,null,data?.codex,CODEX_COLOR)))
+        .child(usageRow(t,null,data?.codex,CODEX_COLOR,true)))
       .child(div().w(1).h(16).flex_none().bg(t.border))
       .child(h_flex().id("weekly-claude").gap(5).items_center().cursor_pointer().text_color(CLAUDE_COLOR)
         .tooltip("Claude and Fable usage details").on_click(showDetails)
@@ -249,6 +276,9 @@ export default class LabUsage extends View {
         .child(v_flex().gap(2)
           .child(usageRow(t,"W",data?.claude,CLAUDE_COLOR,true))
           .child(usageRow(t,"F",data?.claude?.fable,FABLE_COLOR,true))))
+      .children(AG_GROUPS.map(group => h_flex().id("ag-" + group.key).gap(4).items_center().cursor_pointer()
+        .tooltip("Antigravity · " + group.label).on_click(showDetails)
+        .child(agIcon(group)).child(agRows(t,group,data.antigravity,true))))
       .child(div().id("lab-refresh").cursor_pointer().tooltip("Refresh usage").on_click(requestRefresh).child(busy ? "…" : "↻"));
   }
 }
