@@ -2,10 +2,10 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, machines, exec, appHome, readTextFile, checking, openOverlay, closeOverlay, props, shared, setShared } from "herdr";
 
-function remaining(reset) {
-  if (!Number.isFinite(reset)) return "Reset unavailable";
+function remaining(reset, compact = false) {
+  if (!Number.isFinite(reset) || reset <= 0) return compact ? "—" : "Reset unavailable";
   const minutes = Math.ceil((reset * 1000 - Date.now()) / 60000);
-  if (minutes <= 0) return "Reset pending";
+  if (minutes <= 0) return compact ? "Due" : "Reset pending";
   if (minutes >= 1440) return `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h`;
   return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
 }
@@ -83,11 +83,14 @@ function usageRow(t, label, item, color, compact = false) {
   const size = compact ? 10.1 : 11.5;
   const height = compact ? 11 : 16;
   const reset = percent !== null ? remaining(item.reset) : item?.status === 429 ? `Retry ${remaining(item.next)}` : item?.error || "—";
-  return h_flex().tooltip(reset).h(height).gap(compact ? 2 : 7).items_center().text_size(size).text_color(t.muted)
+  const tooltip = percent !== null && Number.isFinite(item.reset) && item.reset > Date.now() / 1000 ? `Resets in ${reset}` : reset;
+  return h_flex().tooltip(tooltip).h(height).gap(compact ? 2 : 7).items_center().text_size(size).text_color(t.muted)
     .when(Boolean(label), row => row.child(div().w(compact ? 14 : 18).flex_none().text_center().font_semibold().text_color(color).child(label)))
     .child(meter(t,item,color,compact?24:145,compact?4:6))
     .child(div().w(compact ? 33 : 76).flex_none().text_right().text_color(t.foreground).child(percent===null ? "—" : `${percent}%${compact ? "" : " used"}`))
-    .when(!compact, row => row.child(div().max_w(115).flex_none().truncate().child(reset)));
+    .child(compact
+      ? div().w(44).pl(3).flex_none().truncate().child(remaining(item?.reset, true))
+      : div().max_w(115).flex_none().truncate().child(reset));
 }
 
 function agRows(t, group, item, compact) {

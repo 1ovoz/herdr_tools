@@ -13,6 +13,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('previous',type=Path)
     parser.add_argument('current',type=Path)
+    parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with updated Usage code')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='herdr-upgrade-') as tmp:
         root=Path(tmp)
@@ -41,7 +42,14 @@ def main():
         old=json.loads(state.read_text(encoding='utf8'))
         run('current','install')
         new=json.loads(state.read_text(encoding='utf8'))
-        assert old['version']!=new['version']
+        if args.same_version:
+            assert old['version'] == new['version']
+            usage = Path('mods/herdr-kit-usage/main.js')
+            current = (root/'current'/'Herdr-Mod-Kit'/usage).read_bytes()
+            assert (root/'previous'/'Herdr-Mod-Kit'/usage).read_bytes() != current
+            assert (profile/usage).read_bytes() == current
+        else:
+            assert old['version'] != new['version']
         assert new['features']==old['features'] and new['usage_machine']=='previous-machine'
         assert (profile/'mods'/'herdr-kit-version'/'main.js').is_file()
         kit_layout=json.loads((profile/'layouts'/'herdr-mod-kit.json').read_text(encoding='utf8'))

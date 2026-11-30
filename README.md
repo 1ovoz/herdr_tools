@@ -4,7 +4,7 @@ Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시�
 
 ## v1.9.3 · Antigravity 사용량
 
-하단바에서 Gemini와 Claude & GPT 각각의 **5시간(5H)·주간(W) 사용률**을 확인할 수 있습니다. Gemini 별과 Gemini·Claude 꽃게를 반씩 조합한 15px 아이콘을 누르면 상세 창이 열립니다. [실제 Usage 창](docs/screenshots/antigravity-usage.png)
+하단바에서 Gemini와 Claude & GPT 각각의 **5시간(5H)·주간(W) 사용률과 초기화까지 남은 시간**을 확인할 수 있습니다. Gemini 별과 Gemini·Claude 꽃게를 반씩 조합한 15px 아이콘을 누르면 상세 창이 열립니다. [실제 Usage 창](docs/screenshots/antigravity-usage.png)
 
 [Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.3.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.3.zip) · [SHA-256](outputs/SHA256SUMS)
 

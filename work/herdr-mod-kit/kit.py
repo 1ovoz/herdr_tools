@@ -158,7 +158,7 @@ def make_layout(base, features):
         status['size']={'weight':1}
         children=[status]
         if 'usage' in selected:
-            children.append({'id':'herdr-kit-usage','type':'block','size':{'px':510},'min':400,'content':{'mod':MODS['usage']}})
+            children.append({'id':'herdr-kit-usage','type':'block','size':{'px':600},'min':590,'content':{'mod':MODS['usage']}})
         children.append({'id':VERSION_MOD,'type':'block','size':{'px':70},
                          'content':{'mod':VERSION_MOD,'props':{'version':VERSION}}})
         parent['children'][index]={'id':'herdr-kit-status','type':'row','size':height,'resizable':False,'children':children}
