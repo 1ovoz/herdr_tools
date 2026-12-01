@@ -1,0 +1,209 @@
+import { div } from "gpui-kit";
+import { h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
+import { shared, setShared, settings, appHome, notify } from "herdr";
+import { jobId } from "./actions.js";
+
+const BLUE="#087ffa", CARD="#292b30", INK="#f3f5f7";
+export const NOTE_HEIGHT=116;
+
+function documentKey({source,on}) {
+  const path=/^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(source) ? source.replace(/\\/g,"/").toLowerCase() : source;
+  return "personal-files.notes."+JSON.stringify([on ?? null,path]);
+}
+
+function localPoint(event) {
+  const scale=Number(settings().zoom)||1;
+  return {x:event.local_position.x/scale,y:event.local_position.y/scale};
+}
+
+function atPoint(point,box) {
+  return point.x>=box.left && point.x<=box.left+box.width &&
+    point.y>=box.top && point.y<=box.top+box.height;
+}
+
+function rectAt(start,end,box) {
+  const clamp=n=>Math.min(1,Math.max(0,n));
+  const x1=clamp((start.x-box.left)/box.width), y1=clamp((start.y-box.top)/box.height);
+  const x2=clamp((end.x-box.left)/box.width), y2=clamp((end.y-box.top)/box.height);
+  const unit=n=>Math.round(n*1000000)/1000000;
+  return {x:unit(Math.min(x1,x2)),y:unit(Math.min(y1,y2)),w:unit(Math.abs(x2-x1)),h:unit(Math.abs(y2-y1))};
+}
+
+function displayRect(rect,box) {
+  return {left:box.left+rect.x*box.width,top:box.top+rect.y*box.height,
+    width:rect.w*box.width,height:rect.h*box.height};
+}
+
+function quoteIn(rect,chars=[]) {
+  const lines=[];
+  let line="";
+  for (const {r,t} of chars) {
+    if (/\r|\n/.test(t)) { if (line.trim()) lines.push(line.trim()); line=""; continue; }
+    if (!r) { if (line && !line.endsWith(" ") && /\s/.test(t)) line+=" "; continue; }
+    const x=(r[0]+r[2])/2,y=(r[1]+r[3])/2;
+    if (x>=rect.x && x<=rect.x+rect.w && y>=rect.y && y<=rect.y+rect.h) line+=t;
+  }
+  if (line.trim()) lines.push(line.trim());
+  return lines.join("\n").slice(0,1200);
+}
+
+function numberDot(number) {
+  return h_flex().min_w(22).h(22).px(4).items_center().justify_center().rounded_full()
+    .border_1().border_color("#ffffff").bg(BLUE).text_color("#ffffff").font_semibold().text_size(11).child(String(number));
+}
+
+function action(id,label,click,primary=false,disabled=false) {
+  return h_flex().id(id).h(25).px(9).rounded(12).items_center().justify_center().cursor_pointer()
+    .bg(primary?(disabled?"#525861":BLUE):CARD).text_color(disabled?"#b6bcc4":INK).text_size(12)
+    .hover(e=>e.bg(disabled?"#525861":primary?"#1f8cff":"#42464e"))
+    .on_click((_e,cx)=>{cx.stop_propagation();if (!disabled) click(cx);}).child(label);
+}
+
+export class DocumentAnnotations {
+  constructor(doc,onClose) {
+    this.onClose=onClose;
+    this.doc=doc;
+    this.storage=documentKey(doc);
+  }
+  all() { return shared(this.storage) || []; }
+  nextNumber() { return this.all().reduce((n,note)=>Math.max(n,note.number),0)+1; }
+
+  down(event,boxes,cx) {
+    cx.stop_propagation();
+    if (this.draft || !event.local_position) return;
+    const start=localPoint(event),box=boxes.find(b=>atPoint(start,b));
+    this.drag=box ? {page:box.key,start,end:start} : null;
+    cx.notify();
+  }
+  move(event,cx) {
+    if (!this.drag || !event.local_position) return;
+    this.drag.end=localPoint(event);
+    cx.notify();
+  }
+  up(event,boxes,cx) {
+    cx.stop_propagation();
+    const drag=this.drag;
+    this.drag=null;
+    if (!drag || !event.local_position) {cx.notify();return;}
+    const box=boxes.find(b=>b.key===drag.page);
+    if (!box) {cx.notify();return;}
+    const end=localPoint(event),rect=rectAt(drag.start,end,box);
+    const existing=[...this.all()].reverse().find(n=>n.page===box.key && atPoint(end,displayRect(n.rect,box)));
+    if (rect.w*box.width>=4 && rect.h*box.height>=4) {
+      const note={id:jobId(),number:this.nextNumber(),page:box.key,rect,text:"",quote:quoteIn(rect,box.chars)};
+      if (box.image) {
+        const r=displayRect(rect,box),sx=box.image.scale;
+        note.snapshot={path:box.image.path,pixels:[r.left,r.top,r.width,r.height].map((v,i)=>
+          Math.round((v-(i===0?box.image.left:i===1?box.image.top:0))/sx))};
+      }
+      this.edit(note,false,cx);
+    } else if (existing) this.edit(existing,true,cx);
+    else cx.notify();
+  }
+  edit(note,saved,cx) {
+    if (!this.input) {
+      this.input=TextareaState.new({rows:2,placeholder:"변경 사항을 설명하거나 질문하세요…"});
+      this.input.set_soft_wrap(true);
+      this.input.on("change",(_e,task)=>task.notify());
+    }
+    this.more=false;
+    this.input.set_value(note.text);
+    this.draft={...note,saved};
+    cx.notify();
+    // The retained textarea must be mounted before GPUI can focus its IME.
+    cx.timer.after(30,()=>{if (this.draft?.id===note.id) this.input.focus();});
+  }
+  save(cx) {
+    const text=this.input?.value().trim();
+    if (!text || !this.draft) return;
+    const {saved,...note}=this.draft;
+    const all=this.all();
+    const updated={...note,text};
+    if (!saved) updated.number=this.nextNumber();
+    setShared(this.storage,saved?all.map(n=>n.id===note.id?updated:n):[...all,updated]);
+    this.cancel(cx);
+  }
+  cancel(cx) {
+    const wasEditing=Boolean(this.draft);
+    this.draft=null;
+    this.drag=null;
+    if (wasEditing) this.onClose?.(cx);
+    cx.notify();
+  }
+  remove(cx) {
+    const id=this.draft?.id;
+    if (id) setShared(this.storage,this.all().filter(n=>n.id!==id));
+    this.cancel(cx);
+  }
+  copy(list,cx) {
+    if (!list.length) return;
+    const pct=v=>Number((v*100).toFixed(2))+"%";
+    const lines=["문서 수정 요청",this.doc.source,"머신: "+(this.doc.on ?? "local")];
+    for (const n of list) {
+      const page=typeof n.page==="number"?(n.page+1)+"쪽":n.page;
+      const {x,y,w,h}=n.rect;
+      lines.push("",`#${n.number} · ${page}`,`영역 (왼쪽, 위, 너비, 높이): ${[x,y,w,h].map(pct).join(", ")}`);
+      if (n.quote) lines.push("선택한 문구: "+n.quote);
+      if (n.snapshot) lines.push("임시 미리보기 이미지 (캐시 정리 시 만료): "+appHome()+"/"+n.snapshot.path,
+        "이미지 영역 (왼쪽, 위, 너비, 높이 · px): "+n.snapshot.pixels.join(", "));
+      lines.push("요청: "+n.text);
+    }
+    cx.write_to_clipboard(lines.join("\n"));
+    notify({title:"주석 "+list.length+"개 복사됨",body:"CLI 입력창에 붙여넣으세요."});
+  }
+  mark(note,box,selected) {
+    const r=displayRect(note.rect,box);
+    return div().absolute().left(r.left).top(r.top).w(r.width).h(r.height).border(1.5).border_dashed()
+      .border_color(selected?BLUE:"#4b9fff").bg(selected?"#458fff24":"#458fff15")
+      .child(div().absolute().top(-10).right(-9).child(numberDot(note.number)));
+  }
+  surface(boxes,width,height,afterEdit) {
+    const all=this.all(), marks=[];
+    for (const box of boxes) {
+      for (const n of all) if (n.page===box.key && n.id!==this.draft?.id) marks.push(this.mark(n,box,false));
+      if (this.draft?.page===box.key) marks.push(this.mark(this.draft,box,true));
+      if (this.drag?.page===box.key) {
+        const rect=rectAt(this.drag.start,this.drag.end,box);
+        marks.push(this.mark({rect,number:this.nextNumber()},box,true));
+      }
+    }
+    return div().id("annotation-surface").absolute().left(0).top(0).w(width).h(height).cursor_crosshair().children(marks)
+      .on_mouse_down("left",(e,cx)=>this.down(e,boxes,cx))
+      .on_mouse_move((e,cx)=>this.move(e,cx))
+      .on_mouse_up("left",(e,cx)=>{
+        const previous=this.draft;
+        this.up(e,boxes,cx);
+        if (!previous && this.draft) afterEdit?.(cx);
+      }).on_hover((inside,cx)=>{if (!inside && this.drag) {this.drag=null;cx.notify();}});
+  }
+  cardBox(boxes,width) {
+    const page=this.draft && boxes.find(b=>b.key===this.draft.page);
+    if (!page) return null;
+    const r=displayRect(this.draft.rect,page),w=Math.min(328,Math.max(1,width-8));
+    const text=this.input.value();
+    const long=text.includes("\n") || Array.from(text).length>Math.max(14,(w-110)/11);
+    return {left:Math.max(4,Math.min(width-w-4,r.left)),top:r.top+r.height+8,width:w,
+      height:(long?68:44)+(this.more?31:0)};
+  }
+  card(box) {
+    const n=this.draft, text=this.input.value(), empty=!text.trim();
+    const icon=(id,glyph,label,click,primary=false)=>h_flex().id(id).size(28).flex_none().rounded_full()
+      .items_center().justify_center().text_size(17).font_semibold().cursor_pointer().tooltip(label)
+      .bg(primary?(empty?"#55585d":BLUE):CARD).text_color(primary?"#ffffff":"#d0d3d7")
+      .hover(el=>el.bg(primary && !empty?"#247fdd":"#44474c"))
+      .on_click((_e,cx)=>{cx.stop_propagation();if(!primary || !empty)click(cx);}).child(glyph);
+    const row=h_flex().w_full().flex_1().min_h(0).items_center().gap(2)
+      .child(Textarea.new(this.input).flex_1().min_w(0).h(box.height-(this.more?31:0)-12)
+        .px(6).py(5).bg(CARD).text_color(INK).text_size(13))
+      .when(n.saved,el=>el.child(icon("annotation-more","⋯","주석 옵션",cx=>{this.more=!this.more;cx.notify();})))
+      .child(icon("annotation-cancel","×","취소",cx=>this.cancel(cx)))
+      .child(icon("annotation-save","✓","저장",cx=>this.save(cx),true));
+    return v_flex().id("annotation-editor").absolute().left(box.left).top(box.top).w(box.width).h(box.height)
+      .px(7).py(5).rounded(22).shadow_lg().border_1().border_color("#46484d").bg(CARD).text_color(INK)
+      .on_mouse_down("left",(_e,cx)=>cx.stop_propagation()).on_mouse_up("left",(_e,cx)=>cx.stop_propagation())
+      .child(row)
+      .when(this.more,el=>el.child(h_flex().h(31).justify_end().items_center().gap(4)
+        .child(action("annotation-copy-one","복사",cx=>this.copy([{...n,text:this.input.value()}],cx)))
+        .child(action("annotation-delete","삭제",cx=>this.remove(cx)))));
+  }
+}

@@ -1,10 +1,13 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
-import { theme, settings, props, checking, focused, panes, run, notify, openOverlay } from "herdr";
+import { theme, settings, props, checking, focused, panes, run, notify, openOverlay, window as appWindow } from "herdr";
 import { bridge, jobId } from "./actions.js";
 import { hitChar, selectedText, selectionRects } from "./pdf-geometry.js";
 import { pageFlow, visiblePages, pageAt, restorePosition } from "./document-flow.js";
 import { attachGroup, choosePage, closePage, groupState, groupPaneFor, saveDocumentPosition } from "./document-drag.js";
+
+import { DocumentAnnotations, NOTE_HEIGHT } from "./document-annotations.js";
+import { DocumentPlay } from "./document-play.js";
 
 const modes = { ts:"js", tsx:"js", jsx:"js", ps1:"powershell", yml:"yaml", jsonc:"json", md:"markdown", htm:"html" };
 const POLL_MS = 2000;
@@ -65,6 +68,7 @@ export class DocumentView extends View {
     for (const [id,view] of this.openViews) {
       if (!group?.docs.some(doc=>doc.id===id)) {
         this.openViews.delete(id);
+        view.set_props({closing:true});
         view.release();
       }
     }
@@ -80,9 +84,14 @@ export class DocumentView extends View {
     if (this.openViews.size>4) {
       const [oldest,view]=this.openViews.entries().next().value;
       this.openViews.delete(oldest);
+      view.set_props({closing:true});
       view.release();
     }
     cx.notify();
+  }
+
+  close() {
+    for (const view of this.openViews?.values() || []) view.set_props({closing:true});
   }
 
   renderDocument(cx) {
@@ -128,6 +137,7 @@ export class DocumentView extends View {
     this.viewerTab = p.tab;
     this.isPicture=/\.(?:png|jpe?g)$/i.test(p.source || "");
     this.isHtml=/\.html?$/i.test(p.source || "");
+    if (this.isHtml) this.htmlNoteScroll=ScrollHandle.new();
     this.width = 850;
     this.height = 720;
     this.zoom = p.position?.zoom ?? 1;
@@ -174,6 +184,10 @@ export class DocumentView extends View {
           const unchanged=revision===this.revision;
           // The browser can still display a file when its source cannot be read as text.
           if (this.isHtml && !unchanged) {
+            if (this.revision && this.playing) {
+              this.play.close();
+              if (!this.showSource && !this.notes?.draft) this.play.open(this.htmlViewport(),task);
+            }
             this.revision=revision;
             this.queueHtmlPreview(task);
           }
@@ -247,7 +261,7 @@ export class DocumentView extends View {
 
   queueHtmlPreview(cx) {
     const viewport=this.htmlViewport();
-    if (!viewport || this.showSource || this.htmlCapturing) return;
+    if (!viewport || this.showSource || this.playing || this.htmlCapturing) return;
     const {width,height,key}=viewport;
     if (key===this.htmlTimerKey) return;
     this.htmlTimer?.cancel();
@@ -258,7 +272,7 @@ export class DocumentView extends View {
     this.htmlTimer=cx.timer.after(220,tick=>{
       this.htmlTimerKey=null;
       this.htmlTimer=null;
-      if (this.showSource || !this.isShown() || this.htmlViewport()?.key!==key) return;
+      if (this.showSource || this.playing || !this.isShown() || this.htmlViewport()?.key!==key) return;
       this.htmlAttemptKey=key;
       this.htmlCapturing=true;
       tick.spawn(async task=>{
@@ -295,28 +309,147 @@ export class DocumentView extends View {
     });
   }
 
+  toggleNotes(cx) {
+    this.annotating=!this.annotating;
+    this.selecting=false;
+    this.selection=null;
+    if (this.annotating) {
+      this.notes ||= new DocumentAnnotations(this.document,task=>{
+        this.docFocus?.focus();
+        if (this.document.mode==="pdf" && this.scroll.y>this.flow().maxY)
+          this.moveTo(this.scroll.x,this.flow().maxY,task);
+      });
+      this.pausedFrame=this.playing?this.play.frame:null;
+    } else this.notes.cancel(cx);
+    cx.notify();
+  }
+
+  togglePlay(cx) {
+    if (this.annotating) {
+      this.annotating=false;
+      this.notes.cancel(cx);
+    } else if (this.playing) {
+      this.playing=false;
+      this.play.close();
+      this.queueHtmlPreview(cx);
+      cx.notify();
+      return;
+    }
+    this.playing=true;
+    if (!this.play) {
+      this.play=new DocumentPlay(q=>this.request("html-play",q),(frame,op)=>{
+        if (this.annotating && !this.notes?.draft && (!this.pausedFrame || op==="scroll" || op==="resize"))
+          this.pausedFrame=frame;
+      });
+      cx.timer.every(1200,tick=>{
+        if (this.playing && !this.annotating && !this.showSource && this.isShown() && appWindow()?.visible && appWindow()?.active && this.play.session)
+          this.play.push({op:"frame"},tick);
+      });
+    }
+    if (this.play.error) this.play.close();
+    this.play.open(this.htmlViewport(),cx);
+    this.docFocus?.focus();
+    cx.notify();
+  }
+
+  sendPlayKey(event,cx) {
+    if (!this.play?.session || this.annotating || this.showSource) return;
+    const key=event.key?.toLowerCase(),mods=event.modifiers || {};
+    if (mods.control || mods.platform || mods.alt) {
+      if ((mods.control || mods.platform) && key==="v") {
+        const text=cx.read_from_clipboard();
+        if (text) this.play.push({op:"text",text:text.slice(0,2048)},cx);
+        cx.stop_propagation();
+      }
+      return;
+    }
+    const keyNames={enter:"Enter",return:"Enter",tab:"Tab",escape:"Escape",backspace:"Backspace",delete:"Delete",
+      up:"ArrowUp",down:"ArrowDown",left:"ArrowLeft",right:"ArrowRight",pageup:"PageUp",pagedown:"PageDown",home:"Home",end:"End",space:"Space"};
+    if (keyNames[key]) this.play.push({op:"key",key:keyNames[key],shift:Boolean(mods.shift)},cx);
+    else if (event.key_char) this.play.push({op:"text",text:event.key_char},cx);
+    else return;
+    cx.stop_propagation();
+  }
+
+  htmlPointer(event,frame,scale) {
+    const zoom=(Number(settings().zoom)||1)*scale;
+    const point=event.local_position || {x:0,y:0};
+    return {x:Math.max(0,Math.min(frame.width-1,Math.round(point.x/zoom))),
+      y:Math.max(0,Math.min(frame.height-1,Math.round(point.y/zoom)))};
+  }
+
   htmlPreview(cx,t) {
     this.queueHtmlPreview(cx);
-    const body=v_flex().id("html-preview").flex_1().min_h(0).w_full().overflow_y_scrollbar()
+    const live=this.playing;
+    const body=v_flex().id("html-preview").relative().flex_1().min_h(0).w_full()
+      .when(!live || this.annotating,el=>el.overflow_y_scrollbar().track_scroll(this.htmlNoteScroll))
+      .when(live && !this.annotating,el=>el.overflow_hidden())
       .on_size_change((size,task)=>{
+        const before=this.htmlViewport();
         this.htmlSize=size;
-        this.queueHtmlPreview(task);
+        const current=this.htmlViewport();
+        if (!live) this.queueHtmlPreview(task);
+        else if (current && !this.play.error) {
+          if (!this.play.session && !this.play.busy) this.play.open(current,task);
+          else if (before?.width!==current.width || before?.height!==current.height)
+            this.play.push({op:"resize",width:current.width,height:current.height},task);
+        }
       });
-    const frame=this.htmlFrame;
+    if (live && this.play.error) return body.p(12).gap(8)
+      .child(div().text_color(t.muted).child(this.play.error))
+      .child(this.button("play-retry","재생 다시 시작",task=>{
+        this.play.close();this.play.open(this.htmlViewport(),task);task.notify();
+      }));
+    const frame=live?(this.annotating && this.pausedFrame || this.play.frame):this.htmlFrame;
     if (frame) {
-      const width=this.htmlViewport()?.width || frame.width;
-      return body.child(image(frame.image).w(width).h(width*frame.height/frame.width).flex_none())
-        .when(frame.truncated,el=>el.child(div().p(8).text_color(t.muted).child("Open in browser to see the rest of this page.")));
+      const width=this.htmlViewport()?.width || frame.width,scale=width/frame.width,height=frame.height*scale;
+      const img=image(frame.image).w(width).h(height).flex_none();
+      if (this.annotating) {
+        const page=live?frame.pagePath:null;
+        const box={key:page || this.document.source.split(/[\\/]/).pop(),
+          left:-(frame.scrollX||0)*scale,top:-(frame.scrollY||0)*scale,
+          width:(frame.documentWidth || frame.width)*scale,height:(frame.documentHeight || frame.height)*scale,
+          image:{path:frame.image,left:0,top:0,scale}};
+        const boxes=[box],card=this.notes.cardBox(boxes,width);
+        const sheet=div().relative().w(width).h(Math.max(height,card?card.top+card.height+4:0)).flex_none()
+          .child(img.absolute().left(0).top(0)).child(this.notes.surface(boxes,width,height,task=>{
+            task.timer.after(20,()=>this.htmlNoteScroll.scroll_to_item(1));
+          }));
+        if (live) sheet.on_scroll_wheel((e,task)=>{
+          if (!this.notes.draft) this.scrollPlay(e,frame,scale,task);
+        });
+        body.child(sheet);
+        if (card) body.child(this.notes.card(card));
+      } else if (live) {
+        body.child(div().id("html-play-surface").relative().w(width).h(height).flex_none()
+          .child(img).on_mouse_down("left",(_e,task)=>{this.docFocus.focus();task.stop_propagation();})
+          .on_mouse_up("left",(e,task)=>{
+            this.play.push({op:"click",...this.htmlPointer(e,frame,scale)},task);
+            task.stop_propagation();
+          }).on_scroll_wheel((e,task)=>this.scrollPlay(e,frame,scale,task)));
+      } else body.child(img);
+      return body.when(!live && frame.truncated,el=>el.child(div().p(8).text_color(t.muted).child("Open in browser to see the rest of this page.")));
     }
-    if (!this.htmlError) return body.child(div().p(12).text_color(t.muted).child("Rendering HTML preview…"));
+    if (live || !this.htmlError) return body.child(div().p(12).text_color(t.muted).child(live?"재생 화면을 여는 중…":"Rendering HTML preview…"));
     return body.px(18).py(12).gap(8)
       .child(div().text_color(t.muted).child("Browser preview unavailable. "+this.htmlError))
       .when(Boolean(this.html),el=>el.child(TextView.html("html-body",this.html).selectable(true).scrollable(false).w_full()));
   }
 
+  scrollPlay(event,frame,scale,cx) {
+    const lines=event.delta_lines,delta=lines || event.delta;
+    const unit=lines?28:1/((Number(settings().zoom)||1)*scale);
+    const sideways=event.modifiers?.shift && !delta.x;
+    this.play.push({op:"scroll",...this.htmlPointer(event,frame,scale),
+      deltaX:Math.round(-(sideways?delta.y:delta.x)*unit),deltaY:Math.round(-(sideways?0:delta.y)*unit)},cx);
+    cx.stop_propagation();
+  }
+
   flow() {
     const scale = Number(settings().zoom) || 1;
-    return pageFlow(this.sizes,this.width/scale,Math.max(80,this.height/scale-106),this.zoom);
+    const g=pageFlow(this.sizes,this.width/scale,Math.max(80,this.height/scale-106),this.zoom);
+    if (this.annotating && this.notes.draft) g.maxY+=NOTE_HEIGHT+12;
+    return g;
   }
 
   anchor(y = this.scroll.y) {
@@ -579,6 +712,33 @@ export class DocumentView extends View {
         .w((r[2]-r[0])*page.width).h(Math.max(2,(r[3]-r[1])*page.height)).bg("#60a5fa66")));
   }
 
+  pdfNoteBoxes(g) {
+    return visiblePages(g,this.scroll.y).map(i=>({key:i,left:PAGE_LEFT-this.scroll.x,
+      top:g.pages[i].top-this.scroll.y,width:g.pages[i].width,height:g.pages[i].height,chars:this.pages.get(i)?.chars}));
+  }
+
+  pdfNotes(view,g) {
+    const boxes=this.pdfNoteBoxes(g);
+    view.child(this.notes.surface(boxes,g.viewportWidth,g.viewportHeight,cx=>{
+      const card=this.notes.cardBox(boxes,g.viewportWidth);
+      if (card && card.top+card.height>g.viewportHeight) {
+        this.moveTo(this.scroll.x,this.scroll.y+card.top+card.height+4-g.viewportHeight,cx);
+      }
+    }));
+    const card=this.notes.cardBox(boxes,g.viewportWidth);
+    if (card) view.child(this.notes.card(card));
+    return view;
+  }
+
+  noteFooter(compact,t) {
+    const all=this.notes.all();
+    return h_flex().h(24).flex_none().gap(5).px(8).items_center().bg(t.chrome).text_size(11)
+      .child(div().flex_1().truncate().text_color(t.muted).child(compact?"영역을 드래그하세요":"영역을 드래그하거나 번호가 있는 영역을 눌러 수정하세요"))
+      .child(div().flex_none().text_color(t.foreground).child("주석 "+all.length+"개"))
+      .child(this.button("annotation-copy-all","CLI용 복사",cx=>this.notes.copy(this.notes.all(),cx),!all.length)
+        .flex_none().tooltip("저장한 영역과 요청을 복사해 CLI에 붙여넣기"));
+  }
+
   renderPage(cx) {
     const t=theme(), {source,on,mode}=this.document;
     const isPdf=mode==="pdf", caption=source?.split(/[\\/]/).pop()||"Document";
@@ -596,9 +756,17 @@ export class DocumentView extends View {
         const anchor=this.anchor();this.width=size.width;this.height=size.height;
         this.moveTo(this.scroll.x,restorePosition(this.flow(),...anchor),cx);
       })
-      .track_focus(this.docFocus).on_key_down((e,cx)=>{if(isPdf)this.keyDocument(e,cx);})
+      .track_focus(this.docFocus).on_key_down((e,cx)=>{
+        if (this.annotating && this.notes.draft) return;
+        if (isPdf) this.keyDocument(e,cx);
+        else if (this.playing) this.sendPlayKey(e,cx);
+      })
       .child(h_flex().h(42).flex_none().px(10).gap(5).items_center().bg(t.chrome)
         .child(div().flex_1().min_w(0).truncate().font_semibold().child(caption))
+        .when(hasHtml && !this.showSource,el=>el.child(this.button("html-play",this.playing && !this.annotating?"정지":"재생",cx=>this.togglePlay(cx))
+          .flex_none().tooltip("HTML 재생 · 클릭, 입력 및 스크롤")))
+        .when((isPdf || hasHtml) && !this.showSource,el=>el.child(this.button("document-annotate","주석",cx=>this.toggleNotes(cx))
+          .flex_none().bg(this.annotating?"#235798":t.chrome).text_color(this.annotating?"#ffffff":t.foreground).tooltip("영역 주석")))
         .when(hasPreview,el=>el.child(this.button(hasHtml?"html-toggle":"markdown-toggle",this.showSource?"Preview":"Source",cx=>{
           this.showSource=!this.showSource;
           if (!this.showSource && this.htmlError) this.htmlAttemptKey=null;
@@ -606,10 +774,11 @@ export class DocumentView extends View {
         })))
         .when(hasHtml,el=>el.child(this.button("html-open",compact?"Browser":"Open in browser",cx=>this.openHtml(cx))
           .flex_none().tooltip("Open in browser")))
-        .when(!compact,el=>el.child(this.button("document-download","Download",()=>this.job([{action:"download",source,on,job:jobId()}]),!source)))
+        .when(!compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download","Download",()=>this.job([{action:"download",source,on,job:jobId()}]),!source)))
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
       .when(hasHtml && !this.showSource,el=>el.child(this.htmlPreview(cx,t)))
+      .when(hasHtml && this.annotating && !this.showSource,el=>el.child(this.noteFooter(compact,t)))
       .when(!isPdf && this.markdown && !this.showSource,el=>el.child(v_flex().id("markdown-preview").flex_1().min_h(0)
         .overflow_y_scrollbar().px(18).py(12).gap(8).children(this.markdown.map((block,i)=>
           TextView.markdown("markdown-block-"+i,block).selectable(true).scrollable(false).w_full()
@@ -631,14 +800,16 @@ export class DocumentView extends View {
             .child(this.button("pdf-zoom-in","+",cx=>this.changeZoom(this.zoom+ZOOM_STEP,cx),this.zoom>=MAX_ZOOM))))
         .child(div().id("pdf-scroll").relative().h(g.viewportHeight).flex_none().w_full().overflow_hidden()
           .on_scroll_wheel((event,cx)=>this.wheel(event,cx))
-          .on_mouse_down("left",(event,cx)=>this.startSelection(event,cx))
+          .on_mouse_down("left",(event,cx)=>{if (!this.annotating)this.startSelection(event,cx);})
           .on_mouse_move((event,cx)=>this.extendSelection(event,cx))
           .on_mouse_up("left",(event,cx)=>{this.extendSelection(event,cx);this.selecting=false;cx.stop_propagation();})
           .on_hover(hovered=>{if(!hovered)this.selecting=false;})
           .children(visiblePages(g,this.scroll.y).map(i=>this.pageImage(i,g.pages[i],t)))
+          .when(this.annotating,view=>this.pdfNotes(view,g))
           .when(g.maxY>0,view=>view.child(div().absolute().right(2).top(2+this.scroll.y/g.maxY*Math.max(0,g.viewportHeight-50)).w(5).h(46).rounded(3).bg(t.muted))))
-        .child(div().h(24).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
-          .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text · Ctrl+C to copy":"No text layer on this page"))));
+        .when(this.annotating,el=>el.child(this.noteFooter(compact,t)))
+        .when(!this.annotating,el=>el.child(div().h(24).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
+          .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text · Ctrl+C to copy":"No text layer on this page")))));
   }
 }
 
@@ -646,6 +817,7 @@ export class DocumentView extends View {
 // polling and are released on close or when evicted from the pane's four recent views.
 class GroupPage extends DocumentView {
   init(p,cx) { this.initPage(p,cx); }
+  update(p) { if (p?.closing) this.play?.close(); }
   render(cx) { return this.renderPage(cx); }
   button(id,label,action,disabled=false) {
     const t=theme();

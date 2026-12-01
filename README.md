@@ -2,13 +2,23 @@
 
 Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
 
+## v1.9.4 · PDF와 HTML 주석
+
+PDF나 HTML 문서 탭에서 **주석**을 누르고 수정할 영역을 드래그하세요. 파란 점선과 번호가 붙고 선택 영역 바로 아래에 수정 요청 입력창이 열립니다. 저장한 영역을 다시 누르면 내용을 편집하거나 삭제할 수 있습니다. 주석을 복사해 Codex나 Claude 입력창에 붙여넣으면 문서 경로, 영역과 요청을 함께 전달할 수 있습니다.
+
+HTML의 **재생**을 누르면 Herdr 탭 안에서 메뉴와 버튼을 사용할 수 있습니다. 메뉴가 열린 상태에서 **주석**으로 전환해 그 위치를 표시할 수 있습니다. Windows에 설치된 Chrome을 우선 사용하고 Edge도 지원합니다. 외부 사이트 접속과 다운로드는 제한됩니다. [HTML 재생 화면](docs/screenshots/html-play.png)
+
+![선택 영역 바로 아래에서 수정 요청을 입력하는 Herdr 화면](docs/screenshots/document-annotations.png)
+
+Agents 상태 그룹 사이에 구분선이 표시됩니다. 하단의 버전 표시를 클릭하면 미확인 알림을 읽을 수 있습니다. 세션을 확인하면 해당 세션의 알림 수가 줄어듭니다. 기본 Windows Herdr 0.1.18에서 숫자를 표시하는 위치는 앱 하단입니다.
+
+[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.4.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.4.zip) · [SHA-256](outputs/SHA256SUMS)
+
+설치 ZIP의 압축을 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행하세요. 기존 설치도 같은 방법으로 업데이트합니다.
+
 ## v1.9.3 · Antigravity 사용량
 
 하단바에서 Gemini와 Claude & GPT 각각의 **5시간(5H)·주간(W) 사용률과 초기화까지 남은 시간**을 확인할 수 있습니다. Gemini 별과 Gemini·Claude 꽃게를 반씩 조합한 15px 아이콘을 누르면 상세 창이 열립니다. [실제 Usage 창](docs/screenshots/antigravity-usage.png)
-
-[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.3.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.3.zip) · [SHA-256](outputs/SHA256SUMS)
-
-설치 ZIP의 압축을 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행하세요. 기존 설치도 같은 방법으로 업데이트합니다.
 
 ![Antigravity 두 그룹을 표시하는 Herdr 하단바](docs/screenshots/antigravity-status-bar.png)
 

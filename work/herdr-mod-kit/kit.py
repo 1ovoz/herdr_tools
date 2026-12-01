@@ -16,12 +16,15 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9.3'
+VERSION = '1.9.4'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
 MODS = {'usage':'herdr-kit-usage', 'transfer':'herdr-kit-files', 'pdf':'herdr-kit-pdf', 'tabs':'herdr-kit-pane'}
 TABS_MOD = 'herdr-kit-tabs'
 LINKS_MOD = 'herdr-kit-links'
 VERSION_MOD = 'herdr-kit-version'
+AGENTS_MOD = 'herdr-kit-agents'
+LAYOUT_MOD_FILES = {VERSION_MOD: ('mod.json', 'main.js', 'toast.js', 'unread.js'),
+                    AGENTS_MOD: ('mod.json', 'main.js')}
 NATIVE_DEPS = {
     'usage': (MODS['usage'],),
     'transfer': (MODS['transfer'],),
@@ -146,6 +149,11 @@ def make_layout(base, features):
         for header in headers:
             header['mod']=MODS['tabs']
     if selected:
+        base['toast'] = VERSION_MOD
+        for node in nodes(base):
+            content = node.get('content',{})
+            if content.get('mod') == 'agents':
+                content['mod'] = AGENTS_MOD
         hosts = [(node,index) for node in nodes(base) for index,child in enumerate(node.get('children',[]))
                  if child.get('id')=='status' and child.get('content',{}).get('mod')=='workspace-status']
         if len(hosts)!=1:
@@ -159,7 +167,7 @@ def make_layout(base, features):
         children=[status]
         if 'usage' in selected:
             children.append({'id':'herdr-kit-usage','type':'block','size':{'px':600},'min':590,'content':{'mod':MODS['usage']}})
-        children.append({'id':VERSION_MOD,'type':'block','size':{'px':70},
+        children.append({'id':VERSION_MOD,'type':'block','size':{'px':90},
                          'content':{'mod':VERSION_MOD,'props':{'version':VERSION}}})
         parent['children'][index]={'id':'herdr-kit-status','type':'row','size':height,'resizable':False,'children':children}
     return base
@@ -167,7 +175,7 @@ def make_layout(base, features):
 
 def enabled_mods(features):
     mods=tuple(dict.fromkeys(mod for feature in features for mod in NATIVE_DEPS[feature]))
-    return (*mods,VERSION_MOD) if mods else ()
+    return (*mods,*LAYOUT_MOD_FILES) if mods else ()
 
 
 def invoke(exe, args, app_home, timeout=25):
@@ -495,14 +503,15 @@ def diagnose(options, home, app):
         print_recent(log_dir/'installer.jsonl')
     failed=False
     if active and state.get('version')==VERSION:
-        ok,code=native_check(app,home,home/'mods'/VERSION_MOD,options.verbose) if app else (False,'app_missing')
-        for name in ('mod.json','main.js'):
-            key=f'mods/{VERSION_MOD}/{name}'
-            expected=state.get('files',{}).get(key)
-            if not expected or hash_file(home/key)!=expected:
-                ok,code=False,'file_changed_or_missing'
-        print(f'[installer] {VERSION_MOD}={code}')
-        failed=not ok
+        for mod, files in LAYOUT_MOD_FILES.items():
+            ok,code=native_check(app,home,home/'mods'/mod,options.verbose) if app else (False,'app_missing')
+            for name in files:
+                key=f'mods/{mod}/{name}'
+                expected=state.get('files',{}).get(key)
+                if not expected or hash_file(home/key)!=expected:
+                    ok,code=False,'file_changed_or_missing'
+            print(f'[installer] {mod}={code}')
+            if not ok:failed=True
     for feature in chosen:
         mod=MODS[feature]
         if feature not in active:

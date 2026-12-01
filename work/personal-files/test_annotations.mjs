@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
+import {pageFlow,pageAt,visiblePages} from './document-flow.js';
+
+function element(kind,value) {
+  const data={kind,value,children:[],calls:{}};
+  const el=new Proxy(data,{get(target,key) {
+    if (key in target && key!=='children') return target[key];
+    if (key==='nodes') return data.children;
+    return (...args)=>{
+      if (key==='when') { if (args[0]) args[1](el); }
+      else if (key==='child') data.children.push(args[0]);
+      else if (key==='children') data.children.push(...args[0]);
+      else data.calls[key]=args;
+      return el;
+    };
+  }});
+  return el;
+}
+const widgets={div:()=>element('div'),h_flex:()=>element('row'),v_flex:()=>element('column'),
+  image:path=>element('image',path),Textarea:{new:state=>element('textarea',state)}};
+function byId(el,id) {
+  if (!el?.calls) return;
+  if (el.calls.id?.[0]===id) return el;
+  for (const child of el.nodes) { const found=byId(child,id);if (found) return found; }
+}
+
+function load(name, declaration, globals) {
+  const code=readFileSync(new URL(name,import.meta.url),'utf8')
+    .replace(/^import .*;\r?\n/gm,'').replace(/^export /gm,'');
+  return vm.runInNewContext(code+'\n'+declaration,globals);
+}
+const db=new Map();
+let next=0,focused=0,copied='';
+const cx={notify(){},stop_propagation(){},timer:{after(_delay,fn){fn(cx);}},write_to_clipboard(s){copied=s;}};
+const doc={source:'/docs/보고서.pdf',on:'lab',mode:'pdf'};
+const Notes=load('./document-annotations.js','DocumentAnnotations',{
+  ...widgets,shared:k=>db.get(k),setShared:(k,v)=>db.set(k,v),jobId:()=>String(++next),
+  appHome:()=>'/profile',notify(){},settings:()=>({zoom:2}),
+  TextareaState:{new(){return {s:'',on(){},set_soft_wrap(){},focus(){focused++;},set_value(s){this.s=s;},value(){return this.s;}};}}
+});
+const notes=new Notes(doc);
+const page={key:1,left:10,top:-30,width:500,height:1000,chars:[{r:[.18,.12,.2,.13],t:'표'}]};
+function drag(start,end) {
+  notes.down({local_position:{x:start.x*2,y:start.y*2}},[page],cx);
+  notes.up({local_position:{x:end.x*2,y:end.y*2}},[page],cx);
+}
+drag({x:210,y:170},{x:60,y:70});
+assert.equal(focused,1);
+assert.deepEqual(JSON.parse(JSON.stringify(notes.draft.rect)),{x:.1,y:.1,w:.3,h:.1});
+notes.input.set_value('첫째 줄\n한글 수정'); notes.save(cx);
+assert.equal(notes.all().length,1);
+assert.equal(notes.all()[0].quote,'표');
+const again=new Notes(doc);
+assert.equal(again.all()[0].text,'첫째 줄\n한글 수정');
+assert.equal(new Notes({...doc,on:'local'}).all().length,0);
+assert.equal(new Notes({...doc,source:'/else.pdf'}).all().length,0);
+drag({x:80,y:110},{x:80,y:110});
+assert.equal(notes.input.value(),'첫째 줄\n한글 수정');
+notes.input.set_value('취소 확인');notes.cancel(cx);
+assert.equal(notes.all()[0].text,'첫째 줄\n한글 수정');
+drag({x:360,y:320},{x:460,y:520});
+notes.input.set_value('둘째');notes.save(cx);
+assert.deepEqual([...notes.all()].map(n=>n.number),[1,2]);
+notes.copy(notes.all(),cx);
+assert.match(copied,/보고서\.pdf/);assert.match(copied,/lab/);assert.match(copied,/표/);assert.match(copied,/둘째/);
+assert.match(copied,/2쪽/);assert.match(copied,/10%/);
+drag({x:80,y:110},{x:80,y:110});
+notes.remove(cx);assert.deepEqual([...notes.all()].map(n=>n.number),[2]);
+
+const Play=load('./document-play.js','DocumentPlay',{});
+const sent=[],pending=[],jobs=[];
+const play=new Play(async q=>{sent.push(q);return new Promise(resolve=>pending.push(resolve));});
+const task={notify(){},spawn(fn){jobs.push(fn(task));}};
+play.open({width:640,height:480},task);
+play.push({op:'click',x:15,y:70},task);
+play.push({op:'scroll',x:20,y:50,deltaX:0,deltaY:16},task);
+play.push({op:'scroll',x:20,y:50,deltaX:0,deltaY:40},task);
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+assert.deepEqual(sent.map(r=>r.op),['start']);
+const frame={session:'test',image:'a.png',width:640,height:480};
+pending.shift()(frame);await tick();
+assert.equal(sent[1].op,'click');
+pending.shift()(frame);await tick();
+assert.equal(sent[2].deltaY,56);
+assert.equal(sent[2].session,'test');
+pending.shift()(frame);await tick();
+assert.equal(play.frame.image,'a.png');
+play.close();await tick();
+assert.equal(sent.at(-1).op,'close');
+pending.shift()({});await Promise.all(jobs);
+console.log('Document annotation coordinates, Korean edit, isolation, clipboard and play input queue passed');
+
+// Drive normal product toolbar and pointer handlers with GPUI's element-relative coordinates.
+const GroupPage=load('./document-view.js','GroupPage',{
+  ...widgets,View:class {},DocumentAnnotations:Notes,DocumentPlay:Play,NOTE_HEIGHT:116,
+  checking:()=>true,theme:()=>({}),settings:()=>({zoom:2}),pageFlow,pageAt,visiblePages,
+  ScrollHandle:{new:()=>({scroll_to_item(){}})}
+});
+const ui={...cx,focus_handle:()=>({focus(){}}),timer:{...cx.timer,every(){}},spawn:fn=>fn(ui)};
+const html=new GroupPage();
+html.initPage({source:'/site/페이지.html',on:'remote',mode:'document'},ui);
+html.width=1200;html.height=900;
+html.htmlSize={width:1200,height:600};
+html.htmlAttemptKey=html.htmlViewport().key;
+html.htmlFrame={image:'static.png',width:600,height:1200};
+const commands=[];
+const live={session:'html-session',width:600,height:300,documentWidth:600,documentHeight:1200,
+  pagePath:'페이지.html',scrollX:0,scrollY:300,image:'state.png'};
+html.request=async (action,q)=>{assert.equal(action,'html-play');commands.push(q);return live;};
+const click=(view,id)=>byId(view.renderPage(ui),id).calls.on_click[0]({},ui);
+const mouse=(x,y)=>({local_position:{x,y}});
+click(html,'html-play');await tick();
+assert.deepEqual(commands.map(q=>q.op),['start']);
+let hit=byId(html.renderPage(ui),'html-play-surface');
+hit.calls.on_mouse_up[1](mouse(100,120),ui);await tick();
+assert.deepEqual([commands.at(-1).x,commands.at(-1).y],[50,60]);
+hit.calls.on_scroll_wheel[0]({...mouse(100,120),delta:{x:0,y:-160}},ui);await tick();
+assert.equal(commands.at(-1).deltaY,80);
+html.renderPage(ui).calls.on_key_down[0]({key:'down',modifiers:{}},ui);await tick();
+assert.equal(commands.at(-1).key,'ArrowDown');
+click(html,'document-annotate');
+hit=byId(html.renderPage(ui),'annotation-surface');
+hit.calls.on_mouse_down[1](mouse(120,120),ui);hit.calls.on_mouse_up[1](mouse(600,360),ui);
+assert.equal(html.notes.draft.rect.y,.3,'Page rectangle accounts for the browser scroll offset');
+assert.equal(html.notes.draft.page,'페이지.html');
+assert.deepEqual([...html.notes.draft.snapshot.pixels],[60,60,240,120],'Snapshot pixels stay relative to the captured viewport');
+assert.equal(byId(html.renderPage(ui),'annotation-editor').calls.top[0],188,'Editor sits below the selected screen region');
+html.notes.input.set_value('이 버튼의 문구 변경');click(html,'annotation-save');
+click(html,'annotation-copy-all');assert.match(copied,/state.png/);assert.match(copied,/이 버튼/);
+click(html,'html-play');await tick();
+assert.equal(commands.filter(q=>q.op==='start').length,1,'Leaving annotations reuses the live document');
+assert.ok(byId(html.renderPage(ui),'html-play-surface'));
+html.update({closing:true});await tick();
+assert.equal(commands.at(-1).op,'close');
+const pdf=new GroupPage();
+pdf.initPage({source:'/새.pdf',on:'remote',mode:'pdf'},ui);
+pdf.width=1200;pdf.height=900;pdf.sizes=[[600,800],[600,800]];
+pdf.pages.set(0,{image:'p.png',chars:[],at:Date.now()});pdf.queuePages=()=>{};
+click(pdf,'document-annotate');
+hit=byId(pdf.renderPage(ui),'annotation-surface');
+hit.calls.on_mouse_down[1](mouse(70,80),ui);hit.calls.on_mouse_up[1](mouse(340,200),ui);
+pdf.notes.input.set_value('제목 수정');click(pdf,'annotation-save');
+pdf.zoom=1.5;pdf.scroll.y=42;
+hit=byId(pdf.renderPage(ui),'annotation-surface');
+const note=pdf.notes.all()[0],pageNow=pdf.pdfNoteBoxes(pdf.flow())[0];
+const inside=mouse(2*(pageNow.left+(note.rect.x+note.rect.w/2)*pageNow.width),
+  2*(pageNow.top+(note.rect.y+note.rect.h/2)*pageNow.height));
+hit.calls.on_mouse_down[1](inside,ui);hit.calls.on_mouse_up[1](inside,ui);
+assert.equal(pdf.notes.input.value(),'제목 수정','PDF hit detection follows the selected page after zoom and scroll');
+console.log('HTML Play/Annotate transitions, native coordinate mapping, PDF after zoom and editor placement passed');

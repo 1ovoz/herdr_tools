@@ -877,16 +877,20 @@ def main():
             if q.get('open') and not result.get('cancelled') and not result.get('partial'):open_download(result)
         elif action=='discard':
             discard(client,resume);result={}
-        elif action in ('html-preview','html-open'):
+        elif action in ('html-preview','html-open','html-play'):
             import html_preview
             if action=='html-open':
                 html_preview.open_document(client,q['source'])
                 result={}
+            elif action=='html-play':
+                result=html_preview.play(client,q,root)
             else:
                 result=html_preview.render(client,q['source'],q.get('width',900),q.get('height',700),root/'html')
-                path=result['image']
+            if 'image' in result:
+                path=Path(result['image'])
                 mark_used(path)
-                prune_cache(path.parent,r'[a-f0-9]{64}\.png',PAGE_CACHE_BYTES,path)
+                if action=='html-preview':
+                    prune_cache(path.parent,r'[a-f0-9]{64}\.png',PAGE_CACHE_BYTES,path)
                 result['image']=path.relative_to(args.home).as_posix()
         elif action in ('preview','image'):
             if q.get('on'):

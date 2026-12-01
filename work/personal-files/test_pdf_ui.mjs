@@ -63,7 +63,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   const Viewer=vm.runInNewContext(source+'\nGroupPage',{
     View:class {}, checking:()=>false, focused:()=>({tab:'work'}),groupState:()=>({active:'doc'}),
     theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,
-    Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
+    ScrollHandle:{new:()=>({})},Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
     image:path=>node('image',path),EditorState:{new:opts=>({...opts,release(){}})},
     Editor:{new:code=>node('editor',code.value)},TextView:{html:(_id,html)=>node('text',html)}
   });

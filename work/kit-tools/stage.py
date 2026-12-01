@@ -3,9 +3,13 @@
 from pathlib import Path
 import json
 import shutil
+import sys
 
 work = Path(__file__).resolve().parents[1]
 kit = work / "herdr-mod-kit"
+sys.path.insert(0, str(kit))
+from kit import LAYOUT_MOD_FILES
+
 source = work / "personal-files"
 common = kit / "common"
 files, pdf, tabs, usage, pane, links = (
@@ -33,7 +37,11 @@ for folder in (files, pdf, tabs, usage, pane):
     folder.mkdir(parents=True, exist_ok=True)
     write(folder / "mod.json", '{"place":"none"}\n')
 
-shutil.copytree(work/"kit-version",kit/"mods"/"herdr-kit-version",dirs_exist_ok=True)
+for mod, module_files in LAYOUT_MOD_FILES.items():
+    dest = kit / "mods" / mod
+    dest.mkdir(parents=True, exist_ok=True)
+    for filename in module_files:
+        shutil.copy2(work / mod.removeprefix("herdr-") / filename, dest / filename)
 
 main = read(source / "main.js")
 files_main = adapt(
@@ -73,13 +81,15 @@ document = adapt(
      'export default class DocumentView extends View {\n  init(_props,cx) { this.initDocument(cx); }\n  render(cx) { return this.renderDocument(cx); }\n  initDocument(cx) {'),
     ('mod:"personal-files",kind:"dialog"', 'mod:"herdr-kit-files",kind:"dialog"'),
     ('this.transfer = p.transfer ?? true;', 'this.transfer = Boolean(p.transfer);'),
-    ('.when(!compact,el=>el.child(this.button("document-download"',
-     '.when(this.transfer && !compact,el=>el.child(this.button("document-download"'),
+    ('.when(!compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download"',
+     '.when(this.transfer && !compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download"'),
     ('"Preview unavailable for this file. Use Download to open it."',
      'this.transfer ? "Preview unavailable for this file. Use Download to open it." : "Preview unavailable for this file."'),
 )
 write(pdf / "main.js", document)
 shutil.copy2(source / "pdf-geometry.js", pdf / "pdf-geometry.js")
+for module in ("document-annotations.js", "document-play.js"):
+    shutil.copy2(source / module, pdf / module)
 
 drag = adapt(
     read(source / "document-drag.js"),
@@ -139,7 +149,7 @@ function findFilesPanel(block) {
 actions = adapt(
     read(source / "actions.js"),
     ('/mods/personal-files/', '/data/herdr-mod-kit/helpers/'),
-    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","html-preview","html-open"].includes(request.action) ? "pdf" : "transfer";
+    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","html-preview","html-open","html-play"].includes(request.action) ? "pdf" : "transfer";
   try {
     const config = JSON.parse(await readTextFile'''),
     ('''  const result = await exec''', '''    const result = await exec'''),
@@ -163,13 +173,14 @@ bridge = adapt(
     ("Reinstall the personal-files helper.", "Run the PDF diagnostics."),
     ('    parser=argparse.ArgumentParser()', '    global active_log\n    parser=argparse.ArgumentParser()'),
     ("    unfinished=False\n    try:", """    unfinished=False
-    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'html-preview', 'html-open') else 'transfer'
+    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'html-preview', 'html-open', 'html-play') else 'transfer'
     active_log = (args.home, feature, action, job)
-    if action != 'revision':
+    log_request = action != 'revision' and (action != 'html-play' or q.get('op') in ('start', 'close'))
+    if log_request:
         record(args.home, feature, action, 'start', job)
     try:"""),
     ("    print(json.dumps({'ok':True,**result},ensure_ascii=False,separators=(',',':')))",
-     """    if action != 'revision':
+     """    if log_request:
         record(args.home, feature, action, 'partial' if unfinished else 'ok', job)
     print(json.dumps({'ok':True,**result},ensure_ascii=False,separators=(',',':')))"""),
     ("    try:main()", "    active_log = None\n    try:main()"),

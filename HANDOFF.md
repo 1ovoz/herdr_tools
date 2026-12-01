@@ -1,6 +1,14 @@
-# Herdr 플러그인 개발 인계 · Windows x64 v1.9.3
+# Herdr 플러그인 개발 인계 · Windows x64 v1.9.4
 
-2026-11-30 기준. 다른 컴퓨터에서 개발을 이어가려면 `Herdr-Mod-Kit-Dev-v1.9.3.zip` 하나를 복사해 압축을 풀고 `Herdr-Mod-Kit-Dev` 폴더를 작업 공간으로 여세요. 이 문서, 수정할 원본, 테스트, 설치 도구, 완성된 Windows 설치 ZIP이 들어 있습니다.
+2026-12-01 기준. 다른 컴퓨터에서 개발을 이어가려면 `Herdr-Mod-Kit-Dev-v1.9.4.zip` 하나를 복사해 압축을 풀고 `Herdr-Mod-Kit-Dev` 폴더를 작업 공간으로 여세요. 이 문서, 수정할 원본, 테스트, 설치 도구, 완성된 Windows 설치 ZIP이 들어 있습니다.
+
+## v1.9.4 · 문서 주석, HTML 재생과 알림
+
+PDF·HTML 주석은 페이지나 HTML 경로와 영역 비율을 머신·문서별로 저장합니다. 좌표와 수정 요청을 복사해 CLI로 전달할 수 있습니다. HTML 재생은 Windows Chrome 또는 Edge의 비공개 프로필과 상속된 파이프로 페이지를 조작합니다. 일반 미리보기와 재생의 스크립트 실행 정책은 다릅니다. 현재 Windows 0.1.18의 외부 작업표시줄 배지는 본체 API에서 지원하지 않습니다. 모드의 하단 버전 표시에서 미확인 알림 수와 목록을 확인할 수 있습니다.
+
+복합 구현은 GPT-6.2 Astra / Extra High, 설치·테스트는 GPT-6.2 Sol / High를 권장합니다. 실제 구현은 Astra / Extra High, 패키징·Windows 검증은 Sol / High로 배정했습니다. Herdr 0.1.18의 격리 프로필에서 전체 기능을 선택해 v1.9.3 → v1.9.4 업그레이드와 재설치를 검증했습니다. 키, 설정, 원본 레이아웃, 기본 Agents 모드와 사용량 소스가 보존됐고 기능 진단을 통과했습니다.
+
+Windows에서 Chrome 기본 경로와 Edge만 검색되는 환경 각각에서 메뉴 클릭, 스크롤 위치 유지, 창 크기 변경, 세션 종료를 확인했습니다. 실제 Herdr 창에서 열린 HTML 메뉴 위에 한글 메모를 저장하고, 재생으로 돌아와 메뉴 항목이 한 번 실행되는 것을 확인했습니다. PDF는 두 페이지에 따로 메모를 작성하고 다시 열어 확대했습니다. 알림 세 건에서 한 건을 확인하고 나머지를 일괄 읽음으로 처리했을 때 하단 숫자가 3 → 2 → 0으로 바뀌었습니다. [주석 입력](docs/screenshots/document-annotations.png) · [HTML 재생](docs/screenshots/html-play.png)
 
 ## v1.9.3 · Antigravity 사용량
 
@@ -86,8 +94,8 @@ v1.7.0의 측정값은 인계 당시의 Linux 결과입니다. Windows 확인 �
 
 ## 새 컴퓨터에서 시작
 
-1. Windows x64에 Herdr 데스크톱, herdr-core, Python 3.10 이상(x64)을 준비합니다. Herdr를 한 번 열어 기본 레이아웃을 생성합니다. v1.9.3 설치 ZIP은 Herdr 데스크톱 0.1.18에서 검증했습니다. JavaScript 테스트에는 Node.js가 필요합니다. 검증한 버전은 24입니다.
-2. `outputs/Herdr-Mod-Kit-Windows-x64-v1.9.3.zip`을 별도 폴더에 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행합니다. 필요하면 Herdr의 **Settings → Look**에서 `herdr-mod-kit`을 선택합니다. 같은 폴더의 `Diagnose-Windows.cmd`가 기능별 검사 결과를 보여 줍니다.
+1. Windows x64에 Herdr 데스크톱, herdr-core, Python 3.10 이상(x64)을 준비합니다. Herdr를 한 번 열어 기본 레이아웃을 생성합니다. v1.9.4 설치 ZIP은 Herdr 데스크톱 0.1.18에서 검증했습니다. JavaScript 테스트에는 Node.js가 필요합니다. 검증한 버전은 24입니다.
+2. `outputs/Herdr-Mod-Kit-Windows-x64-v1.9.4.zip`을 별도 폴더에 풀고 `Herdr-Mod-Kit/Install-Windows.cmd`를 실행합니다. 필요하면 Herdr의 **Settings → Look**에서 `herdr-mod-kit`을 선택합니다. 같은 폴더의 `Diagnose-Windows.cmd`가 기능별 검사 결과를 보여 줍니다.
 3. 이 Windows PC에서는 사용량 대상을 `local`로 지정했습니다. 다른 PC에서 원격 서버 사용량이 필요하면 Herdr Machines에 연결한 머신 이름을 사용하세요. 최초 설치 기본값은 `local`이며 업데이트할 때는 기존 대상을 보존합니다.
 4. 이 체크아웃의 변경을 Windows에서 실행하려면 저장소 루트에서 아래 명령을 사용합니다. 첫 줄은 설치에 필요한 모드 소스를 준비합니다. 마지막 줄은 실행 중인 Herdr와 설치 파일을 검사합니다.
 
@@ -120,7 +128,7 @@ GitHub README와 릴리스 본문의 버전 소제목은 `## **vX.Y.Z** 변경 �
 
 - 기능은 위 표의 원본에서 수정합니다. `work/kit-tools/stage.py`가 원본을 배포용 모드 이름과 기능 선택 조건에 맞춰 변환합니다. Files 메뉴나 드래그 코드가 달라졌을 때 변환기가 알려 주는 코드 조각을 확인하세요. 변환 대상이 사라지면 빌드가 중단됩니다.
 - 설치·레이아웃·키 설정·진단은 `work/herdr-mod-kit/kit.py`가 담당합니다. 공용 로그는 `common/kit_log.py`에 있습니다. 공용 전송·문서 도우미는 설치 ZIP의 `common/`에 한 번 묶고, 설치할 때 Herdr JS 로더가 요구하는 모드에 복사합니다.
-- 기능을 수정한 뒤에는 작업 폴더에서 테스트하고, 사용자가 설치 파일 반영을 요청한 시점에만 배포본을 만듭니다. 이번 파일명은 v1.9.3이고 설치 기록과 진단에 표시되는 내부 버전은 1.9.3입니다. 기존 배포 이력은 `work/package-publish-notes.md`에 있습니다.
+- 기능을 수정한 뒤에는 작업 폴더에서 테스트하고, 사용자가 설치 파일 반영을 요청한 시점에만 배포본을 만듭니다. 이번 파일명은 v1.9.4이고 설치 기록과 진단에 표시되는 내부 버전은 1.9.4입니다. 기존 배포 이력은 `work/package-publish-notes.md`에 있습니다.
 
 다음 명령은 개발 ZIP을 푼 루트에서 실행합니다. `py`가 없는 환경에서는 `py -3`을 `python`으로 바꿉니다.
 
@@ -172,7 +180,7 @@ Windows x64 Herdr 0.1.17에서 v1.0(내부 1.3.0), v1.4.0, v1.5.0 설치본을 �
 $qa = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path "$qa/profile/layouts" -Force | Out-Null
 Copy-Item work/kit-tools/fixtures/main.json "$qa/profile/layouts/main.json"
-Expand-Archive outputs/Herdr-Mod-Kit-Windows-x64-v1.9.3.zip "$qa/install"
+Expand-Archive outputs/Herdr-Mod-Kit-Windows-x64-v1.9.4.zip "$qa/install"
 py -3 -X utf8 "$qa/install/Herdr-Mod-Kit/kit.py" install --app-home "$qa/profile"
 py -3 -X utf8 "$qa/install/Herdr-Mod-Kit/kit.py" diagnose --app-home "$qa/profile"
 node work/kit-tools/check-tabs-and-links.cjs "$qa/profile"

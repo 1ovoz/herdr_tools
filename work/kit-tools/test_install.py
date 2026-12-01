@@ -20,6 +20,21 @@ class HtmlPreviewInstallation(unittest.TestCase):
         self.assertNotIn('html_preview.py', kit.helper_files(('transfer',)))
 
 
+class KitLayout(unittest.TestCase):
+    def test_agents_and_notification_routes_are_selected_with_any_feature(self):
+        for features in ((), *((feature,) for feature in kit.FEATURES)):
+            with self.subTest(features=features):
+                base = kit.read_json(Path(__file__).parent / 'fixtures' / 'main.json')
+                base['toast'] = 'toast'
+                layout = kit.make_layout(base, features)
+                blocks = {node['id']:node for node in kit.nodes(layout)}
+                self.assertEqual(blocks['agents']['content']['mod'], 'herdr-kit-agents' if features else 'agents')
+                self.assertEqual(layout['toast'], 'herdr-kit-version' if features else 'toast')
+                self.assertEqual('herdr-kit-agents' in kit.enabled_mods(features), bool(features))
+                if features:
+                    self.assertGreaterEqual(blocks['herdr-kit-version']['size']['px'], 88)
+
+
 class Reinstall(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()

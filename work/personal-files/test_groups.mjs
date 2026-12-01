@@ -67,8 +67,11 @@ const DocumentView=vm.runInNewContext(viewSource.replace(/^import .*;$/gm,'')
     h_flex:element,v_flex:element,div:element});
 const view=new DocumentView();
 Object.assign(view,{groupId:'right',openViews:new Map(),tabScroll:{scroll_to_item(){}}});
-const released=[];
-const cx={notify(){},new:(_view,doc)=>({id:doc.id,release(){released.push(doc.id);}})};
+const released=[],closing=[];
+const cx={notify(){},new:(_view,doc)=>({id:doc.id,
+  set_props(p){if (p.closing) closing.push(doc.id);},
+  release(){assert.ok(closing.includes(doc.id),'Play receives close before the retained page is released');released.push(doc.id);}
+})};
 const [a,b]=api.groupState('right').docs;
 // Herdr runs a spawned callback's synchronous prefix in the current phase.
 // Creating a retained child is only legal after the render has returned.

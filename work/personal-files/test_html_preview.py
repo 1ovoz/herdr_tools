@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -163,3 +164,97 @@ class HtmlPreviewTests(unittest.TestCase):
                 chunks.append(image[i+8:i+8+n])
             i += 12+n
         self.assertEqual(zlib.decompress(b''.join(chunks))[1:4], bytes.fromhex('a32d51'))
+
+    def test_play_resource_interception_serves_gets_under_the_document_only(self):
+        import html_preview
+        page = html_preview.PlayResources(self.client, str(self.source))
+        (self.site / 'menu.js').write_bytes(b'document.body.dataset.open = 1')
+        for url, method in [(page.url.replace('herdr-preview.invalid', 'localhost'), 'GET'),
+                            ('file:///C:/Windows/private.html', 'GET'), (page.url, 'POST'),
+                            (page.base + '%2e%2e/secret.js', 'GET'), (page.base + 'notes.txt', 'GET')]:
+            with self.subTest(url=url):
+                with self.assertRaises((ValueError, bridge.Failure)):
+                    page.response(url, method)
+        response = page.response(page.url, 'GET')
+        headers = {h['name']: h['value'] for h in response['responseHeaders']}
+        self.assertIn('sandbox allow-scripts', headers['Content-Security-Policy'])
+        self.assertIn("worker-src 'none'", headers['Content-Security-Policy'])
+        self.assertEqual(base64.b64decode(page.response(page.base+'menu.js', 'GET')['body']),
+                         (self.site / 'menu.js').read_bytes())
+
+    def test_play_rejects_an_invalid_session_or_unknown_operation(self):
+        for session, op in [('../escape', 'frame'), ('1'*32, 'navigate')]:
+            with self.subTest(session=session, op=op):
+                with self.assertRaises(ValueError):
+                    self.call('html-play', op=op, session=session)
+
+    def test_play_slots_are_exclusive_and_are_reused_after_close(self):
+        import html_preview as html
+        sessions = self.root / 'sessions'
+        folders = [html.reserve_session(sessions) for _ in range(6)]
+        self.assertEqual({folder.name[0] for folder in folders}, set('012345'))
+        with self.assertRaises(RuntimeError):
+            html.reserve_session(sessions)
+        folders[2].rmdir()
+        self.assertEqual(html.reserve_session(sessions).name[0], folders[2].name[0])
+
+    def test_play_images_obey_byte_and_count_bounds_and_keep_each_views_latest(self):
+        import html_preview as html
+        def frame(color):
+            def chunk(kind, body):
+                return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind+body))
+            header = struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0)
+            return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                    chunk(b'IDAT', zlib.compress(bytes([0, color, 0, 0]))) + chunk(b'IEND', b''))
+        first, second = self.root/'frames'/'0', self.root/'frames'/'1'
+        size = len(frame(0))
+        other = html.store_image(frame(0), 1, 1, second, play=True)
+        for budget, count in [(2*size, 8), (8*size, 2)]:
+            with patch.object(html, 'PLAY_SLOT_BYTES', budget), patch.object(html, 'PLAY_SLOT_FRAMES', count):
+                previous = None
+                for color in range(1, 10):
+                    current = html.store_image(frame(color), 1, 1, first, play=True, previous=previous)
+                    self.assertTrue(current.is_file() and (previous is None or previous.is_file()))
+                    self.assertTrue(other.is_file())
+                    files = list(first.glob('*.png'))
+                    self.assertLessEqual(len(files), count)
+                    self.assertLessEqual(sum(p.stat().st_size for p in files), budget)
+                    previous = current
+                self.assertEqual(html.store_image(frame(9), 1, 1, first, play=True, previous=previous), previous)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows Chrome/Edge interactive capture')
+    def test_play_click_and_scroll_keep_dom_state_until_closed(self):
+        def cli(**fields):
+            request = dict(action='html-play', source=str(self.source), job='1'*32, **fields)
+            proc = subprocess.run([sys.executable, '-X', 'utf8', bridge.__file__, '--home', str(self.root),
+                                  '--hc', 'unused', '--request', json.dumps(request)],
+                                 check=True, capture_output=True, timeout=130)
+            return json.loads(proc.stdout)
+        self.source.write_text('<!doctype html><meta charset="utf-8">'
+                               '<style>*{margin:0}body{height:900px;background:#fff}'
+                               'button{height:50px;width:80px}nav{height:50px}</style>'
+                               '<button onclick="menu.hidden=false">☰</button>'
+                               '<nav id="menu" hidden onclick="document.body.style.height=\'1200px\'">menu</nav>',
+                               encoding='utf8')
+        start = cli(op='start', width=320, height=240)
+        self.assertTrue(start['ok'], start)
+        self.assertEqual((start['width'], start['height']), (320, 240))
+        session = start['session']
+        def op(name, **fields):
+            return cli(session=session, op=name, **fields)
+        try:
+            self.assertEqual(start['pagePath'], self.source.name)
+            menu = op('click', x=25, y=25)
+            self.assertNotEqual(menu['image'], start['image'])
+            result = op('click', x=25, y=68)
+            self.assertEqual(result['documentHeight'], 1200)
+            scrolled = op('scroll', x=100, y=200, deltaX=0, deltaY=260)
+            self.assertGreater(scrolled['scrollY'], 0)
+            self.assertEqual(op('frame')['scrollY'], scrolled['scrollY'])
+            resized = op('resize', width=400, height=300)
+            self.assertEqual((resized['width'], resized['height']), (400, 300))
+            self.assertEqual(resized['documentHeight'], 1200)
+        finally:
+            self.assertTrue(op('close')['ok'])
+        self.assertFalse(op('frame')['ok'])
+        self.assertFalse((self.root/'data'/'personal-files'/'html-sessions'/session).exists())
