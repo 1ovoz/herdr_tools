@@ -23,8 +23,10 @@ TABS_MOD = 'herdr-kit-tabs'
 LINKS_MOD = 'herdr-kit-links'
 VERSION_MOD = 'herdr-kit-version'
 AGENTS_MOD = 'herdr-kit-agents'
+SPACES_MOD = 'herdr-kit-spaces'
 LAYOUT_MOD_FILES = {VERSION_MOD: ('mod.json', 'main.js', 'toast.js', 'unread.js'),
-                    AGENTS_MOD: ('mod.json', 'main.js')}
+                    AGENTS_MOD: ('mod.json', 'main.js'),
+                    SPACES_MOD: ('mod.json', 'main.js')}
 NATIVE_DEPS = {
     'usage': (MODS['usage'],),
     'transfer': (MODS['transfer'],),
@@ -122,6 +124,16 @@ def nodes(node):
         yield from nodes(child)
 
 
+def route_layout_mods(layout, routes):
+    changed = False
+    for node in nodes(layout):
+        content = node.get('content')
+        if isinstance(content, dict) and content.get('mod') in routes:
+            content['mod'] = routes[content['mod']]
+            changed = True
+    return changed
+
+
 def make_layout(base, features):
     selected = set(features)
     if 'transfer' in selected or 'pdf' in selected:
@@ -150,10 +162,7 @@ def make_layout(base, features):
             header['mod']=MODS['tabs']
     if selected:
         base['toast'] = VERSION_MOD
-        for node in nodes(base):
-            content = node.get('content',{})
-            if content.get('mod') == 'agents':
-                content['mod'] = AGENTS_MOD
+        route_layout_mods(base, {'agents': AGENTS_MOD, 'spaces': SPACES_MOD})
         hosts = [(node,index) for node in nodes(base) for index,child in enumerate(node.get('children',[]))
                  if child.get('id')=='status' and child.get('content',{}).get('mod')=='workspace-status']
         if len(hosts)!=1:
@@ -324,6 +333,41 @@ def prune_backups(folder, keep_name, keep=5):
             shutil.rmtree(item,ignore_errors=True)
 
 
+def initialize_spaces_preferences(home, stage, touched, created_dirs):
+    stock = home/'data'/'spaces'
+    target_dir = home/'data'/SPACES_MOD
+    for source in stock.glob('store*.json'):
+        if not re.fullmatch(r'store(?:-[a-f0-9]{16})?\.json',source.name):
+            continue
+        target = target_dir/source.name
+        try:
+            check_target(home,source)
+            check_target(home,target)
+            if target.exists() or source.stat().st_size>8*1024**2:
+                continue
+            raw = read_json(source).get('machines.folded')
+            names = json.loads(raw)
+            if not isinstance(names,list) or any(name is not None and not isinstance(name,str) for name in names):
+                continue
+        except (OSError, ValueError, TypeError, AttributeError, KitError):
+            continue
+        relative = target.relative_to(home)
+        prepared = stage/relative
+        write_json(prepared,{'machines.folded':raw})
+        if not target_dir.is_dir():
+            target_dir.mkdir(exist_ok=True)
+            created_dirs.append(target_dir)
+        # Publish only if the clone has no existing store, even if the GUI starts writing one during installation.
+        try:
+            if os.name=='nt':
+                os.rename(prepared,target)
+            else:
+                os.link(prepared,target)
+        except FileExistsError:
+            continue
+        touched.append(relative)
+
+
 def install(options, home, app, core):
     with install_lock(home):
         install_locked(options, home, app, core)
@@ -349,18 +393,44 @@ def install_locked(options, home, app, core):
         required='.'.join(map(str,minimum))
         raise KitError(f'herdr_too_old: Herdr desktop {required} or newer is required for this selection')
     layout_path=home/'layouts'/(LAYOUT+'.json')
+    layout_relative=layout_path.relative_to(home).as_posix()
     old_owned={key for key in state.get('files',{})}
     needed=enabled_mods(features)
     for mod in needed:
         target=home/'mods'/mod
         if target.exists() and not any(path.startswith(f'mods/{mod}/') for path in old_owned):
             raise KitError(f'mod_name_conflict: {mod} already exists')
-    if layout_path.exists() and f'layouts/{layout_path.name}' not in old_owned:
+    if layout_path.exists() and layout_relative not in old_owned:
         raise KitError(f'layout_name_conflict: {layout_path.name} already exists')
     machine=options.usage_machine if options.usage_machine is not None else state.get('usage_machine', 'lab' if state else None)
     if isinstance(machine,str) and machine.lower()=='local':
         machine=None
     layout=make_layout(read_json(system_layout(home)),features)
+    check_target(home,layout_path)
+    layout_previous=hash_file(layout_path)
+    saved_layout_hash=state.get('files',{}).get(layout_relative)
+    old_customized=bool(state.get('layout_customized'))
+    customized=False
+    keep_layout_bytes=False
+    layout_conflict=f'local_file_conflict: preserve or move the modified file before retrying: {layout_relative}'
+    layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
+    migrate_layout=layout_modified and state.get('version')==VERSION and features==tuple(state.get('features',()))
+    if migrate_layout:
+        try:
+            installed_layout=read_json(layout_path)
+            # Refresh only the stock Spaces route. Other layout entries and click-state files stay intact.
+            keep_layout_bytes=not features or not route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
+            customized=installed_layout!=layout
+            layout=installed_layout
+        except (ValueError, TypeError, AttributeError) as error:
+            raise KitError(layout_conflict) from error
+    elif layout_previous is not None and old_customized:
+        raise KitError(layout_conflict)
+
+    def check_layout_unchanged():
+        if hash_file(layout_path)!=layout_previous:
+            raise KitError(layout_conflict)
+
     key_path=home/'keys.json'
     key_previous=hash_file(key_path)
     def check_keys_unchanged():
@@ -411,32 +481,40 @@ def install_locked(options, home, app, core):
             if not ok:
                 raise KitError('pdf_renderer_failed: a Windows x64 Python is required for PDF')
         staged_layout=stage/'layouts'/layout_path.name
-        write_json(staged_layout,layout)
-        staged_targets[staged_layout.relative_to(stage).as_posix()]=staged_layout
+        if keep_layout_bytes:
+            staged_layout.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(layout_path,staged_layout)
+        else:
+            write_json(staged_layout,layout)
+        staged_targets[layout_relative]=staged_layout
         if keys is not None:
             write_json(stage/'keys.json',keys)
             staged_targets['keys.json']=stage/'keys.json'
         touched=[]
         created_dirs=[]
+        checks={'keys.json':check_keys_unchanged, layout_relative:check_layout_unchanged}
         try:
             for relative,source in staged_targets.items():
                 target=home/relative
                 check_target(home,target)
-                check=check_keys_unchanged if relative=='keys.json' else None
+                check=checks.get(relative)
                 if check:
                     check()
                 if target.exists():
                     actual=hash_file(target)
                     if actual==hash_file(source):
                         continue
-                    if relative!='keys.json' and (relative not in old_owned or actual!=state['files'][relative]):
+                    allowed=relative=='keys.json' or (relative==layout_relative and migrate_layout)
+                    if not allowed and (relative not in old_owned or actual!=state['files'][relative]):
                         raise KitError(f'local_file_conflict: preserve or move the modified file before retrying: {relative}')
                     saved=backup/relative
                     saved.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copy2(target,saved)
                 copy_atomic(source,target,before_replace=check,created_dirs=created_dirs)
                 touched.append(relative)
-            changed=touched or state.get('version')!=VERSION or state.get('features')!=list(features) or state.get('usage_machine')!=machine
+            if SPACES_MOD in needed:
+                initialize_spaces_preferences(home,stage,touched,created_dirs)
+            changed=touched or state.get('version')!=VERSION or state.get('features')!=list(features) or state.get('usage_machine')!=machine or customized!=old_customized
             if state_file.exists() and changed:
                 backup.mkdir(parents=True,exist_ok=True)
                 shutil.copy2(state_file,backup/'install.json')
@@ -444,6 +522,7 @@ def install_locked(options, home, app, core):
             records={**state.get('files',{}),**{relative:hash_file(home/relative) for relative in staged_targets if relative!='keys.json'}}
             write_json(state_file,{'owner':LAYOUT,'version':VERSION,'app_version':app_version,'features':list(features),
                                    'usage_machine':machine,'files':records,'owns_tab_key':owns_tab_key,
+                                   'layout_customized':customized,
                                    'upstream':upstream(home),'backup':stamp if backup.exists() else state.get('backup')})
         except BaseException:
             for relative in reversed(touched):

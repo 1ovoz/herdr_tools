@@ -10,6 +10,8 @@ HTML의 **재생**을 누르면 Herdr 탭 안에서 메뉴와 버튼을 사용�
 
 ![선택 영역 바로 아래에서 수정 요청을 입력하는 Herdr 화면](docs/screenshots/document-annotations.png)
 
+**Spaces 목록**에서 긴 워크스페이스 이름은 텍스트 영역의 약 70%까지 표시됩니다. 짧은 이름 옆에는 저장소와 브랜치 정보가 남은 폭을 사용합니다. 같은 v1.9.4를 이미 설치했다면 새 ZIP으로 재설치하면 적용됩니다. [Spaces 표시 예시](docs/screenshots/spaces-title-width.png)
+
 Agents 상태 그룹 사이에 구분선이 표시됩니다. 하단의 버전 표시를 클릭하면 미확인 알림을 읽을 수 있습니다. 세션을 확인하면 해당 세션의 알림 수가 줄어듭니다. 기본 Windows Herdr 0.1.18에서 숫자를 표시하는 위치는 앱 하단입니다.
 
 [Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.4.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.4.zip) · [SHA-256](outputs/SHA256SUMS)

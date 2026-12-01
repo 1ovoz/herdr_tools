@@ -13,6 +13,8 @@ for enabled in (features for count in range(len(kit.FEATURES)+1) for features in
     layout=kit.make_layout(copy.deepcopy(source),enabled)
     nodes={node.get('id'):node for node in kit.nodes(layout)}
     assert ('herdr-kit-usage' in nodes)==('usage' in enabled)
+    assert nodes['spaces']['content']['mod']==('herdr-kit-spaces' if enabled else 'spaces')
+    assert ('herdr-kit-spaces' in kit.enabled_mods(enabled))==bool(enabled)
     file_node=nodes['files']['content']
     if 'pdf' in enabled or 'transfer' in enabled:
         assert file_node['mod']=='herdr-kit-files'

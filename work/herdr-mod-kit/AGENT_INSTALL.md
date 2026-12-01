@@ -12,3 +12,5 @@ py -3 -X utf8 .\kit.py diagnose
 ```
 
 Herdr 앱을 한 번 실행해 기본 레이아웃을 생성해야 합니다. 옵션과 테스트 대안은 ZIP 내부 `README.md`를 참고하세요. 앱 업데이트 뒤 문제가 생겼다면 `diagnose --features usage`, `diagnose --features transfer`, `diagnose --features pdf`, `diagnose --features tabs`를 각각 실행합니다. 실패한 네이티브 검사의 자세한 오류는 `--verbose`로 확인할 수 있습니다. Mac 설치는 별도 검증 후 진행합니다.
+
+이 ZIP에는 Spaces 제목 폭을 조정한 v1.9.4 갱신이 들어 있습니다. 기존 v1.9.4에도 같은 명령으로 적용하며 `diagnose`의 `herdr-kit-spaces=ok`를 확인합니다.

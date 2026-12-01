@@ -21,7 +21,7 @@ class HtmlPreviewInstallation(unittest.TestCase):
 
 
 class KitLayout(unittest.TestCase):
-    def test_agents_and_notification_routes_are_selected_with_any_feature(self):
+    def test_spaces_agents_and_notification_routes_are_selected_with_any_feature(self):
         for features in ((), *((feature,) for feature in kit.FEATURES)):
             with self.subTest(features=features):
                 base = kit.read_json(Path(__file__).parent / 'fixtures' / 'main.json')
@@ -29,8 +29,10 @@ class KitLayout(unittest.TestCase):
                 layout = kit.make_layout(base, features)
                 blocks = {node['id']:node for node in kit.nodes(layout)}
                 self.assertEqual(blocks['agents']['content']['mod'], 'herdr-kit-agents' if features else 'agents')
+                self.assertEqual(blocks['spaces']['content']['mod'], 'herdr-kit-spaces' if features else 'spaces')
                 self.assertEqual(layout['toast'], 'herdr-kit-version' if features else 'toast')
                 self.assertEqual('herdr-kit-agents' in kit.enabled_mods(features), bool(features))
+                self.assertEqual('herdr-kit-spaces' in kit.enabled_mods(features), bool(features))
                 if features:
                     self.assertGreaterEqual(blocks['herdr-kit-version']['size']['px'], 88)
 
@@ -108,6 +110,65 @@ class Reinstall(unittest.TestCase):
             self.install(None)
         self.assertEqual(self.target.read_text(),'local edit')
         self.assertEqual(self.state_file.read_bytes(),before)
+
+    def test_same_version_upgrade_preserves_resized_layout_and_stock_spaces(self):
+        layout_path = self.profile/'layouts/herdr-mod-kit.json'
+        layout = kit.read_json(layout_path)
+        spaces = next(node for node in kit.nodes(layout) if node['id']=='spaces')
+        spaces['content']['mod'] = 'spaces'
+        kit.write_json(layout_path, layout)
+        state = kit.read_json(self.state_file)
+        state['files']['layouts/herdr-mod-kit.json'] = kit.hash_file(layout_path)
+        kit.write_json(self.state_file, state)
+
+        stock = self.profile/'mods/spaces/main.js'
+        stock.parent.mkdir(parents=True)
+        stock.write_bytes(b'local Spaces code')
+        sidebar = next(node for node in kit.nodes(layout) if node['id']=='sidebar')
+        sidebar['size'] = {'px': 321}
+        kit.write_json(layout_path, layout)
+        resized = layout_path.read_bytes()
+        self.install(None)
+        spaces['content']['mod'] = 'herdr-kit-spaces'
+        self.assertEqual(kit.read_json(layout_path), layout)
+        backup = kit.read_json(self.state_file)['backup']
+        self.assertEqual((self.state_file.parent/'backups'/backup/'layouts/herdr-mod-kit.json').read_bytes(), resized)
+        self.assertEqual(stock.read_bytes(), b'local Spaces code')
+        self.install(None)
+        self.assertEqual(kit.read_json(layout_path), layout)
+
+        with self.assertRaisesRegex(kit.KitError,'local_file_conflict'):
+            self.install(('transfer','tabs'))
+        self.assertEqual(kit.read_json(layout_path), layout)
+
+    def test_upgrade_does_not_replace_custom_spaces_route(self):
+        layout_path = self.profile/'layouts/herdr-mod-kit.json'
+        layout = kit.read_json(layout_path)
+        spaces = next(node for node in kit.nodes(layout) if node['id']=='spaces')
+        spaces['content']['mod'] = 'my-spaces'
+        kit.write_json(layout_path, layout)
+        before = layout_path.read_bytes()
+        self.install(None)
+        self.assertEqual(layout_path.read_bytes(), before)
+        self.install(None)
+        self.assertEqual(layout_path.read_bytes(), before)
+
+    def test_copy_stock_machine_folding_only_to_new_spaces_stores(self):
+        stock = self.profile/'data/spaces'
+        usual = stock/'store.json'
+        with_props = stock/'store-0123456789abcdef.json'
+        kit.write_json(usual, {'machines.folded':'[null,"lab"]','machines.reconnecting':'{}'})
+        kit.write_json(with_props, {'machines.folded':'["lab"]'})
+        before = {item:item.read_bytes() for item in (usual,with_props)}
+        self.install(None)
+        clone = self.profile/'data/herdr-kit-spaces'
+        self.assertEqual(kit.read_json(clone/usual.name), {'machines.folded':'[null,"lab"]'})
+        self.assertEqual(kit.read_json(clone/with_props.name), {'machines.folded':'["lab"]'})
+        kit.write_json(clone/usual.name, {'machines.folded':'[]'})
+        self.install(None)
+        self.assertEqual(kit.read_json(clone/usual.name), {'machines.folded':'[]'})
+        for item,value in before.items():
+            self.assertEqual(item.read_bytes(),value)
 
     def test_install_lock_blocks_second_installer_and_releases(self):
         with kit.install_lock(self.profile):

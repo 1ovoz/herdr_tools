@@ -9,12 +9,23 @@ import tempfile
 from zipfile import ZipFile
 
 
+def nodes(value):
+    if isinstance(value,dict):
+        yield value
+        for child in value.values():
+            yield from nodes(child)
+    elif isinstance(value,list):
+        for child in value:
+            yield from nodes(child)
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('previous',type=Path)
     parser.add_argument('current',type=Path)
     parser.add_argument('--features', help='Install the previous archive with a specific comma-separated feature selection')
-    parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with updated Usage code')
+    parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with the same version')
+    parser.add_argument('--resized-layout', action='store_true', help='Keep a locally resized layout across the Spaces refresh')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='herdr-upgrade-') as tmp:
         root=Path(tmp)
@@ -33,7 +44,16 @@ def main():
         agents.mkdir(parents=True)
         (agents/'mod.json').write_text('{"place":"none"}',encoding='utf8')
         (agents/'main.js').write_text('import { View, div } from "gpui-kit";\nexport default class Agents extends View { render() { return div(); } }\n',encoding='utf8')
-        originals={p:p.read_bytes() for p in (keys,layout,settings,shared,agents/'mod.json',agents/'main.js')}
+        spaces=profile/'mods'/'spaces'
+        shutil.copytree(agents,spaces)
+        stock_storage=profile/'data'/'spaces'/'store.json'
+        stock_storage.parent.mkdir(parents=True)
+        folded='[null,"lab"]'
+        stock_storage.write_text(json.dumps({'machines.folded':folded,'machines.reconnecting':'{}'}),encoding='utf8')
+        clicks=profile/'layouts'/'.state'/'herdr-mod-kit.json'
+        clicks.parent.mkdir()
+        clicks.write_text('{}',encoding='utf8')
+        originals={p:p.read_bytes() for p in (keys,layout,settings,shared,clicks,stock_storage,*agents.iterdir(),*spaces.iterdir())}
         state=profile/'data'/'herdr-mod-kit'/'install.json'
         for label,archive in [('previous',args.previous),('current',args.current)]:
             with ZipFile(archive) as zipped:
@@ -46,30 +66,33 @@ def main():
         selection=('--features',args.features) if args.features else ()
         run('previous','install','--usage-machine','previous-machine',*selection)
         old=json.loads(state.read_text(encoding='utf8'))
+        installed=profile/'layouts'/'herdr-mod-kit.json'
+        prior_layout=json.loads(installed.read_text(encoding='utf8'))
+        if args.resized_layout:
+            sidebar=next(node for node in nodes(prior_layout) if node.get('id')=='sidebar')
+            sidebar['size']={'px':321}
+            installed.write_text(json.dumps(prior_layout,indent=2)+'\n',encoding='utf8')
+        prior_bytes=installed.read_bytes()
         run('current','install')
         new=json.loads(state.read_text(encoding='utf8'))
+        previous_package=root/'previous'/'Herdr-Mod-Kit'
+        package=root/'current'/'Herdr-Mod-Kit'
+        spaces_module=Path('mods/herdr-kit-spaces/main.js')
+        spaces_refresh=(package/spaces_module).is_file() and not (previous_package/spaces_module).is_file()
         if args.same_version:
             assert old['version'] == new['version']
-            usage = Path('mods/herdr-kit-usage/main.js')
-            current = (root/'current'/'Herdr-Mod-Kit'/usage).read_bytes()
-            assert (root/'previous'/'Herdr-Mod-Kit'/usage).read_bytes() != current
-            assert (profile/usage).read_bytes() == current
+            changed_module=spaces_module if spaces_refresh else Path('mods/herdr-kit-usage/main.js')
+            current=(package/changed_module).read_bytes()
+            previous=previous_package/changed_module
+            assert not previous.exists() or previous.read_bytes()!=current
+            assert (profile/changed_module).read_bytes()==current
         else:
             assert old['version'] != new['version']
         assert new['features']==old['features'] and new['usage_machine']=='previous-machine'
         assert (profile/'mods'/'herdr-kit-version'/'main.js').is_file()
-        kit_layout=json.loads((profile/'layouts'/'herdr-mod-kit.json').read_text(encoding='utf8'))
-        def nodes(value):
-            if isinstance(value,dict):
-                yield value
-                for child in value.values():
-                    yield from nodes(child)
-            elif isinstance(value,list):
-                for child in value:
-                    yield from nodes(child)
+        kit_layout=json.loads(installed.read_text(encoding='utf8'))
         assert any(n.get('mod')=='herdr-kit-version' and n['props']['version']==new['version']
                    for n in nodes(kit_layout))
-        package=root/'current'/'Herdr-Mod-Kit'
         if (package/'mods'/'herdr-kit-agents').is_dir():
             assert kit_layout['toast']=='herdr-kit-version'
             assert any(n.get('mod')=='herdr-kit-agents' for n in nodes(kit_layout))
@@ -84,11 +107,27 @@ def main():
                     assert (profile/path).read_bytes()==(package/path).read_bytes()
                 else:
                     assert not (profile/path).exists()
-        assert (state.parent/'backups'/new['backup']/'install.json').is_file()
+        backup=state.parent/'backups'/new['backup']
+        assert (backup/'install.json').is_file()
+        if spaces_refresh:
+            space_block=next(node for node in nodes(kit_layout) if node.get('id')=='spaces')
+            assert space_block['content']['mod']=='herdr-kit-spaces'
+            new_store=profile/'data'/'herdr-kit-spaces'/'store.json'
+            assert json.loads(new_store.read_text(encoding='utf8'))=={'machines.folded':folded}
+            new_store.write_text(json.dumps({'machines.folded':'[]'}),encoding='utf8')
+        if args.resized_layout:
+            old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
+            old_spaces['content']['mod']='herdr-kit-spaces'
+            assert kit_layout==prior_layout
+            assert (backup/'layouts'/'herdr-mod-kit.json').read_bytes()==prior_bytes
         run('current','install')
         run('current','diagnose')
+        if spaces_refresh:
+            assert json.loads(new_store.read_text(encoding='utf8'))=={'machines.folded':'[]'}
+        if args.resized_layout:
+            assert json.loads(installed.read_text(encoding='utf8'))==kit_layout
         assert all(p.read_bytes()==value for p,value in originals.items())
-        print(f"Verified {old['version']} -> {new['version']} -> reinstall ({','.join(new['features'])}); keys, settings, layout, stock Agents and usage sources preserved.")
+        print(f"Verified {old['version']} -> {new['version']} -> reinstall ({','.join(new['features'])}); keys, settings, layouts, stock Agents, stock Spaces and usage sources preserved.")
 
 
 if __name__=='__main__':
