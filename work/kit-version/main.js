@@ -2,11 +2,16 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as herdr from "herdr";
 import { props, theme, shared, setShared, openOverlay, closeOverlay, run, window, focused, checking } from "herdr";
-import { accumulate, acknowledge, unreadCount } from "./unread.js";
+import { accumulate, acknowledge, unreadCount, recent } from "./unread.js";
 import { renderToast } from "./toast.js";
 
 const KEY = "herdr-kit.unread";
-const entries = () => shared(KEY) || [];
+function entries() {
+  const stored=shared(KEY) || [];
+  const list=recent(stored);
+  if (!Array.isArray(stored) || stored.length!==list.length || list.some((item,i)=>item!==stored[i])) setShared(KEY,list);
+  return list;
+}
 const badge = count => count > 99 ? "99+" : String(count);
 
 export default class KitVersion extends View {

@@ -151,7 +151,7 @@ class RemoteClient:
         if self.on:
             # Whole-file hashes can take longer than a chunk.
             seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish') else 60
-            if action=='html-resource':seconds=10
+            if action in ('html-resource','html-resources'):seconds=10
             # -I: the host's home folder is the working directory there, and must not supply modules.
             command=[self.hc,'exec','--timeout',str(seconds),'--on',self.on,'-i','python3','-I','-c',REMOTE]
             try:
@@ -186,7 +186,7 @@ def mark_download(path):
 
 def open_download(result):
     path=Path(result['path'])
-    if path.suffix.lower() in {'.pdf','.txt','.log','.png','.jpg','.jpeg','.gif','.bmp'} and result.get('zone_marked',True):
+    if path.suffix.lower() in {'.pdf','.txt','.log','.png','.jpg','.jpeg','.gif','.bmp'} and result.get('zone_marked') is True:
         os.startfile(str(path))
     else:
         result['message']='Saved. Open this file manually from its destination.'
@@ -204,7 +204,7 @@ def discard(client, state):
         return
     part=Path(state['part'])
     if part.name.startswith(('.herdr-upload-','.herdr-download-')) and part.name.endswith('.part') and not part.is_symlink():
-        with suppress(OSError):part.unlink(missing_ok=True)
+        with suppress(OSError):file_host.finish_stage(part,remove=True)
 
 def upload(client, source, target_dir, overwrite=False, progress=None, control=None, resume=None):
     control=control or Control()
@@ -269,7 +269,7 @@ def upload_stage(client, source, target, overwrite, progress, control, before, s
         sha=digest.hexdigest() if digest else file_digest(source)
         if before!=file_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
         return client.request('finish',path=target,part=part,overwrite=overwrite,size=position,sha256=sha,
-                              identity=identity[:2] if positional else identity)
+                              identity=identity[:2] if positional else identity,birth=identity[4] if len(identity)>4 else 0)
     except Failure as error:
         if error.code=='connection' and positional and offset:
             # The link has carried chunks of this size, so this is an interruption: a retry continues from here.
@@ -292,7 +292,9 @@ def resumed_part(directory, state, prefix):
     return part,offset
 
 def publish_download(part, target, overwrite, private=False, keep_both=False):
-    if os.name!='nt' and not private:os.chmod(part,file_host.publish_mode(target,overwrite))
+    if os.name!='nt' and not private:
+        with Path(part).open('rb') as staged:
+            file_host.prepare_publish(staged.fileno(),target,overwrite and not keep_both)
     if keep_both:
         for number in count(1):
             candidate = target.with_name(f'{target.stem} ({number}){target.suffix}')
@@ -322,8 +324,7 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
         info,step=resume['info'],resume['step']
     else:
         info=info or client.request('stat',path=source,hash_limit=HASH_LIMIT)
-        file_host.sweep_stale(directory)
-        fd,name_part=tempfile.mkstemp(prefix='.herdr-download-',suffix='.part',dir=directory);os.close(fd)
+        fd,name_part=file_host.new_stage(directory,'.herdr-download-');os.close(fd)
         part,offset,step=Path(name_part),0,0
     total=info['size']
     digest=None if offset else hashlib.sha256()
@@ -380,7 +381,7 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
         return {'path':str(target),'size':offset,'sha256':actual,'zone_marked':marked}
     finally:
         if not keep:
-            with suppress(OSError):part.unlink(missing_ok=True)
+            with suppress(OSError):file_host.finish_stage(part,remove=True)
 
 def local_copy(source, target, overwrite, prefix, progress, control, resume, keep_both=False):
     """Copy between folders of this computer in one pass, without the chunk protocol used for other machines."""
@@ -392,8 +393,7 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
             raise Failure('changed','The source changed. Retry.')
         part,offset=resumed_part(target.parent,resume,prefix)
     else:
-        file_host.sweep_stale(target.parent)
-        fd,name=tempfile.mkstemp(prefix=prefix,suffix='.part',dir=target.parent);os.close(fd)
+        fd,name=file_host.new_stage(target.parent,prefix);os.close(fd)
         part,offset=Path(name),0
     digest=None if offset else hashlib.sha256()
     keep=False
@@ -414,11 +414,12 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
         if before!=file_revision(source) or offset!=before[0]:raise Failure('changed','The source changed. Retry.')
         sha=digest.hexdigest() if digest else file_digest(part)
         control.check()
+        marked=file_host.preserve_zone(source,part)
         target=publish_download(part,target,overwrite,keep_both=keep_both)
-        return {'path':str(target),'size':offset,'sha256':sha}
+        return {'path':str(target),'size':offset,'sha256':sha,'zone_marked':marked}
     finally:
         if not keep:
-            with suppress(OSError):part.unlink(missing_ok=True)
+            with suppress(OSError):file_host.finish_stage(part,remove=True)
 
 def local_upload(source, target_dir, overwrite=False, progress=None, control=None, resume=None):
     source=Path(source)
@@ -435,7 +436,7 @@ def local_download(source, target_dir, overwrite=False, progress=None, filename=
     directory=Path(target_dir);directory.mkdir(parents=True,exist_ok=True)
     target=directory/safe_leaf(filename or source.name)
     if os.path.lexists(target) and not overwrite and not keep_both: raise Failure('exists','A file with this name already exists. Replace it?',resume)
-    return {**local_copy(source,target,overwrite,'.herdr-download-',progress,control,resume,keep_both),'zone_marked':True}
+    return local_copy(source,target,overwrite,'.herdr-download-',progress,control,resume,keep_both)
 
 def downloads_folder():
     if os.name=='nt':
@@ -597,18 +598,18 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
     finally:
         if not keep:discard(client,state)
 
-def write_png(bitmap, stream):
+def write_pdf_png(pixels, width, height, stream):
+    """Encode broker-validated, fixed-length RGBA rows into a PNG."""
+    from pdf_sandbox import read_bytes
     def chunk(kind,data):
         stream.write(struct.pack('>I',len(data))+kind)
         stream.write(data)
         stream.write(struct.pack('>I',zlib.crc32(data,zlib.crc32(kind))&0xffffffff))
-    data=memoryview(bitmap.buffer).cast('B')
     compressor=zlib.compressobj(1)
     stream.write(b'\x89PNG\r\n\x1a\n')
-    chunk(b'IHDR',struct.pack('>IIBBBBB',bitmap.width,bitmap.height,8,6,0,0,0))
-    for y in range(bitmap.height):
-        start=y*bitmap.stride
-        block=compressor.compress(b'\0'+data[start:start+bitmap.width*4])
+    chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,6,0,0,0))
+    for _ in range(height):
+        block=compressor.compress(b'\0'+read_bytes(pixels,width*4))
         if block:chunk(b'IDAT',block)
     chunk(b'IDAT',compressor.flush())
     chunk(b'IEND',b'')
@@ -717,89 +718,114 @@ try {
         width,height=struct.unpack('>II',stream.read(24)[16:24])
     return dict(image=str(target),width=width,height=height)
 
-def page_chars(pdfium, page):
-    """Characters in reading order, each with its box as fractions of the page image (left, top, right, bottom)."""
-    try:textpage=page.get_textpage()
-    except pdfium.PdfiumError:return []
-    try:
-        raw=pdfium.raw;span=100000
-        def device(x,y):
-            dx=ctypes.c_int();dy=ctypes.c_int()
-            if not raw.FPDF_PageToDevice(page.raw,0,0,span,span,0,x,y,ctypes.byref(dx),ctypes.byref(dy)):return None
-            return dx.value/span,dy.value/span
-        # The page-to-image mapping is affine and carries the page's rotation and crop, so three points give it
-        # for every character on the page.
-        origin,along,up=device(0,0),device(1000,0),device(0,1000)
-        mapped=None not in (origin,along,up)
-        if mapped:
-            ox,oy=origin
-            ax,ay,bx,by=(along[0]-ox)/1000,(along[1]-oy)/1000,(up[0]-ox)/1000,(up[1]-oy)/1000
-        left=ctypes.c_double();right=ctypes.c_double();bottom=ctypes.c_double();top=ctypes.c_double()
-        box=(ctypes.byref(left),ctypes.byref(right),ctypes.byref(bottom),ctypes.byref(top))
-        handle=textpage.raw;unicode=raw.FPDFText_GetUnicode;charbox=raw.FPDFText_GetCharBox
-        chars=[]
-        for index in range(min(textpage.count_chars(),50000)):
-            code=unicode(handle,index)
-            text=chr(code) if 0<code<=0x10ffff and not 0xD800<=code<=0xDFFF else ''
-            rect=None
-            if mapped and text.strip() and charbox(handle,index,*box):
-                x0=ax*left.value+bx*bottom.value+ox;x1=ax*right.value+bx*top.value+ox
-                y0=ay*left.value+by*bottom.value+oy;y1=ay*right.value+by*top.value+oy
-                rect=[round(max(0,min(1,v)),5) for v in (min(x0,x1),min(y0,y1),max(x0,x1),max(y0,y1))]
-            chars.append({'t':text,'r':rect})
-        return chars
-    finally:textpage.close()
-
 def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, include_chars=True):
-    """Render several pages of one document in one run. `include_chars` may name a choice per page."""
+    """Decode in a Windows AppContainer. The broker chooses every cache path and image dimension."""
+    import pdf_sandbox as sandbox
+    if os.name!='nt':raise Failure('renderer','PDF preview requires the Windows sandbox.')
+    if not page_indexes:raise Failure('pdf','No page was requested.')
     vendor=str(Path(__file__).parent/'vendor')
-    if vendor not in sys.path:sys.path.insert(0,vendor)
-    try:import pypdfium2 as pdfium
-    except ImportError:raise Failure('renderer','PDF renderer is missing. Reinstall the personal-files helper.')
-    max_edge=4096
-    width=max(300,min(max_edge,int(width)))
-    path=Path(path);stamp=file_revision(path)
+    path,cache=Path(path),Path(cache)
+    stamp=file_revision(path)
     identity=hashlib.sha256((str(path)+str(stamp)).encode()).hexdigest()
-    with pdfium.PdfDocument(str(path)) as pdf:
-        count=len(pdf)
-        if not count:raise Failure('pdf','This PDF has no pages.')
-        value={'pages':count,'pdf':str(path),'rendered':[]}
-        budget=MAX_BATCH_CHARS
-        if not page_indexes:raise Failure('pdf','No page was requested.')
-        for position,requested in enumerate(page_indexes):
-            page_index=max(0,min(count-1,int(requested)))
-            wanted=include_chars[position] if isinstance(include_chars,list) else include_chars
-            page=pdf[page_index]
-            try:
-                pw,ph=page.get_size()
-                scale=min(width/max(pw,1),max_edge/max(ph,1))
-                pixel_width=max(1,math.ceil(pw*scale));pixel_height=max(1,math.ceil(ph*scale))
-                result=Path(cache)/f'{identity}-{page_index}-{pixel_width}x{pixel_height}.png'
-                result.parent.mkdir(parents=True,exist_ok=True)
-                if not result.exists():
-                    bitmap=page.render(scale=scale,rev_byteorder=True,force_bitmap_format=pdfium.raw.FPDFBitmap_BGRA)
+    width=max(300,min(sandbox.MAX_EDGE,int(width)))
+    budget=MAX_BATCH_CHARS
+    value={'pdf':str(path),'rendered':[]}
+    cache.mkdir(parents=True,exist_ok=True)
+    try:
+        worker=sandbox.runtime(vendor)
+        with sandbox.launch(worker,path) as (requests,replies):
+            count,=sandbox.unpack(replies,'<i')
+            if not 1<=count<=sandbox.MAX_PAGES:raise ValueError('Invalid page count')
+            value['pages']=count
+            requests.write(struct.pack('<?',bool(include_sizes)))
+            if include_sizes:
+                data=sandbox.read_bytes(replies,count*8)
+                value['sizes']=[list(sandbox.page_size(pair)) for pair in struct.iter_unpack('<ff',data)]
+            for position,requested in enumerate(page_indexes):
+                page_index=max(0,min(count-1,int(requested)))
+                wanted=include_chars[position] if isinstance(include_chars,list) else include_chars
+                requests.write(struct.pack('<i',page_index))
+                pw,ph=sandbox.page_size(sandbox.unpack(replies,'<ff'))
+                scale=min(width/max(pw,1),sandbox.MAX_EDGE/max(ph,1))
+                w=max(1,min(width,math.ceil(pw*scale)))
+                h=max(1,min(sandbox.MAX_EDGE,math.ceil(ph*scale)))
+                result=cache/f'{identity}-{page_index}-{w}x{h}.png'
+                pixels=not result.exists()
+                requests.write(struct.pack('<ii??',w,h,pixels,bool(wanted)))
+                if pixels:
+                    temp=result.with_name(result.name+'.'+uuid.uuid4().hex+'.part')
                     try:
-                        temp=result.with_name(result.name+'.'+uuid.uuid4().hex+'.part')
-                        try:
-                            with temp.open('xb') as stream:write_png(bitmap,stream)
-                            os.replace(temp,result)
-                        finally:temp.unlink(missing_ok=True)
-                    finally:bitmap.close()
+                        with temp.open('xb') as stream:write_pdf_png(replies,w,h,stream)
+                        os.replace(temp,result)
+                    finally:temp.unlink(missing_ok=True)
+                chars=sandbox.characters(replies) if wanted else []
                 mark_used(result)
-                chars=page_chars(pdfium,page) if wanted else []
-            finally:page.close()
-            value['rendered'].append({'image':str(result),'page':page_index,'width':pixel_width,'height':pixel_height,'chars':chars})
-            budget-=len(chars)
-            # One reply stays well under the host's output limit. The viewer asks again for pages left out.
-            if budget<=0:break
-        prune_cache(result.parent,r'[a-f0-9]{64}-\d+-(?:\d+|\d+x\d+)\.png',PAGE_CACHE_BYTES,result)
-        if include_sizes:
-            value['sizes']=[list(pdf.get_page_size(i)) for i in range(count)]
-        return value
+                value['rendered'].append(dict(image=str(result),page=page_index,width=w,height=h,chars=chars))
+                budget-=len(chars)
+                if budget<=0:break
+            requests.write(struct.pack('<i',-1))
+    except ValueError as error:
+        raise Failure('pdf','Cannot decode this PDF. Check the document and its preview limits.') from error
+    except (OSError,subprocess.SubprocessError) as error:
+        raise Failure('renderer','Windows PDF sandbox unavailable. Reinstall the personal-files helper.') from error
+    prune_cache(cache,r'[a-f0-9]{64}-\d+-(?:\d+|\d+x\d+)\.png',PAGE_CACHE_BYTES,result)
+    return value
 
 def render_pdf(path, page_index, width, cache, include_sizes=False, include_chars=True):
     value=render_pdf_pages(path,[page_index],width,cache,include_sizes,include_chars)
     return {**value.pop('rendered')[0],**value}
+
+def annotation_clip(home, root, request):
+    relative=Path(request['image'])
+    source=(home/relative).resolve(strict=True)
+    frame_root=(root/'html-play-frames').resolve()
+    if (relative.is_absolute() or not re.fullmatch(r'[0-9a-f]{64}\.png',source.name)
+            or not (source.parent==(root/'html').resolve() or
+                    source.parent.parent==frame_root and source.parent.name in tuple('012345'))):
+        raise ValueError('Invalid annotation image.')
+    with source.open('rb') as stream:
+        header=stream.read(24)
+    if header[:8]!=b'\x89PNG\r\n\x1a\n' or header[12:16]!=b'IHDR':
+        raise ValueError('Invalid annotation PNG.')
+    w,h=struct.unpack('>II',header[16:24])
+    rect=request['pixels']
+    if len(rect)!=4 or not all(type(n) is int for n in rect) or not (0<w*h<=12000000):
+        raise ValueError('Invalid annotation area.')
+    x,y,width,height=rect
+    left,top=max(0,x),max(0,y)
+    right,bottom=min(w,x+width),min(h,y+height)
+    if left>=right or top>=bottom:raise ValueError('The selection is outside the image.')
+    coords=[left,top,right-left,bottom-top]
+    key=hashlib.sha256(json.dumps([source.name,coords]).encode()).hexdigest()
+    directory=root/'annotation-clips'
+    directory.mkdir(parents=True,exist_ok=True)
+    target=directory/(key+'.png')
+    if not target.exists():
+        script="""[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+$ErrorActionPreference='Stop'
+$q=([Console]::In.ReadToEnd() | ConvertFrom-Json)
+Add-Type -AssemblyName System.Drawing
+$image=[Drawing.Bitmap]::new([string]$q.source)
+try {
+    $rect=[Drawing.Rectangle]::new($q.rect[0],$q.rect[1],$q.rect[2],$q.rect[3])
+    $clip=$image.Clone($rect,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try { $clip.Save([string]$q.out,[Drawing.Imaging.ImageFormat]::Png) } finally { $clip.Dispose() }
+} finally { $image.Dispose() }"""
+        with tempfile.NamedTemporaryFile(dir=directory,suffix='.part',delete=False) as tmp:
+            temporary=Path(tmp.name)
+        try:
+            shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+            result=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',script],
+                input=json.dumps(dict(source=str(source),out=str(temporary),rect=coords)).encode('ascii'),
+                capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode:raise ValueError('Could not export the selected image.')
+            with suppress(FileExistsError):file_host.publish_new_file(temporary,target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    mark_used(target)
+    prune_cache(directory,r'[0-9a-f]{64}\.png',32*1024**2,target)
+    return {'path':str(target)}
+
 
 def sweep_jobs(folder):
     # Progress snapshots and cancel requests of helpers that were ended before removing their own.
@@ -853,6 +879,13 @@ def main():
         if action=='revision':
             result=client.request('revision',path=q['source']) if q.get('on') else {'revision':list(file_revision(Path(q['source'])))}
             result['revision']=[str(number) for number in result['revision']]
+        elif action=='annotation-store':
+            name=hashlib.sha256(q['key'].encode('utf8')).hexdigest()
+            folder=root/'annotations'
+            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+            result={'path':str(folder/(name+'.json'))}
+        elif action=='annotation-clip':
+            result=annotation_clip(Path(args.home),root,q)
         elif action=='text':
             result=client.request('text',path=q['source'])
             if Path(q['source']).suffix.lower() in ('.htm', '.html') and result['text'] is not None:
@@ -880,7 +913,7 @@ def main():
         elif action in ('html-preview','html-open','html-play'):
             import html_preview
             if action=='html-open':
-                html_preview.open_document(client,q['source'])
+                html_preview.open_document(client,q['source'],root)
                 result={}
             elif action=='html-play':
                 result=html_preview.play(client,q,root)

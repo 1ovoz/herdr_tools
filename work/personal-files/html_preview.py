@@ -2,11 +2,13 @@
 import base64
 from contextlib import contextmanager, ExitStack, suppress
 import hashlib
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import secrets
 import shutil
@@ -61,8 +63,84 @@ def document_name(source):
     return name
 
 
+# Discover static asset references without interpreting document scripts. The host
+# still opens each member under the selected directory with its normal checks.
+CSS_URL = re.compile(r"""url\(\s*['"]?([^)'"]+)['"]?\s*\)|@import\s+['"]([^'"]+)['"]""", re.I)
+
+
+class AssetReferences(HTMLParser):
+    def __init__(self, member):
+        super().__init__()
+        self.parent = posixpath.dirname(member)
+        self.members = {}
+        self.in_style = False
+
+    def add(self, value):
+        if not value or len(value) > 2048 or len(self.members) >= MAX_REQUESTS:
+            return
+        try:
+            url = urlsplit(value.strip())
+            path = unquote(url.path, errors='strict')
+        except ValueError:
+            return
+        if url.netloc or url.scheme or not path or path.startswith('/') or '\\' in path:
+            return
+        member = posixpath.normpath(posixpath.join(self.parent, path))
+        if not member.startswith('../') and posixpath.splitext(member)[1].lower() in ASSETS:
+            self.members[member] = None
+
+    def css(self, text):
+        for match in CSS_URL.finditer(text):
+            self.add((match.group(1) or match.group(2)).strip())
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        self.in_style = tag == 'style'
+        self.css(attrs.get('style') or '')
+        if tag in ('img', 'source', 'input', 'video', 'image'):
+            self.add(attrs.get('src') or attrs.get('poster') or attrs.get('href') or attrs.get('xlink:href'))
+            for candidate in (attrs.get('srcset') or '').split(','):
+                parts = candidate.split()
+                if parts:
+                    self.add(parts[0])
+        if tag == 'link' and {'stylesheet','icon','preload'} & set((attrs.get('rel') or '').lower().split()):
+            self.add(attrs.get('href'))
+
+    def handle_data(self, data):
+        if self.in_style:
+            self.css(data)
+
+    def handle_endtag(self, tag):
+        if tag == 'style':
+            self.in_style = False
+
+
+def asset_references(member, body):
+    suffix = posixpath.splitext(member)[1].lower()
+    if suffix not in ('.css', '.svg', '.html', '.htm'):
+        return {}
+    if body.startswith((b'\xff\xfe', b'\xfe\xff')):
+        text = body.decode('utf-16', errors='replace')
+    else:
+        charset = re.search(rb"""(?:charset\s*=\s*['"]?|@charset\s*['"])([\w.-]+)""", body[:1024], re.I)
+        encoding = charset.group(1).decode('ascii') if charset else 'utf-8-sig'
+        try:
+            text = body.decode('cp949' if encoding.lower() == 'euc-kr' else encoding, errors='replace')
+        except (LookupError, ValueError):
+            text = body.decode('utf8', errors='replace')
+    refs = AssetReferences(member)
+    if suffix == '.css':
+        refs.css(text)
+    else:
+        # HTMLParser may reject malformed marked sections. Leave the main page readable.
+        with suppress(AssertionError, ValueError):
+            refs.feed(text)
+            refs.close()
+    return refs.members
+
+
 class DocumentResources:
-    def __init__(self, client, source, interactive):
+    def __init__(self, client, source, interactive=False, browser_view=False):
         self.client = client
         self.source = source
         self.name = document_name(source)
@@ -70,11 +148,49 @@ class DocumentResources:
         self.document = base64.b64decode(document['data'], validate=True)
         self.revision = document['revision']
         self.interactive = interactive
+        self.browser_view = browser_view
         self.prefix = '/' + secrets.token_urlsafe(24) + '/'
         self.lock = threading.Lock()
         self.remaining_bytes = MAX_BYTES
         self.served_document = threading.Event()
         self.remaining_requests = MAX_REQUESTS
+        self.last_request = time.monotonic()
+        self.references = asset_references(self.name, self.document) if client.on or browser_view else {}
+        self.cache = {}
+        self.cache_bytes = 0
+        self.prefetched = set()
+
+    def load(self, member):
+        if member == self.name:
+            return self.document
+        if self.browser_view and member not in self.references:
+            raise ValueError('This asset is not referenced by the document.')
+        if self.client.on and member not in self.cache:
+            budget = min(file_host.CHUNK, MAX_BYTES - self.cache_bytes)
+            candidates = [member] + [m for m in self.references if m != member and m not in self.prefetched][:15]
+            values = self.client.request('html-resources', path=self.source, members=candidates, budget=budget)
+            self.prefetched.update(candidates)
+            for name, data in values['resources'].items():
+                if name not in candidates or name in self.cache:
+                    continue
+                body = base64.b64decode(data, validate=True)
+                if len(body) > budget:
+                    raise ValueError('Resource limit reached.')
+                budget -= len(body)
+                self.cache[name] = body
+                self.cache_bytes += len(body)
+            if member not in self.cache:
+                raise ValueError('Unavailable resource.')
+        if member in self.cache:
+            body = self.cache[member]
+        else:
+            value = self.client.request('html-resource', path=self.source, member=member)
+            body = base64.b64decode(value['data'], validate=True)
+        if self.client.on or self.browser_view:
+            for name in asset_references(member, body):
+                if len(self.references) < MAX_REQUESTS:
+                    self.references[name] = None
+        return body
 
     def resource(self, member):
         assets = INTERACTIVE_ASSETS if self.interactive else ASSETS
@@ -85,15 +201,11 @@ class DocumentResources:
             if self.remaining_requests <= 0 or self.remaining_bytes <= 0:
                 raise ValueError('Resource limit reached.')
             self.remaining_requests -= 1
-        if member == self.name:
-            body = self.document
-        else:
-            value = self.client.request('html-resource', path=self.source, member=member)
-            body = base64.b64decode(value['data'], validate=True)
-        with self.lock:
+            body = self.load(member)
             if len(body) > self.remaining_bytes:
                 raise ValueError('Resource limit reached.')
             self.remaining_bytes -= len(body)
+            self.last_request = time.monotonic()
         return mime, body
 
 
@@ -101,8 +213,9 @@ class ResourceServer(DocumentResources, ThreadingHTTPServer):
     """One random loopback URL for one document on one Herdr host."""
     daemon_threads = True
 
-    def __init__(self, client, source, interactive):
-        DocumentResources.__init__(self, client, source, interactive)
+    def __init__(self, client, source, *, browser_view=False):
+        DocumentResources.__init__(self, client, source, browser_view=browser_view)
+        self.policy = PREVIEW_POLICY
         self.slots = threading.BoundedSemaphore(8)
         ThreadingHTTPServer.__init__(self, ('127.0.0.1', 0), ResourceHandler)
         self.authority = '127.0.0.1:' + str(self.server_port)
@@ -169,8 +282,7 @@ class ResourceHandler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        if not site.interactive:
-            self.send_header('Content-Security-Policy', PREVIEW_POLICY)
+        self.send_header('Content-Security-Policy', site.policy)
         self.end_headers()
         with suppress(OSError):
             self.wfile.write(body)
@@ -179,8 +291,8 @@ class ResourceHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def document_server(client, source, interactive):
-    with ResourceServer(client, source, interactive) as server:
+def document_server(client, source, *, browser_view=False):
+    with ResourceServer(client, source, browser_view=browser_view) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
         thread.start()
         try:
@@ -262,6 +374,65 @@ class EdgePipe:
                 return response['result']
 
 
+class BrowserProcess:
+    """Own a Chromium process tree from before its first thread runs."""
+    def __init__(self, argv, startup, cleanup):
+        import _winapi
+        import ctypes
+        from ctypes import wintypes
+        from ctypes import c_size_t as size, c_longlong as longlong
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [('process_time', longlong), ('job_time', longlong), ('flags', wintypes.DWORD),
+                        ('min_ws', size), ('max_ws', size), ('processes', wintypes.DWORD),
+                        ('affinity', size), ('priority', wintypes.DWORD), ('scheduling', wintypes.DWORD)]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [('basic', BasicLimits), ('io', ctypes.c_ulonglong * 6), ('memory', size * 4)]
+
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
+        kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        kernel.ResumeThread.argtypes = (wintypes.HANDLE,)
+        kernel.ResumeThread.restype = wintypes.DWORD
+        job = kernel.CreateJobObjectW(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error())
+        cleanup.callback(_winapi.CloseHandle, job)
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        # CPython's Windows CreateProcess wrapper supports STARTUPINFO.handle_list.
+        # Own the primary thread until the job is assigned, before Chromium can fork.
+        flags = subprocess.CREATE_NO_WINDOW | 4  # CREATE_SUSPENDED
+        self.handle, thread, self.pid, _ = _winapi.CreateProcess(
+            argv[0], subprocess.list2cmdline(argv), None, None, True, flags, None, None, startup)
+        cleanup.callback(_winapi.CloseHandle, self.handle)
+        try:
+            if not kernel.AssignProcessToJobObject(job, self.handle) or kernel.ResumeThread(thread) == 0xffffffff:
+                raise ctypes.WinError(ctypes.get_last_error())
+        except BaseException:
+            _winapi.TerminateProcess(self.handle, 1)
+            raise
+        finally:
+            _winapi.CloseHandle(thread)
+        kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self.kill = lambda: kernel.TerminateJobObject(job, 1)
+
+    def poll(self):
+        import _winapi
+        return None if _winapi.WaitForSingleObject(self.handle, 0) == _winapi.WAIT_TIMEOUT else 0
+
+    def wait(self, timeout):
+        import _winapi
+        if _winapi.WaitForSingleObject(self.handle, int(timeout * 1000)) == _winapi.WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired('HTML preview browser', timeout)
+
+
 @contextmanager
 def edge_session(exe=None):
     play = exe is not None
@@ -270,7 +441,7 @@ def edge_session(exe=None):
     with ExitStack() as cleanup:
         # Edge may briefly hold its profile open after Browser.close.
         profile = tempfile.mkdtemp(prefix='herdr-html-')
-        cleanup.callback(shutil.rmtree, profile, ignore_errors=True)
+        cleanup.callback(remove_directory, Path(profile))
         read_command, write_command = os.pipe()
         read_result, write_result = os.pipe()
         writer = cleanup.enter_context(os.fdopen(write_command, 'wb'))
@@ -281,7 +452,7 @@ def edge_session(exe=None):
                 os.set_handle_inheritable(handle, True)
             start = subprocess.STARTUPINFO()
             start.lpAttributeList = {'handle_list': handles}
-            process = subprocess.Popen([
+            process = BrowserProcess([
                 str(exe), '--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--disable-extensions', '--disable-sync', '--disable-component-update',
                 '--disable-features=msEdgeFirstRunExperience', '--disable-quic',
@@ -291,8 +462,7 @@ def edge_session(exe=None):
                 '--hide-scrollbars', '--force-device-scale-factor=1',
                 '--user-data-dir=' + profile, '--remote-debugging-pipe',
                 '--remote-debugging-io-pipes=' + ','.join(map(str, handles)), 'about:blank',
-            ], startupinfo=start, creationflags=subprocess.CREATE_NO_WINDOW,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ], start, cleanup)
         timer = threading.Timer(2 * 3600 if play else CAPTURE_SECONDS, process.kill)
         timer.daemon = True
         timer.start()
@@ -301,7 +471,9 @@ def edge_session(exe=None):
             pipe.process = process
             yield pipe
         finally:
-            writer.close()  # Closing the command pipe asks this isolated Edge process to exit.
+            with suppress(OSError, ValueError):
+                pipe.send('Browser.close')
+            writer.close()
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
@@ -309,12 +481,13 @@ def edge_session(exe=None):
                 process.wait(timeout=3)
             finally:
                 timer.cancel()
+                timer.join()
 
 
 def render(client, source, width, height, directory):
     width = max(64, min(4096, int(width)))
     height = max(64, min(4096, int(height)))
-    with document_server(client, source, interactive=False) as site, edge_session() as edge:
+    with document_server(client, source) as site, edge_session() as edge:
         tabs = edge.call('Target.getTargets')['targetInfos']
         tab = next(target for target in tabs if target['type'] == 'page')
         edge.session = edge.call('Target.attachToTarget', targetId=tab['targetId'], flatten=True)['sessionId']
@@ -541,29 +714,101 @@ class PlayPage:
                     scrollX=viewport['pageX'], scrollY=viewport['pageY'], revision=list(map(str,revision)))
 
 
+LEASE_SECONDS = 8
+BROWSER_IDLE = 45
+BROWSER_LIFETIME = 15 * 60
 SESSION_IDLE = 5 * 60
 SESSION_OPS = frozenset({'start', 'frame', 'click', 'scroll', 'resize', 'text', 'key', 'close'})
 SESSION_ID = re.compile(r'[0-9a-f]{32}')
 
 
+def retry_ipc(operation):
+    retryable_winerrors = (5, 32, 33)
+    deadline = time.monotonic() + 0.6
+    delay = 0.01
+    max_delay = 0.1
+
+    while True:
+        try:
+            return operation()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in retryable_winerrors:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, max_delay)
+
+
 def publish_message(path, payload):
-    partial = path.with_suffix('.tmp')
-    partial.write_text(json.dumps(payload), encoding='utf8')
-    os.replace(partial, path)
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps(payload), encoding="utf8")
+    try:
+        retry_ipc(lambda: os.replace(partial, path))
+    except BaseException:
+        with suppress(OSError):
+            retry_ipc(lambda: partial.unlink(missing_ok=True))
+        raise
+
+
+def remove_directory(folder):
+    try:
+        retry_ipc(lambda: shutil.rmtree(folder))
+    except FileNotFoundError:
+        pass
+
+
+@contextmanager
+def watch_owner(folder, process):
+    """Interrupt even a blocked CDP call when its view stops renewing ownership."""
+    lease = folder/'lease'
+    leased = lease.is_file()
+    done = threading.Event()
+    def watch():
+        while not done.wait(0.4):
+            try:
+                if (folder/'stop').exists() or not folder.is_dir():
+                    break
+                if leased:
+                    stamp = retry_ipc(lease.stat)
+                    if stamp.st_size or time.time() - stamp.st_mtime > LEASE_SECONDS:
+                        break
+            except OSError:
+                break
+        else:
+            return
+        process.kill()
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
 
 
 def play_worker(folder, source, machine, hc, width, height):
     from bridge import RemoteClient
     def stopped():
-        return (folder/'stop').exists() or not folder.exists()
+        if (folder/'stop').exists() or not folder.is_dir():
+            return True
+        try:
+            stamp = retry_ipc((folder/'lease').stat)
+            return bool(stamp.st_size or time.time() - stamp.st_mtime > LEASE_SECONDS)
+        except FileNotFoundError:
+            return False
     try:
         site = PlayResources(RemoteClient(machine or None, hc), source)
         error = 'Install Google Chrome or Microsoft Edge to use Play.'
         with ExitStack() as owner:
             for browser, exe in play_browsers():
+                if stopped():
+                    return
                 try:
                     with ExitStack() as attempt:
                         pipe = attempt.enter_context(edge_session(exe))
+                        attempt.enter_context(watch_owner(folder, pipe.process))
                         # Limit startup even when the browser never replies to the first pipe command.
                         timer = threading.Timer(CAPTURE_SECONDS, pipe.process.kill)
                         timer.daemon = True
@@ -573,6 +818,7 @@ def play_worker(folder, source, machine, hc, width, height):
                             page = PlayPage(pipe, site, width, height, frames)
                         finally:
                             timer.cancel()
+                            timer.join()
                         owner.enter_context(attempt.pop_all())
                     break
                 except Exception as exc:
@@ -583,7 +829,7 @@ def play_worker(folder, source, machine, hc, width, height):
             while time.monotonic() < idle_deadline and pipe.process.poll() is None and not stopped():
                 requests = sorted(folder.glob('*.request'), key=lambda p: p.stat().st_mtime_ns)
                 if not requests:
-                    time.sleep(0.045)
+                    time.sleep(0.1)
                     continue
                 for item in requests:
                     if stopped():
@@ -591,26 +837,26 @@ def play_worker(folder, source, machine, hc, width, height):
                     if not SESSION_ID.fullmatch(item.stem):
                         continue
                     try:
-                        command = json.loads(item.read_text(encoding='utf8'))
+                        command = json.loads(retry_ipc(lambda: item.read_text(encoding='utf8')))
                         result = page.apply(command)
                         publish_message(item.with_suffix('.answer'), dict(result=dict(**result, browser=browser)))
                     except Exception as exc:
                         publish_message(item.with_suffix('.answer'), dict(error=str(exc)[:300]))
                     finally:
-                        item.unlink(missing_ok=True)
+                        retry_ipc(lambda: item.unlink(missing_ok=True))
                     idle_deadline = time.monotonic() + SESSION_IDLE
     except Exception as exc:
-        if folder.is_dir():
+        if folder.is_dir() and not stopped():
             publish_message(folder/'error.json', str(exc)[:300])
             for _ in range(100):
                 if stopped():
                     break
                 time.sleep(0.05)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        remove_directory(folder)
 
 
-def reserve_session(sessions):
+def reserve_session(sessions, *, slots=PLAY_SLOTS, stale_age=3*3600):
     sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Serialize slot allocation across the separate bridge processes. Closing the file
     # releases its native lock, including if a starting bridge is forcibly terminated.
@@ -623,7 +869,7 @@ def reserve_session(sessions):
             import fcntl
             fcntl.flock(lock, fcntl.LOCK_EX)
         active = 0
-        available = set('0123456789abcdef'[:PLAY_SLOTS])
+        available = set('0123456789abcdef'[:slots])
         for folder in sessions.iterdir():
             if not SESSION_ID.fullmatch(folder.name):
                 continue
@@ -631,14 +877,13 @@ def reserve_session(sessions):
                 stamp = folder.stat().st_mtime
             except FileNotFoundError:
                 continue
-            if stamp < time.time()-3*3600:
-                # The browser hard lifetime is two hours. Only a dead worker can remain.
-                shutil.rmtree(folder, ignore_errors=True)
+            if stamp < time.time()-stale_age:
+                remove_directory(folder)
             else:
                 active += 1
                 available.discard(folder.name[0])
-        if active >= PLAY_SLOTS or not available:
-            raise RuntimeError('Close another HTML Play tab and try again.')
+        if active >= slots or not available:
+            raise RuntimeError('The HTML preview session limit was reached. Close a preview and try again.')
         # The first digit assigns a reusable image directory, even after a crash.
         # The other 31 random hex digits identify this particular session.
         folder = sessions/(min(available) + secrets.token_hex(16)[1:])
@@ -657,14 +902,19 @@ def play(client, request, root):
         folder = reserve_session(sessions)
         token = folder.name
         try:
+            leased = request.get('leased') is True
+            if leased:
+                (folder/'lease').touch()
             child = subprocess.Popen([sys.executable, '-X', 'utf8', __file__, '--play', str(folder),
                                       request['source'], client.on or '', str(client.hc),
                                       str(int(request.get('width', 900))), str(int(request.get('height', 700)))],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             threading.Thread(target=child.wait, daemon=True).start()
+            if leased:
+                return dict(session=token, lease=str(folder/'lease'))
         except BaseException:
-            shutil.rmtree(folder, ignore_errors=True)
+            remove_directory(folder)
             raise
     else:
         token = request.get('session')
@@ -673,10 +923,12 @@ def play(client, request, root):
         folder = sessions/token
     if op == 'close':
         try:
-            (folder/'stop').touch()
+            retry_ipc((folder/'stop').touch)
             deadline = time.monotonic() + 7
             while folder.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
+            if folder.exists():
+                raise RuntimeError('The HTML Play session did not close in time.')
         except FileNotFoundError:
             pass
         return {}
@@ -688,15 +940,15 @@ def play(client, request, root):
         command = {key: request[key] for key in ('op','width','height','x','y','deltaX','deltaY','text','key','shift')
                    if key in request}
         publish_message(message, command)
-        deadline = time.monotonic() + (2 * CAPTURE_SECONDS + 30 if child else CAPTURE_SECONDS + 5)
+        deadline = time.monotonic() + (2 * CAPTURE_SECONDS + 30 if child or request.get('initial') else CAPTURE_SECONDS + 5)
         while time.monotonic() < deadline:
             if answer.is_file():
-                response = json.loads(answer.read_text(encoding='utf8'))
+                response = json.loads(retry_ipc(lambda: answer.read_text(encoding='utf8')))
                 if 'error' in response:
                     raise RuntimeError(response['error'])
                 return dict(**response['result'], session=token)
             if (folder/'error.json').is_file():
-                raise RuntimeError(json.loads((folder/'error.json').read_text(encoding='utf8')))
+                raise RuntimeError(json.loads(retry_ipc(lambda: (folder/'error.json').read_text(encoding='utf8'))))
             if not folder.is_dir() or child and child.poll() is not None:
                 raise RuntimeError('The HTML preview stopped. Start Play again.')
             time.sleep(0.045)
@@ -708,10 +960,10 @@ def play(client, request, root):
         raise
     finally:
         # The worker owns queued requests; only it may remove them after execution.
-        answer.unlink(missing_ok=True)
+        retry_ipc(lambda: answer.unlink(missing_ok=True))
 
 
-def open_document(client, source):
+def open_document(client, source, root):
     document_name(source)
     if not client.on:
         path = Path(source).resolve(strict=True)
@@ -719,40 +971,46 @@ def open_document(client, source):
         if not path.is_file() or not webbrowser.open(path.as_uri()):
             raise RuntimeError('Cannot open this HTML file in your default browser.')
         return
-    # The short-lived bridge exits after acknowledging the click. Its child owns the
-    # remote document's URL so relative assets and page interactions keep working.
+    slot = reserve_session(root/'html-browser-sessions', slots=3, stale_age=BROWSER_LIFETIME+120)
     with tempfile.TemporaryDirectory(prefix='herdr-html-start-') as tmp:
-        ready = Path(tmp) / 'ready'
-        child = subprocess.Popen([sys.executable, '-X', 'utf8', __file__, str(ready), source, client.on, client.hc],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        deadline = time.monotonic() + 30
-        while not ready.exists():
-            if child.poll() is not None or time.monotonic() > deadline:
+        ready = Path(tmp)/'ready'
+        child = None
+        try:
+            child = subprocess.Popen([sys.executable, '-X', 'utf8', __file__, str(ready), source,
+                                      client.on, str(client.hc), str(slot)], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            deadline = time.monotonic() + 30
+            while not ready.is_file():
+                if child.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError('Cannot start the remote HTML document. Check the file host connection.')
+                time.sleep(0.05)
+            message = json.loads(retry_ipc(lambda: ready.read_text(encoding='utf8')))
+            if message:
+                raise RuntimeError(message)
+        except BaseException:
+            if child is not None and child.poll() is None:
                 child.kill()
                 child.wait()
-                raise RuntimeError('Cannot start the remote HTML document. Check the file host connection.')
-            time.sleep(0.05)
-        message = json.loads(ready.read_text(encoding='utf8'))
-        if message:
-            raise RuntimeError(message)
+            remove_directory(slot)
+            raise
 
 
-def serve_browser(ready, source, machine, hc):
+def serve_browser(ready, source, machine, hc, slot):
     from bridge import RemoteClient
-    def report(message):
-        pending = ready.with_suffix('.tmp')
-        pending.write_text(json.dumps(message), encoding='utf8')
-        os.replace(pending, ready)
     try:
-        with document_server(RemoteClient(machine, hc), source, interactive=True) as site:
+        with document_server(RemoteClient(machine, hc), source, browser_view=True) as site:
             if not webbrowser.open(site.url):
                 raise RuntimeError('Cannot open the default browser.')
-            report('')
-            time.sleep(15 * 60)
+            publish_message(ready, '')
+            deadline = time.monotonic() + BROWSER_LIFETIME
+            while time.monotonic() < min(deadline, site.last_request + BROWSER_IDLE):
+                time.sleep(0.5)
     except Exception as error:
         if ready.parent.is_dir():
-            report(str(error)[:300])
+            publish_message(ready, str(error)[:300])
+    finally:
+        remove_directory(Path(slot))
 
 
 if __name__ == '__main__':

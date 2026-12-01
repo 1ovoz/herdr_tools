@@ -25,7 +25,8 @@ export function renderToast(markRead) {
       .hover((s) => s.bg(t.hover))
       .on_click(() => {
         markRead();
-        if (p.action?.name) run(p.action.name, p.action.args ?? {});
+        if (p.action?.name === "agent.focus" && typeof p.action.args?.terminal === "string")
+          run("agent.focus", {terminal:p.action.args.terminal});
         closeOverlay(p.overlay);
       })
       .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))

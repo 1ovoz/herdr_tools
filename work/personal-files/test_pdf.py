@@ -37,6 +37,67 @@ class Pdf(unittest.TestCase):
             rotated=bridge.render_image(jpeg,cache)
             self.assertEqual((rotated['width'],rotated['height']),(4,8))
 
+    @unittest.skipUnless(os.name=='nt','Windows AppContainer')
+    def test_pdfium_never_loads_in_the_bridge(self):
+        import sys
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(sys.modules, {'pypdfium2':None}):
+            result=bridge.render_pdf(Path(__file__).with_name('fixture.pdf'),0,600,folder)
+            self.assertTrue(result['chars'])
+            self.assertTrue(Path(result['image']).is_file())
+
+    @unittest.skipUnless(os.name=='nt','Windows AppContainer')
+    def test_sandbox_denies_private_files_and_loopback(self):
+        import socket
+        import pdf_sandbox
+        probe = """
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+class Probe {
+    static int Main() {
+        var input=new StreamReader(Console.OpenStandardInput(),System.Text.Encoding.UTF8);
+        var file=input.ReadLine();
+        int port=int.Parse(input.ReadLine());
+        int result=0;
+        try { File.ReadAllBytes(file); } catch(UnauthorizedAccessException) { result |= 1; }
+        try { using (var f=File.OpenWrite(file)) {} } catch(UnauthorizedAccessException) { result |= 2; }
+        using (var sock=new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)) {
+            try {
+                var attempt=sock.BeginConnect(IPAddress.Loopback,port,null,null);
+                if (!attempt.AsyncWaitHandle.WaitOne(2000)) result |= 4;
+                else sock.EndConnect(attempt);
+            } catch(SocketException e) {
+                if (e.SocketErrorCode==SocketError.AccessDenied || e.SocketErrorCode==SocketError.TimedOut) result |= 4;
+            }
+        }
+        Console.OpenStandardOutput().WriteByte((byte)result);
+        return 0;
+    }
+}"""
+        with tempfile.TemporaryDirectory() as directory, socket.socket() as server:
+            folder=Path(directory)
+            source=folder/'probe.cs'
+            source.write_text(probe,encoding='utf-8')
+            sibling=folder/'private.txt'
+            sibling.write_bytes(b'private test fixture')
+            executable=folder/'probe.exe'
+            system=Path(os.environ['SystemRoot'])
+            subprocess.run([str(system/'Microsoft.NET/Framework64/v4.0.30319/csc.exe'),'/nologo',
+                            '/target:winexe','/platform:x64','/out:'+str(executable),str(source)],check=True)
+            subprocess.run([str(system/'System32/icacls.exe'),str(executable),'/grant',
+                            '*S-1-15-2-1:(RX)'],check=True,stdout=subprocess.PIPE)
+            server.bind(('127.0.0.1',0))
+            server.listen()
+            with socket.create_connection(server.getsockname()) as control:
+                conn,_=server.accept()
+                conn.close()
+            with pdf_sandbox.launch(executable,Path(__file__).with_name('fixture.pdf'),timeout=15) as (send,recv):
+                send.write((str(sibling)+'\n'+str(server.getsockname()[1])+'\n').encode('utf-8'))
+                self.assertEqual(recv.read(1),b'\x07','private read/write and loopback TCP must be blocked')
+            server.settimeout(0.15)
+            with self.assertRaises(TimeoutError):server.accept()
+
     def test_two_page_render_and_zoom(self):
         with tempfile.TemporaryDirectory() as cache:
             fixture=Path(__file__).with_name('fixture.pdf')
@@ -103,6 +164,8 @@ class Pdf(unittest.TestCase):
         with tempfile.TemporaryDirectory() as cache:
             fixture=Path(__file__).with_name('fixture.pdf')
             bridge.render_pdf(fixture,0,600,cache)
+            import sys
+            sys.path.insert(0,str(Path(__file__).parent/"vendor"))
             import pypdfium2 as pdfium
             with pdfium.PdfDocument(str(fixture)) as pdf:
                 page=pdf[0]
@@ -112,7 +175,9 @@ class Pdf(unittest.TestCase):
                         width,height=(round(v*3) for v in page.get_size())
                         textpage=page.get_textpage()
                         try:
-                            chars=bridge.page_chars(pdfium,page)
+                            rotated=Path(cache)/f"rotate-{rotation}.pdf"
+                            pdf.save(rotated)
+                            chars=bridge.render_pdf(rotated,0,width,cache)["chars"]
                             self.assertEqual(len(chars),textpage.count_chars())
                             checked=0
                             for index,char in enumerate(chars):

@@ -8,7 +8,7 @@ import sys
 work = Path(__file__).resolve().parents[1]
 kit = work / "herdr-mod-kit"
 sys.path.insert(0, str(kit))
-from kit import LAYOUT_MOD_FILES
+from kit import COMMON_FILES, LAYOUT_MOD_FILES, MOD_FILES, check_target, hash_file
 
 source = work / "personal-files"
 common = kit / "common"
@@ -149,7 +149,7 @@ function findFilesPanel(block) {
 actions = adapt(
     read(source / "actions.js"),
     ('/mods/personal-files/', '/data/herdr-mod-kit/helpers/'),
-    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","html-preview","html-open","html-play"].includes(request.action) ? "pdf" : "transfer";
+    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","html-preview","html-open","html-play","annotation-store","annotation-clip"].includes(request.action) ? "pdf" : "transfer";
   try {
     const config = JSON.parse(await readTextFile'''),
     ('''  const result = await exec''', '''    const result = await exec'''),
@@ -173,7 +173,7 @@ bridge = adapt(
     ("Reinstall the personal-files helper.", "Run the PDF diagnostics."),
     ('    parser=argparse.ArgumentParser()', '    global active_log\n    parser=argparse.ArgumentParser()'),
     ("    unfinished=False\n    try:", """    unfinished=False
-    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'html-preview', 'html-open', 'html-play') else 'transfer'
+    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'html-preview', 'html-open', 'html-play','annotation-store','annotation-clip') else 'transfer'
     active_log = (args.home, feature, action, job)
     log_request = action != 'revision' and (action != 'html-play' or q.get('op') in ('start', 'close'))
     if log_request:
@@ -191,9 +191,12 @@ bridge = adapt(
             record(root, feature, action, getattr(e, 'code', type(e).__name__), job)
         print(json.dumps({'ok':False,"""),
 )
-write(common / "bridge.py", bridge)
+write(common / "bridge.py", bridge.replace("import sys\n","import sys\nsys.dont_write_bytecode = True\n",1))
 shutil.copy2(source / "file_host.py",common / "file_host.py")
-shutil.copy2(source / "html_preview.py",common / "html_preview.py")
+write(common / "html_preview.py",read(source / "html_preview.py").replace(
+    "import sys\n","import sys\nsys.dont_write_bytecode = True\n",1))
+for name in ('pdf_sandbox.py','pdf_worker.cs'):
+    shutil.copyfile(source/name,common/name)
 
 usage_main = adapt(
     read(work / "lab-usage" / "main.js"),
@@ -227,6 +230,18 @@ collector = adapt(
 )
 write(usage / "collect.py", collector)
 
-for item in (source / "vendor").iterdir():
-    if item.name in {"pypdfium2", "pypdfium2_raw", "pypdfium2_cfg"} or item.name.endswith(".dist-info"):
-        shutil.copytree(item, pdf / "vendor" / item.name, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+# The vendor lock is reviewed with a wheel update. Extra files in the working folder never enter a kit.
+vendor = json.loads(read(Path(__file__).with_name('vendor-lock.json')))
+for name, digest in vendor.items():
+    item = source/'vendor'/name
+    check_target(source,item)
+    target = pdf/'vendor'/name
+    target.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copyfile(item,target)
+    if hash_file(target)!=digest:
+        raise ValueError(f'Vendored PDFium file changed: {name}')
+entries = [common/name for name in COMMON_FILES]
+entries.extend(kit/'mods'/mod/name for mod,names in MOD_FILES.items() for name in names)
+entries.extend(pdf/'vendor'/name for name in vendor)
+manifest={entry.relative_to(kit).as_posix():hash_file(entry) for entry in entries}
+(kit/'payload.json').write_bytes((json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode())

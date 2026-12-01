@@ -277,6 +277,23 @@ def html_resource(source, member):
                 revision=[before.st_size, before.st_mtime_ns, before.st_ino, before.st_dev])
 
 
+def html_resources(source, members, budget):
+    if not isinstance(members, list) or len(members) > 16 or not 0 <= budget <= CHUNK:
+        raise ValueError('Invalid HTML asset batch.')
+    result = {}
+    for member in members:
+        try:
+            resource = html_resource(source, member)
+        except (OSError, ValueError):
+            continue
+        size = resource['revision'][0]
+        if size > budget:
+            break
+        budget -= size
+        result[member] = resource['data']
+    return dict(resources=result)
+
+
 def html_text(path):
     with path.open('rb') as raw:
         head = raw.read(1024)
@@ -305,41 +322,149 @@ def digest(p):
     with p.open('rb') as f:
         for b in iter(lambda:f.read(1048576),b''):h.update(b)
     return h.hexdigest()
-def stage_identity(s):return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,getattr(s,'st_birthtime_ns',0)]
-def open_stage(p,expected,flags):
+def creation_time(info,path=None):
+    birth=getattr(info,'st_birthtime_ns',0)
+    if birth:return birth
+    if os.name=='nt':return info.st_ctime_ns  # Before Python 3.12, Windows exposed creation through st_ctime.
+    if path is None or not sys.platform.startswith('linux'):return 0
+    # Python on Linux omits btime even on filesystems that return it through statx(2).
+    # The Linux statx ABI reserves 256 bytes; stx_btime is at offset 80.
+    import struct
+    statx=getattr(ctypes.CDLL(None),'statx',None)
+    if statx is None:return 0
+    data=ctypes.create_string_buffer(256)
+    descriptor=isinstance(path,int)
+    if statx(path if descriptor else -100,b'' if descriptor else os.fsencode(path),
+             0x1000 if descriptor else 0x100,0x800,data)!=0:return 0
+    if not struct.unpack_from('=I',data)[0]&0x800:return 0
+    sec,nsec=struct.unpack_from('=qI',data,80)
+    return sec*10**9+nsec
+
+def stage_identity(s,path=None):return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,creation_time(s,path)]
+def open_stage(p,expected,flags,birth=0):
     # `expected` is a whole identity, or only its device and inode when chunks arrive out of order.
     if p.is_symlink():raise ValueError('Temporary file was replaced')
     fd=os.open(p,flags|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0))
     s=os.fstat(fd)
     mine=not hasattr(os,'geteuid') or s.st_uid==os.geteuid()
-    if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or not mine or len(expected)<2 or stage_identity(s)[:len(expected)]!=list(expected):
+    seen=stage_identity(s,fd)
+    previous=list(expected)
+    if len(previous)==5 and previous[-1]==0:previous.pop()  # Old Linux resume data had no creation time.
+    if (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or not mine or len(previous)<2 or
+            seen[:len(previous)]!=previous or (birth and birth!=seen[-1])):
         os.close(fd);raise ValueError('Temporary file was replaced')
     return fd
 def default_mode():
     mask=os.umask(0);os.umask(mask)
     return 0o666&~mask
-def publish_mode(target,overwrite):
-    # Staging files are private. A published file takes the mode of the file it replaces, or the account's default.
-    if os.name=='nt':return None
+def prepare_publish(fd, target, overwrite):
+    """Apply access metadata to the new inode before it becomes visible."""
+    if os.name=='nt':
+        return
     if overwrite:
         try:
-            old=os.lstat(target)
-            if stat.S_ISREG(old.st_mode):return stat.S_IMODE(old.st_mode)
-        except OSError:pass
-    return default_mode()
-def sweep_stale(folder):
-    # A transfer that was killed leaves its staging file. Remove this tool's own a day after their last write.
-    limit=time.time()-STALE_STAGE_SECONDS
+            old=target.lstat()
+        except FileNotFoundError:
+            old=None
+        if old is not None:
+            if not stat.S_ISREG(old.st_mode):
+                raise ValueError('Only a regular file can be replaced.')
+            if not sys.platform.startswith('linux') or not hasattr(os,'listxattr'):
+                raise ValueError('Cannot verify the existing access controls on this host.')
+            with os.fdopen(os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as current:
+                original=current.fileno()
+                if not os.path.samestat(old,os.fstat(original)):
+                    raise ValueError('Destination changed; retry.')
+                existing=os.listxattr(original)
+                if 'security.capability' in existing:
+                    raise ValueError('Cannot replace a file with Linux capabilities.')
+                staged=os.fstat(fd)
+                if (staged.st_uid,staged.st_gid)!=(old.st_uid,old.st_gid):
+                    os.fchown(fd,old.st_uid,old.st_gid)
+                os.fchmod(fd,old.st_mode & 0o777)
+                attrs=set(existing)|set(os.listxattr(fd))
+                for name in attrs:
+                    if name=='security.selinux' or ('acl' in name.lower() and name.startswith(('system.','security.','trusted.'))):
+                        if name in existing:
+                            value=os.getxattr(original,name)
+                            if name not in os.listxattr(fd) or os.getxattr(fd,name)!=value:
+                                os.setxattr(fd,name,value)
+                        else:
+                            os.removexattr(fd,name)
+                if old.st_ctime_ns!=target.lstat().st_ctime_ns or not os.path.samestat(old,target.lstat()):
+                    raise ValueError('Destination changed; retry.')
+            return
+    os.fchmod(fd,default_mode())
+
+def stage_registry():
+    # Keep ownership records outside the user's transfer destinations.
+    import sqlite3
+    uid=str(os.geteuid()) if hasattr(os,'geteuid') else 'user'
+    directory=Path(tempfile.gettempdir())/('herdr-transfer-records-'+uid)
+    directory.mkdir(mode=0o700,exist_ok=True)
+    info=directory.lstat()
+    if archive_link(info) or not stat.S_ISDIR(info.st_mode) or (os.name!='nt' and
+            (info.st_uid!=os.geteuid() or info.st_mode & 0o077)):
+        raise OSError('Unsafe temporary records directory.')
+    db=sqlite3.connect(directory/'stages.sqlite3')
     try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if not entry.name.endswith('.part') or not entry.name.startswith(('.herdr-upload-','.herdr-download-','.herdr-copy-')):continue
-                try:
-                    # Not the directory entry's cached stat: on Windows that one carries no link count.
-                    s=os.lstat(entry.path)
-                    if stat.S_ISREG(s.st_mode) and s.st_nlink==1 and s.st_mtime<limit:os.unlink(entry.path)
-                except OSError:pass
-    except OSError:pass
+        db.execute('CREATE TABLE IF NOT EXISTS stages (folder TEXT, name TEXT, identity TEXT NOT NULL, PRIMARY KEY(folder,name))')
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+def record_identity(info,path):
+    return json.dumps([info.st_dev,info.st_ino,creation_time(info,path),info.st_uid])
+
+def new_stage(folder,prefix):
+    sweep_stale(folder)
+    fd,name=tempfile.mkstemp(prefix=prefix,suffix='.part',dir=folder)
+    try:
+        with closing(stage_registry()) as db, db:
+            db.execute('INSERT OR REPLACE INTO stages VALUES (?,?,?)',
+                       (str(folder.resolve()),Path(name).name,record_identity(os.fstat(fd),fd)))
+    except BaseException:
+        os.close(fd)
+        os.unlink(name)
+        raise
+    return fd,name
+
+def finish_stage(path, remove=False):
+    # A stale or duplicated cancel request can only remove its registered inode.
+    path=Path(path)
+    folder=str(path.parent.resolve())
+    with closing(stage_registry()) as db, db:
+        row=db.execute('SELECT identity FROM stages WHERE folder=? AND name=?',(folder,path.name)).fetchone()
+        if row is None:return
+        if remove:
+            try:
+                info=path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_nlink==1 and record_identity(info,path)==row[0]:
+                    path.unlink()
+            except FileNotFoundError:pass
+        db.execute('DELETE FROM stages WHERE folder=? AND name=?',(folder,path.name))
+
+def sweep_stale(folder):
+    directory=str(folder.resolve())
+    cutoff=time.time()-STALE_STAGE_SECONDS
+    with closing(stage_registry()) as db, db:
+        for name,identity in db.execute('SELECT name,identity FROM stages WHERE folder=?',(directory,)).fetchall():
+            if Path(name).name!=name:continue
+            path=folder/name
+            try:
+                info=path.lstat()
+                if record_identity(info,path)==identity and stat.S_ISREG(info.st_mode) and info.st_nlink==1:
+                    if info.st_mtime>=cutoff:continue
+                    if not info.st_ino or not creation_time(info,path) or (hasattr(os,'geteuid') and info.st_uid!=os.geteuid()):continue
+                    # A shared, non-sticky directory allows other users to replace names.
+                    parent=folder.stat()
+                    if os.name!='nt' and parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX:continue
+                    path.unlink()
+            except FileNotFoundError:pass
+            except OSError:continue
+            db.execute('DELETE FROM stages WHERE folder=? AND name=?',(directory,name))
+
 def stage_path(p):
     if not p.name.startswith('.herdr-upload-') or not p.name.endswith('.part'):
         raise ValueError('Invalid temporary upload')
@@ -371,16 +496,34 @@ def publish_new_file(part, target):
     else:
         os.link(part,target)
         part.unlink()
+def preserve_zone(source, part):
+    if os.name!='nt':return True
+    try:
+        with open(str(source)+':Zone.Identifier','rb') as stream:
+            value=stream.read(65537)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if len(value)>65536:return False
+    try:
+        marker=str(part)+':Zone.Identifier'
+        with open(marker,'wb') as stream:stream.write(value)
+        with open(marker,'rb') as stream:return stream.read(65537)==value
+    except OSError:
+        return False
+
 def copy_file(source, target):
     if os.path.lexists(target):
         raise FileExistsError(str(target))
     before=revision(source)
-    sweep_stale(target.parent)
-    fd,part_name=tempfile.mkstemp(prefix='.herdr-copy-',suffix='.part',dir=target.parent)
+    fd,part_name=new_stage(target.parent,'.herdr-copy-')
     part=Path(part_name)
     try:
         with os.fdopen(fd,'wb') as output, source.open('rb') as original:
             shutil.copyfileobj(original,output,1024*1024)
+        if not preserve_zone(source,part):
+            raise OSError('Cannot preserve the Windows security zone on the copy.')
         shutil.copystat(source,part)
         if revision(source)!=before or part.stat().st_size!=before[0]:
             raise ValueError('Source changed during copy; retry')
@@ -393,6 +536,7 @@ def copy_file(source, target):
             # A failed publish can leave a stage with the source's read-only flag.
             part.chmod(stat.S_IWRITE)
             part.unlink()
+        with suppress(OSError):finish_stage(part)
 def checked_name(name):
     if not isinstance(name,str) or not name or Path(name).name!=name or name in ('.','..') or '\0' in name:
         raise ValueError('Enter a single name')
@@ -447,6 +591,7 @@ def go(q):
     if a in ('copy','move','rename','delete'):
         return edit_file(q,p)
     if a=='html-resource':return html_resource(p,q['member'])
+    if a=='html-resources':return html_resources(p,q['members'],q['budget'])
     if a=='text':
         before=revision(p)
         if not p.is_file():raise ValueError('Select an individual file')
@@ -482,15 +627,14 @@ def go(q):
     if a=='begin':
         if not p.parent.is_dir():raise ValueError('Upload folder no longer exists')
         if os.path.lexists(p) and not q['overwrite']:raise FileExistsError(str(p))
-        sweep_stale(p.parent)
-        fd,part=tempfile.mkstemp(prefix='.herdr-upload-',suffix='.part',dir=str(p.parent));os.close(fd)
-        return dict(part=part,identity=stage_identity(os.stat(part)))
+        fd,part=new_stage(p.parent,'.herdr-upload-');os.close(fd)
+        return dict(part=part,identity=stage_identity(os.stat(part),part))
     if a=='write_at':
         # Chunks sent side by side land at their own offsets; `finish` verifies the whole file.
         p=stage_path(p)
         b=base64.b64decode(q['data'],validate=True)
         if len(b)>CHUNK or q['offset']<0:raise ValueError('Upload chunk too large')
-        fd=open_stage(p,q['identity'][:2],os.O_WRONLY)
+        fd=open_stage(p,q['identity'][:2],os.O_WRONLY,q['identity'][4] if len(q['identity'])>4 else 0)
         try:
             os.lseek(fd,q['offset'],os.SEEK_SET)
             view=memoryview(b)
@@ -505,25 +649,25 @@ def go(q):
         with os.fdopen(fd,'ab') as f:
             if os.fstat(f.fileno()).st_size!=q['offset']:raise ValueError('Upload position mismatch')
             f.write(b);f.flush()
-        identity=stage_identity(p.stat())
+        identity=stage_identity(p.stat(),p)
         return dict(size=identity[2],identity=identity)
     if a=='finish':
         part=stage_path(Path(q['part']))
         if part.is_symlink() or part.parent!=p.parent:raise ValueError('Invalid upload temporary file')
-        fd=open_stage(part,q['identity'],os.O_RDONLY)
+        fd=open_stage(part,q['identity'],os.O_RDONLY,q.get('birth',0))
         with os.fdopen(fd,'rb') as f:
             seen=stage_identity(os.fstat(f.fileno()))
             h=hashlib.sha256()
             for block in iter(lambda:f.read(1048576),b''):h.update(block)
             if seen[2]!=q['size'] or h.hexdigest()!=q['sha256']:raise ValueError('Upload verification failed')
-            mode=publish_mode(p,q['overwrite'])
-            if mode is not None:os.fchmod(f.fileno(),mode)
+            prepare_publish(f.fileno(),p,q['overwrite'])
         if stage_identity(part.stat())!=seen:raise ValueError('Temporary file was replaced')
         if q['overwrite']:os.replace(part,p)
         else:publish_new_file(part,p)
+        with suppress(OSError):finish_stage(part)
         return dict(path=str(p),size=p.stat().st_size,sha256=q['sha256'])
     if a=='abort':
-        stage_path(p).unlink(missing_ok=True);return {}
+        finish_stage(stage_path(p),remove=True);return {}
     raise ValueError('Unknown file operation')
 
 def reply(request):

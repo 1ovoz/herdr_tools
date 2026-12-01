@@ -52,8 +52,13 @@ class Reinstall(unittest.TestCase):
             mod = self.package / 'mods' / name
             mod.mkdir(parents=True)
             (mod / 'main.js').write_text('old module')
+            for item in kit.LAYOUT_MOD_FILES.get(name,()):
+                if item!='main.js':(mod/item).write_text('fixture')
         (self.profile / 'layouts').mkdir(parents=True)
         shutil.copyfile(Path(__file__).parent / 'fixtures' / 'main.json', kit.system_layout(self.profile))
+        known=[item.relative_to(self.package).as_posix() for item in self.package.rglob('*') if item.is_file()]
+        self.stack.enter_context(patch.object(kit,'payload_records',side_effect=lambda:
+            {key:kit.hash_file(self.package/key) for key in known}))
         self.stack.enter_context(patch.object(kit, 'ROOT', self.package))
         self.stack.enter_context(patch.object(kit, 'version', return_value='0.1.17'))
         self.stack.enter_context(patch.object(kit, 'native_check', return_value=(True, 'ok')))
@@ -169,6 +174,90 @@ class Reinstall(unittest.TestCase):
         self.assertEqual(kit.read_json(clone/usual.name), {'machines.folded':'[]'})
         for item,value in before.items():
             self.assertEqual(item.read_bytes(),value)
+
+    def test_extra_package_file_is_refused_before_native_execution(self):
+        rogue=self.package/'mods'/kit.MODS['transfer']/'unlisted.js'
+        rogue.write_text('test sentinel')
+        with patch.object(kit,'native_check') as check, self.assertRaisesRegex(kit.KitError,'unexpected'):
+            self.install()
+        check.assert_not_called()
+
+    def test_diagnose_checks_release_before_running_changed_installed_files(self):
+        mod=self.profile/'mods'/kit.MODS['transfer']/'main.js'
+        mod.write_text('changed module')
+        state=kit.read_json(self.state_file)
+        state['files'][mod.relative_to(self.profile).as_posix()]=kit.hash_file(mod)
+        kit.write_json(self.state_file,state)
+        with patch.object(kit,'native_check') as check:
+            self.assertEqual(kit.diagnose(SimpleNamespace(features=None,verbose=False),self.profile,'test-app'),1)
+        check.assert_not_called()
+
+    def test_extra_installed_file_blocks_diagnosis(self):
+        rogue=self.target.parent/'os.py'
+        rogue.write_text('test sentinel')
+        with patch.object(kit,'native_check') as check:
+            self.assertEqual(kit.diagnose(SimpleNamespace(features=None,verbose=False),self.profile,'test-app'),1)
+        check.assert_not_called()
+
+    def test_edit_before_replace_aborts_and_rollback_keeps_later_edit(self):
+        (self.common/'kit_log.py').write_text('upgrade first')
+        (self.common/'bridge.py').write_text('upgrade second')
+        logger=self.target.parent/'kit_log.py'
+        prior_state=self.state_file.read_bytes()
+        original=kit.copy_atomic
+        def concurrent_edit(src,dst,*args,**kwargs):
+            if dst==self.target:
+                self.target.write_text('concurrent target edit')
+                logger.write_text('concurrent edit after install')
+            return original(src,dst,*args,**kwargs)
+        with patch.object(kit,'copy_atomic',side_effect=concurrent_edit), self.assertRaisesRegex(kit.KitError,'conflict'):
+            self.install()
+        self.assertEqual(self.target.read_text(),'concurrent target edit')
+        self.assertEqual(logger.read_text(),'concurrent edit after install')
+        self.assertEqual(self.state_file.read_bytes(),prior_state)
+
+    def test_legacy_python_cache_is_backed_up(self):
+        old=self.target.parent/'__pycache__'/'bridge.cpython-312.pyc'
+        old.parent.mkdir()
+        old.write_bytes(b'prior generated cache')
+        self.install()
+        backup=self.state_file.parent/'backups'/kit.read_json(self.state_file)['backup']
+        self.assertFalse(old.exists())
+        self.assertEqual((backup/old.relative_to(self.profile)).read_bytes(),b'prior generated cache')
+
+    def test_extra_helper_remains_untouched_on_install(self):
+        extra=self.target.parent/'local.py'
+        extra.write_text('local')
+        with self.assertRaisesRegex(kit.KitError,'unexpected_file'):
+            self.install()
+        self.assertEqual(extra.read_text(),'local')
+
+    def test_linked_managed_file_is_refused_before_diagnosis(self):
+        # A hard link has the expected content hash but aliases an unrelated object.
+        link=self.profile/'outside.py'
+        os.link(self.target,link)
+        with patch.object(kit,'native_check') as check:
+            self.assertEqual(kit.diagnose(SimpleNamespace(features=None,verbose=False),self.profile,'test-app'),1)
+        check.assert_not_called()
+
+    def test_runtime_custom_core_requires_the_same_independent_selection(self):
+        trusted=self.profile/'custom-core.exe'
+        trusted.write_bytes(b'test only')
+        runtime=self.target.parent/'runtime.json'
+        config=kit.read_json(runtime)
+        config['hc']=str(trusted)
+        kit.write_json(runtime,config)
+        other=self.profile/'different.exe'
+        other.write_bytes(b'test only')
+        options=SimpleNamespace(features=('transfer',),verbose=False,hc=str(other))
+        with patch.object(kit,'native_check') as check:
+            self.assertEqual(kit.diagnose(options,self.profile,'test-app'),1)
+        check.assert_not_called()
+        options.hc=str(trusted)
+        with patch.object(kit,'native_check',return_value=(True,'ok')) as check:
+            self.assertEqual(kit.diagnose(options,self.profile,'test-app'),0)
+            self.assertTrue(check.called)
+            self.assertTrue(all(self.profile not in Path(call.args[2]).parents for call in check.call_args_list))
 
     def test_install_lock_blocks_second_installer_and_releases(self):
         with kit.install_lock(self.profile):

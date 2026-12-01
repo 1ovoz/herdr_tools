@@ -31,16 +31,23 @@ function load(name, declaration, globals) {
     .replace(/^import .*;\r?\n/gm,'').replace(/^export /gm,'');
   return vm.runInNewContext(code+'\n'+declaration,globals);
 }
-const db=new Map();
+const db=new Map(),fileStore=new Map();
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
 let next=0,focused=0,copied='';
-const cx={notify(){},stop_propagation(){},timer:{after(_delay,fn){fn(cx);}},write_to_clipboard(s){copied=s;}};
+const cx={spawn(fn){return fn(cx);},notify(){},stop_propagation(){},timer:{after(_delay,fn){fn(cx);}},write_to_clipboard(s){copied=s;}};
 const doc={source:'/docs/보고서.pdf',on:'lab',mode:'pdf'};
 const Notes=load('./document-annotations.js','DocumentAnnotations',{
   ...widgets,shared:k=>db.get(k),setShared:(k,v)=>db.set(k,v),jobId:()=>String(++next),
-  appHome:()=>'/profile',notify(){},settings:()=>({zoom:2}),
+  bridge:async q=>q.action==="annotation-store"?{path:"/profile/annotations/"+Buffer.from(q.key).toString("hex")+".json"}:{path:"/cache/crop.png"},
+  readTextFile:async path=>fileStore.get(path) ?? null,
+  writeTextFile:async (path,text,expected)=>{
+    assert.equal(fileStore.get(path) ?? null,expected);
+    fileStore.set(path,text);
+  },
+  notify(){},settings:()=>({zoom:2}),
   TextareaState:{new(){return {s:'',on(){},set_soft_wrap(){},focus(){focused++;},set_value(s){this.s=s;},value(){return this.s;}};}}
 });
-const notes=new Notes(doc);
+const notes=new Notes(doc); notes.open(cx);await tick();
 const page={key:1,left:10,top:-30,width:500,height:1000,chars:[{r:[.18,.12,.2,.13],t:'표'}]};
 function drag(start,end) {
   notes.down({local_position:{x:start.x*2,y:start.y*2}},[page],cx);
@@ -49,25 +56,31 @@ function drag(start,end) {
 drag({x:210,y:170},{x:60,y:70});
 assert.equal(focused,1);
 assert.deepEqual(JSON.parse(JSON.stringify(notes.draft.rect)),{x:.1,y:.1,w:.3,h:.1});
-notes.input.set_value('첫째 줄\n한글 수정'); notes.save(cx);
+notes.input.set_value('첫째 줄\n한글 수정'); notes.save(cx);await tick();
 assert.equal(notes.all().length,1);
 assert.equal(notes.all()[0].quote,'표');
-const again=new Notes(doc);
+const again=new Notes(doc);again.open(cx);await tick();
 assert.equal(again.all()[0].text,'첫째 줄\n한글 수정');
-assert.equal(new Notes({...doc,on:'local'}).all().length,0);
-assert.equal(new Notes({...doc,source:'/else.pdf'}).all().length,0);
+for (const other of [{...doc,on:'local'},{...doc,source:'/else.pdf'}]) {
+  const isolated=new Notes(other); isolated.open(cx);await tick();assert.equal(isolated.all().length,0);
+}
+assert.doesNotMatch(JSON.stringify([...db]),/한글 수정|보고서/);
+const legacy=new Notes({...doc,source:"/old.pdf"});
+db.set(legacy.storage,[{id:"old",number:1,text:"이전 메모"}]);
+legacy.open(cx);await tick();
+assert.equal(legacy.all()[0].text,"이전 메모");assert.equal(db.get(legacy.storage),null);
 drag({x:80,y:110},{x:80,y:110});
 assert.equal(notes.input.value(),'첫째 줄\n한글 수정');
 notes.input.set_value('취소 확인');notes.cancel(cx);
 assert.equal(notes.all()[0].text,'첫째 줄\n한글 수정');
 drag({x:360,y:320},{x:460,y:520});
-notes.input.set_value('둘째');notes.save(cx);
+notes.input.set_value('둘째');notes.save(cx);await tick();
 assert.deepEqual([...notes.all()].map(n=>n.number),[1,2]);
-notes.copy(notes.all(),cx);
-assert.match(copied,/보고서\.pdf/);assert.match(copied,/lab/);assert.match(copied,/표/);assert.match(copied,/둘째/);
+notes.copy(notes.all(),cx);await tick();
+assert.match(copied,/보고서\.pdf/);assert.doesNotMatch(copied,/lab|\/docs/);assert.match(copied,/표/);assert.match(copied,/둘째/);
 assert.match(copied,/2쪽/);assert.match(copied,/10%/);
 drag({x:80,y:110},{x:80,y:110});
-notes.remove(cx);assert.deepEqual([...notes.all()].map(n=>n.number),[2]);
+notes.remove(cx);await tick();assert.deepEqual([...notes.all()].map(n=>n.number),[2]);
 
 const Play=load('./document-play.js','DocumentPlay',{});
 const sent=[],pending=[],jobs=[];
@@ -77,7 +90,6 @@ play.open({width:640,height:480},task);
 play.push({op:'click',x:15,y:70},task);
 play.push({op:'scroll',x:20,y:50,deltaX:0,deltaY:16},task);
 play.push({op:'scroll',x:20,y:50,deltaX:0,deltaY:40},task);
-const tick=()=>new Promise(resolve=>setImmediate(resolve));
 assert.deepEqual(sent.map(r=>r.op),['start']);
 const frame={session:'test',image:'a.png',width:640,height:480};
 pending.shift()(frame);await tick();
@@ -120,15 +132,17 @@ hit.calls.on_scroll_wheel[0]({...mouse(100,120),delta:{x:0,y:-160}},ui);await ti
 assert.equal(commands.at(-1).deltaY,80);
 html.renderPage(ui).calls.on_key_down[0]({key:'down',modifiers:{}},ui);await tick();
 assert.equal(commands.at(-1).key,'ArrowDown');
-click(html,'document-annotate');
+click(html,'document-annotate');await tick();
 hit=byId(html.renderPage(ui),'annotation-surface');
 hit.calls.on_mouse_down[1](mouse(120,120),ui);hit.calls.on_mouse_up[1](mouse(600,360),ui);
 assert.equal(html.notes.draft.rect.y,.3,'Page rectangle accounts for the browser scroll offset');
 assert.equal(html.notes.draft.page,'페이지.html');
 assert.deepEqual([...html.notes.draft.snapshot.pixels],[60,60,240,120],'Snapshot pixels stay relative to the captured viewport');
 assert.equal(byId(html.renderPage(ui),'annotation-editor').calls.top[0],188,'Editor sits below the selected screen region');
-html.notes.input.set_value('이 버튼의 문구 변경');click(html,'annotation-save');
-click(html,'annotation-copy-all');assert.match(copied,/state.png/);assert.match(copied,/이 버튼/);
+html.notes.input.set_value('이 버튼의 문구 변경');click(html,'annotation-save');await tick();
+click(html,'annotation-copy-all');await tick();assert.doesNotMatch(copied,/state.png|crop.png|remote|\/site/);
+click(html,'annotation-path-option');click(html,'annotation-copy-all');await tick();
+assert.match(copied,/crop.png/);assert.match(copied,/remote/);assert.doesNotMatch(copied,/state.png/);assert.match(copied,/이 버튼/);
 click(html,'html-play');await tick();
 assert.equal(commands.filter(q=>q.op==='start').length,1,'Leaving annotations reuses the live document');
 assert.ok(byId(html.renderPage(ui),'html-play-surface'));
@@ -138,10 +152,10 @@ const pdf=new GroupPage();
 pdf.initPage({source:'/새.pdf',on:'remote',mode:'pdf'},ui);
 pdf.width=1200;pdf.height=900;pdf.sizes=[[600,800],[600,800]];
 pdf.pages.set(0,{image:'p.png',chars:[],at:Date.now()});pdf.queuePages=()=>{};
-click(pdf,'document-annotate');
+click(pdf,'document-annotate');await tick();
 hit=byId(pdf.renderPage(ui),'annotation-surface');
 hit.calls.on_mouse_down[1](mouse(70,80),ui);hit.calls.on_mouse_up[1](mouse(340,200),ui);
-pdf.notes.input.set_value('제목 수정');click(pdf,'annotation-save');
+pdf.notes.input.set_value('제목 수정');click(pdf,'annotation-save');await tick();
 pdf.zoom=1.5;pdf.scroll.y=42;
 hit=byId(pdf.renderPage(ui),'annotation-surface');
 const note=pdf.notes.all()[0],pageNow=pdf.pdfNoteBoxes(pdf.flow())[0];

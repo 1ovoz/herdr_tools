@@ -103,3 +103,37 @@ assert.equal(view.openViews.size,4);
 assert.ok(released.includes(a.id));
 assert.ok(api.groupState('right').docs.some(d=>d.id===a.id));
 console.log('Independent pane tabs, path identity, legacy focus and terminal preservation passed');
+
+// A retained hidden view renews its worker without requesting images. Release
+// uses the last known marker even if the startup screen has not arrived yet.
+const playFile=readFileSync(new URL('./document-play.js',import.meta.url),'utf8');
+const markers=[],commands=[],tasks=[];
+let clock=0;
+const Play=vm.runInNewContext(playFile.replace(/^import .*;$/gm,'').replace(/^export /gm,'')+'\nDocumentPlay',{
+  Date:{now:()=>clock},writeTextFile:async(path,text,expected)=>{markers.push([path,text,expected]);}
+});
+const frame={session:'session',image:'static.png',scrollX:0,scrollY:0,pagePath:'index.html',documentHeight:300,documentWidth:400};
+const request=async command=>{
+  commands.push(command);
+  return command.op==='start'?{session:'session',lease:'session/lease'}:frame;
+};
+const task={spawn(fn){tasks.push(fn(task));},notify(){}};
+const play=new Play(request);
+play.open({width:400,height:300},task);
+await Promise.all(tasks);
+for(clock=1000;clock<=30000;clock+=1000) {
+  play.tick(true,task);
+  await Promise.all(tasks);
+}
+const captures=commands.filter(q=>q.op==='frame').length;
+assert.ok(captures>=3 && captures<=7,'Static views continue sampling with a bounded backoff');
+const writes=markers.length;
+for(;clock<=40000;clock+=1000) {
+  play.tick(false,task);
+  await Promise.resolve();
+}
+assert.equal(commands.filter(q=>q.op==='frame').length,captures);
+assert.ok(markers.length>writes,'A retained hidden tab maintains its lease');
+await play.close();
+assert.deepEqual(markers.at(-1),['session/lease','closed','']);
+console.log('Play view ownership, hidden tabs and idle capture backoff passed');

@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Textarea, TextareaState } from "gpui-base";
-import { shared, setShared, settings, appHome, notify } from "herdr";
-import { jobId } from "./actions.js";
+import { shared, setShared, settings, readTextFile, writeTextFile, notify } from "herdr";
+import { bridge, jobId } from "./actions.js";
 
 const BLUE="#087ffa", CARD="#292b30", INK="#f3f5f7";
 export const NOTE_HEIGHT=116;
@@ -64,13 +64,74 @@ export class DocumentAnnotations {
     this.onClose=onClose;
     this.doc=doc;
     this.storage=documentKey(doc);
+    this.items=[];
+    this.includePaths=false;
   }
-  all() { return shared(this.storage) || []; }
+  open(cx) {
+    if (this.loading || this.saving) return;
+    this.loading=true;
+    cx.spawn(async task=>{
+      try {
+        if (!this.path) {
+          const store=await bridge({action:"annotation-store",job:jobId(),key:this.storage});
+          if (!store.path) throw new Error(store.error || "주석 폴더를 열 수 없습니다.");
+          this.path=store.path;
+        }
+        this.revisionKey="herdr-kit.notes-revision."+this.path.split(/[\\/]/).pop();
+        const legacy=shared(this.storage);
+        if (Array.isArray(legacy) && legacy.length) {
+          await this.change(rows=>{
+            const known=new Set(rows.map(n=>n.id));
+            return [...rows,...legacy.filter(n=>!known.has(n.id))];
+          });
+          setShared(this.storage,null);
+        } else {
+          this.seen=shared(this.revisionKey);
+          this.items=JSON.parse((await readTextFile(this.path)) ?? "[]");
+        }
+        this.ready=true;
+      } catch (error) {
+        notify({title:"주석을 읽을 수 없습니다",body:String(error),level:"warning"});
+      } finally {
+        this.loading=false;
+        task.notify();
+      }
+    });
+  }
+  refresh(cx) {
+    if (this.ready && !this.loading && !this.saving && this.seen!==shared(this.revisionKey)) this.open(cx);
+  }
+  async change(update) {
+    for (let attempt=0;attempt<3;attempt++) {
+      const original=await readTextFile(this.path);
+      const next=update(JSON.parse(original ?? "[]"));
+      const text=JSON.stringify(next);
+      // readTextFile can only reopen files of up to 1 MiB.
+      if (encodeURIComponent(text).replace(/%[0-9a-f]{2}/gi,"x").length>1048576)
+        throw new Error("이 문서의 주석 저장 용량을 초과했습니다.");
+      try { await writeTextFile(this.path,text,original); }
+      catch (error) { if (attempt===2) throw error; continue; }
+      this.items=next;
+      this.seen=jobId();
+      setShared(this.revisionKey,this.seen);
+      return;
+    }
+  }
+  commit(update,cx) {
+    if (!this.ready || this.saving) return;
+    this.saving=true;
+    cx.spawn(async task=>{
+      try { await this.change(update); this.cancel(task); }
+      catch (error) { notify({title:"주석을 저장할 수 없습니다",body:String(error),level:"warning"}); }
+      finally { this.saving=false; task.notify(); }
+    });
+  }
+  all() { return this.items; }
   nextNumber() { return this.all().reduce((n,note)=>Math.max(n,note.number),0)+1; }
 
   down(event,boxes,cx) {
     cx.stop_propagation();
-    if (this.draft || !event.local_position) return;
+    if (!this.ready || this.draft || !event.local_position) return;
     const start=localPoint(event),box=boxes.find(b=>atPoint(start,b));
     this.drag=box ? {page:box.key,start,end:start} : null;
     cx.notify();
@@ -117,11 +178,16 @@ export class DocumentAnnotations {
     const text=this.input?.value().trim();
     if (!text || !this.draft) return;
     const {saved,...note}=this.draft;
-    const all=this.all();
-    const updated={...note,text};
-    if (!saved) updated.number=this.nextNumber();
-    setShared(this.storage,saved?all.map(n=>n.id===note.id?updated:n):[...all,updated]);
-    this.cancel(cx);
+    this.commit(rows=>{
+      if (saved) {
+        const current=rows.find(n=>n.id===note.id);
+        if (!current) throw new Error("이 주석이 이미 삭제됐습니다.");
+        if (current.text!==note.text) throw new Error("다른 창에서 수정했습니다. 다시 열어 확인하세요.");
+      }
+      const updated={...note,text};
+      if (!saved) updated.number=rows.reduce((max,n)=>Math.max(max,n.number),0)+1;
+      return saved?rows.map(n=>n.id===note.id?updated:n):[...rows,updated];
+    },cx);
   }
   cancel(cx) {
     const wasEditing=Boolean(this.draft);
@@ -132,24 +198,39 @@ export class DocumentAnnotations {
   }
   remove(cx) {
     const id=this.draft?.id;
-    if (id) setShared(this.storage,this.all().filter(n=>n.id!==id));
-    this.cancel(cx);
+    if (id) this.commit(rows=>rows.filter(n=>n.id!==id),cx);
+  }
+  copyOptions() {
+    return action("annotation-path-option",this.includePaths?"경로 포함 ✓":"경로 제외",task=>{
+      this.includePaths=!this.includePaths; task.notify();
+    });
   }
   copy(list,cx) {
     if (!list.length) return;
-    const pct=v=>Number((v*100).toFixed(2))+"%";
-    const lines=["문서 수정 요청",this.doc.source,"머신: "+(this.doc.on ?? "local")];
-    for (const n of list) {
-      const page=typeof n.page==="number"?(n.page+1)+"쪽":n.page;
-      const {x,y,w,h}=n.rect;
-      lines.push("",`#${n.number} · ${page}`,`영역 (왼쪽, 위, 너비, 높이): ${[x,y,w,h].map(pct).join(", ")}`);
-      if (n.quote) lines.push("선택한 문구: "+n.quote);
-      if (n.snapshot) lines.push("임시 미리보기 이미지 (캐시 정리 시 만료): "+appHome()+"/"+n.snapshot.path,
-        "이미지 영역 (왼쪽, 위, 너비, 높이 · px): "+n.snapshot.pixels.join(", "));
-      lines.push("요청: "+n.text);
-    }
-    cx.write_to_clipboard(lines.join("\n"));
-    notify({title:"주석 "+list.length+"개 복사됨",body:"CLI 입력창에 붙여넣으세요."});
+    const includePaths=this.includePaths;
+    cx.spawn(async task=>{
+      const pct=v=>Number((v*100).toFixed(2))+"%";
+      const name=this.doc.source.split(/[\\/]/).pop();
+      const lines=["문서 수정 요청",includePaths?this.doc.source:name];
+      if (includePaths) lines.push("머신: "+(this.doc.on ?? "local"));
+      let expired=false;
+      for (const n of list) {
+        const page=typeof n.page==="number"?(n.page+1)+"쪽":includePaths?n.page:String(n.page).split(/[?#]/)[0].split(/[\\/]/).pop();
+        const {x,y,w,h}=n.rect;
+        lines.push("",`#${n.number} · ${page}`,`영역 (왼쪽, 위, 너비, 높이): ${[x,y,w,h].map(pct).join(", ")}`);
+        if (n.quote) lines.push("선택한 문구: "+n.quote);
+        if (includePaths && n.snapshot) {
+          try {
+            const clip=await bridge({action:"annotation-clip",job:jobId(),image:n.snapshot.path,pixels:n.snapshot.pixels});
+            if (!clip.path) throw new Error("Image unavailable");
+            lines.push("선택 영역 이미지: "+clip.path);
+          } catch { expired=true; }
+        }
+        lines.push("요청: "+n.text);
+      }
+      task.write_to_clipboard(lines.join("\n"));
+      notify({title:"주석 "+list.length+"개 복사됨",body:expired?"이미지 캐시가 만료되었거나 영역을 잘라낼 수 없어 텍스트만 복사했습니다.":"CLI 입력창에 붙여넣으세요."});
+    });
   }
   mark(note,box,selected) {
     const r=displayRect(note.rect,box);

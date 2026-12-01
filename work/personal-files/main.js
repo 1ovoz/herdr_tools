@@ -85,35 +85,44 @@ function findNode(node,id) {
 
 let systemPowerShell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
-async function windowsDirectory(path, on) {
-  // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-  // Links keep directory attributes even when dangling; check their target.
-  // Other reparse points (OneDrive's folders) have no LinkType and are folders.
-  const args = ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { @(Get-ChildItem -LiteralPath . -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress }"];
-  let r = null;
-  // The listed folder is the working directory, so on this computer the system's own PowerShell is named in full.
-  if (!on && systemPowerShell) {
-    try { r = await exec(systemPowerShell, args, { cwd:path }); }
-    catch { r = null; }
+async function windowsDirectories(paths, on) {
+  const output = [];
+  for (let i=0; i<paths.length;) {
+    const batch = [paths[i++]];
+    const encode = rows => encodeURIComponent(JSON.stringify(rows)).replace(/'/g, "%27");
+    while (i<paths.length && batch.length<40 && encode([...batch,paths[i]]).length<24000)
+      batch.push(paths[i++]);
+    const data = encode(batch);
+    const script = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$paths=ConvertFrom-Json ([uri]::UnescapeDataString('${data}'))
+$rows=@(foreach ($path in $paths) {
+  try {
+    if (![IO.Directory]::Exists($path)) { @{missing=$true}; continue }
+    $entries=@(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object {
+      @{name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))}
+    })
+    @{entries=$entries}
+  } catch { @{error=$_.Exception.Message} }
+})
+ConvertTo-Json -InputObject $rows -Depth 5 -Compress`;
+    const args=["-NoProfile","-NonInteractive","-Command",script];
+    let result;
+    if (!on && systemPowerShell) {
+      try { result=await exec(systemPowerShell,args,{}); } catch { systemPowerShell=null; }
+    }
+    result ??= await exec("powershell",args,{on});
+    if (result.code!==0) throw new Error(result.stderr || "Cannot list these folders");
+    const rows=JSON.parse(result.stdout);
+    if (!Array.isArray(rows) || rows.length!==batch.length) throw new Error("Incomplete folder listing");
+    for (const row of rows) output.push(row.error ? new Error(row.error) : row.missing ? null : row.entries);
   }
-  if (!r) {
-    r = await exec("powershell", args, { on, cwd:path });
-    if (!on) systemPowerShell = null;
-  }
-  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-  const result = JSON.parse(r.stdout || "[]");
-  return Array.isArray(result) ? result : [result];
+  return output;
 }
 
 // Lists several folders in one program. Each answer is the folder's entries, null when it is not a folder,
 // or the error that stopped its listing.
 async function listFolders(paths, on) {
-  const each = async () => {
-    const out = [];
-    for (const path of paths) out.push(await windowsDirectory(path, on).catch(error => error instanceof Error ? error : new Error(String(error))));
-    return out;
-  };
-  if (!on && window()?.platform === "windows") return each();
+  if (!on && window()?.platform === "windows") return windowsDirectories(paths,on);
   const script = 'for d in "$@"; do if [ -d "$d" ]; then printf "D\\0%s\\0" 1; else printf "D\\0%s\\0" 0; continue; fi; n=0; for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; done; exit 0';
   const out = [];
   for (let first = 0; first < paths.length; first += 40) {
@@ -121,7 +130,7 @@ async function listFolders(paths, on) {
     let r;
     try { r = await exec("sh", ["-c", script, "files", ...group], { on }); }
     catch (e) {
-      if (on && String(e).includes("cannot start sh: program not found")) return each();
+      if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectories(paths,on);
       throw e;
     }
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");

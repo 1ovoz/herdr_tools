@@ -81,11 +81,15 @@ def main():
         spaces_refresh=(package/spaces_module).is_file() and not (previous_package/spaces_module).is_file()
         if args.same_version:
             assert old['version'] == new['version']
-            changed_module=spaces_module if spaces_refresh else Path('mods/herdr-kit-usage/main.js')
-            current=(package/changed_module).read_bytes()
-            previous=previous_package/changed_module
-            assert not previous.exists() or previous.read_bytes()!=current
-            assert (profile/changed_module).read_bytes()==current
+            changed=[]
+            for module in (package/'mods').glob('*/*.js'):
+                path=module.relative_to(package)
+                if path.as_posix() not in new['files']:continue
+                previous=previous_package/path
+                if not previous.exists() or previous.read_bytes()!=module.read_bytes():
+                    changed.append(path)
+                    assert (profile/path).read_bytes()==module.read_bytes(), path
+            assert changed, 'Expected the same-version build to update an installed module'
         else:
             assert old['version'] != new['version']
         assert new['features']==old['features'] and new['usage_machine']=='previous-machine'
@@ -119,7 +123,8 @@ def main():
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
             assert kit_layout==prior_layout
-            assert (backup/'layouts'/'herdr-mod-kit.json').read_bytes()==prior_bytes
+            if installed.read_bytes()!=prior_bytes:
+                assert (backup/'layouts'/'herdr-mod-kit.json').read_bytes()==prior_bytes
         run('current','install')
         run('current','diagnose')
         if spaces_refresh:

@@ -8,6 +8,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -74,7 +76,7 @@ class HtmlPreviewTests(unittest.TestCase):
         import html_preview
         (self.site / 'style.css').write_bytes(b'p{color:green}')
         (self.site / 'notes.txt').write_bytes(b'private')
-        with html_preview.document_server(self.client, str(self.source), interactive=False) as site:
+        with html_preview.document_server(self.client, str(self.source)) as site:
             url = urlsplit(site.url)
             conn = http.client.HTTPConnection(url.hostname, url.port, timeout=4)
             def get(path, **headers):
@@ -116,29 +118,109 @@ class HtmlPreviewTests(unittest.TestCase):
                 self.call('html-open')
             launch.assert_not_called()
 
-    def test_remote_browser_requests_scripts_from_selected_host(self):
-        import html_preview
-        script = self.site / 'reader.js'
-        script.write_bytes(b'window.pageIsInteractive=true')
-        # Model a second machine with a different path namespace and a serialized
-        # host request, so local open/read shortcuts cannot satisfy the URL.
-        remote_source = '/remote/work/report.html'
-        (self.site / 'report.html').write_text('<script src="reader.js"></script>')
+    def test_remote_browser_only_reads_referenced_passive_assets_and_batches_them(self):
+        import html_preview as html
+        self.source.write_text('<link rel="stylesheet" href="style.css"><img src="logo.png">'
+                               '<script src="reader.js"></script>', encoding='utf8')
+        files = {'style.css': b'body{background:url(tile.png)}', 'logo.png': b'logo',
+                 'tile.png': b'tile', 'sibling.png': b'other', 'reader.js': b'script'}
+        for name, body in files.items():
+            (self.site/name).write_bytes(body)
+        calls = []
         class Remote:
             on = 'named-server'
             def request(remote, action, **fields):
-                self.assertEqual(fields['path'], remote_source)
-                return self.client.request(action, **{**fields, 'path': str(self.site / 'report.html')})
-        with html_preview.document_server(Remote(), remote_source, interactive=True) as site:
-            url = urlsplit(site.url)
-            conn = http.client.HTTPConnection(url.hostname, url.port, timeout=4)
-            conn.request('GET', url.path)
-            response = conn.getresponse()
-            self.assertIsNone(response.headers.get('Content-Security-Policy'))
-            self.assertIn(b'reader.js', response.read())
-            conn.request('GET', url.path.rsplit('/', 1)[0]+'/reader.js')
-            self.assertEqual(conn.getresponse().read(), script.read_bytes())
-            conn.close()
+                calls.append(action)
+                return self.client.request(action, **fields)
+        with html.ResourceServer(Remote(), str(self.source), browser_view=True) as site:
+            self.assertIn("script-src 'none'", site.policy)
+            self.assertEqual(site.resource('style.css')[1], files['style.css'])
+            self.assertEqual(site.resource('logo.png')[1], files['logo.png'])
+            self.assertEqual(site.resource('tile.png')[1], files['tile.png'])
+            self.assertEqual(site.resource('style.css')[1], files['style.css'])
+            self.assertEqual(calls.count('html-resource'), 1)
+            self.assertLessEqual(calls.count('html-resources'), 2)
+            for member in ('sibling.png', 'reader.js', 'other.html', 'config.json'):
+                with self.assertRaises(ValueError):
+                    site.resource(member)
+
+    def test_external_browser_server_sends_csp_and_releases_idle_slot(self):
+        import html_preview as html
+        slot = html.reserve_session(self.root/'browser-sessions', slots=3)
+        ready = self.root/'ready'
+        opened = []
+        with patch.object(bridge, 'RemoteClient', return_value=self.client), \
+                patch.object(html.webbrowser, 'open', side_effect=lambda url: opened.append(url) or True), \
+                patch.object(html, 'BROWSER_IDLE', .4):
+            child = threading.Thread(target=html.serve_browser, args=(ready, str(self.source), 'remote', 'hc', slot))
+            child.start()
+            try:
+                deadline = time.monotonic() + 2
+                while not ready.is_file() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(json.loads(ready.read_text()), '')
+                url = urlsplit(opened[0])
+                conn = http.client.HTTPConnection(url.hostname, url.port, timeout=2)
+                conn.request('GET', url.path)
+                response = conn.getresponse()
+                self.assertIn("script-src 'none'", response.headers['Content-Security-Policy'])
+                self.assertEqual(response.read(), self.source.read_bytes())
+                conn.close()
+            finally:
+                child.join(3)
+            self.assertFalse(child.is_alive())
+            self.assertFalse(slot.exists())
+
+    def test_ipc_retries_only_temporary_windows_locks(self):
+        import html_preview as html
+        locked = PermissionError('sharing violation')
+        locked.winerror = 32
+        from unittest.mock import Mock
+        read = Mock(side_effect=[locked, 'ready'])
+        self.assertEqual(html.retry_ipc(read), 'ready')
+        self.assertEqual(read.call_count, 2)
+        with self.assertRaises(FileNotFoundError):
+            html.retry_ipc(Mock(side_effect=FileNotFoundError()))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows process tree ownership')
+    def test_browser_job_reaps_a_descendant_after_its_parent_exits(self):
+        import _winapi
+        from contextlib import ExitStack
+        import html_preview as html
+        ready = self.root/'child.pid'
+        # The bootstrap exits before the job closes. A direct parent.kill() can
+        # no longer reach its still-running child.
+        script = ('import subprocess,sys,pathlib; '
+                  'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"]); '
+                  'pathlib.Path(sys.argv[1]).write_text(str(p.pid))')
+        with ExitStack() as native:
+            with ExitStack() as job:
+                process = html.BrowserProcess([sys.executable,'-c',script,str(ready)], subprocess.STARTUPINFO(), job)
+                process.wait(5)
+                child = _winapi.OpenProcess(0x100000, False, int(ready.read_text()))
+                native.callback(_winapi.CloseHandle, child)
+                self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+            self.assertEqual(_winapi.WaitForSingleObject(child, 3000), _winapi.WAIT_OBJECT_0)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows view lease and real Chromium')
+    def test_play_releases_workers_on_view_close_and_owner_loss(self):
+        import html_preview as html
+        for closed in (True, False):
+            with self.subTest(explicit_close=closed):
+                started = self.call('html-play', op='start', leased=True, width=200, height=100)
+                lease = Path(started['lease'])
+                session = started['session']
+                try:
+                    frame = self.call('html-play', op='frame', initial=True, session=session)
+                    self.assertTrue(frame['ok'], frame)
+                    self.assertTrue(lease.is_file())
+                    lease.write_text('closed' if closed else '', encoding='ascii')
+                    limit = time.monotonic() + (4 if closed else html.LEASE_SECONDS + 4)
+                    while lease.parent.is_dir() and time.monotonic() < limit:
+                        time.sleep(.05)
+                    self.assertFalse(lease.parent.exists())
+                finally:
+                    self.call('html-play', op='close', session=session)
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows Edge capture')
     def test_edge_renders_relative_css_image_and_tall_content_with_scripts_off(self):

@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import struct
+import zlib
 import unittest
 from unittest.mock import patch
 import bridge
@@ -392,7 +394,9 @@ class Transfers(unittest.TestCase):
         with patch.object(bridge,'CHUNK_STEPS',((64*1024,2),)):
             with self.assertRaises(bridge.Failure):bridge.upload(self.client,str(source),str(self.remote))
         self.assertFalse((self.remote/source.name).exists())
-        self.assertFalse(list(self.remote.glob('*.part')))
+        replacements=list(self.remote.glob('*.part'))
+        self.assertEqual(len(replacements),1)
+        self.assertEqual(replacements[0].read_bytes(),b'')  # The replacement belongs to someone else.
 
     def test_linked_stage_is_not_written(self):
         source=self.local/'linked.bin';source.write_bytes(b'private upload')
@@ -588,6 +592,9 @@ class Transfers(unittest.TestCase):
         keep=self.remote/'keep.txt';keep.write_bytes(b'keep')
         bridge.discard(self.client,{'kind':'copy','part':str(keep),'offset':0})
         self.assertTrue(keep.exists())
+        unknown=self.remote/'.herdr-upload-unregistered.part';unknown.touch()
+        bridge.discard(self.client,{'kind':'copy','part':str(unknown)})
+        self.assertTrue(unknown.exists())
         bridge.discard(self.client,first['resume'])
         self.assertFalse(part.exists())
 
@@ -617,17 +624,65 @@ class Transfers(unittest.TestCase):
         self.assertFalse(list(self.remote.glob('*.part'))+list(self.downloads.glob('*.part')))
 
     def test_stale_staging_files_are_removed_and_fresh_ones_kept(self):
-        old=self.remote/'.herdr-upload-old.part';old.write_bytes(b'left behind');os.utime(old,(1,1))
+        fd,path=bridge.file_host.new_stage(self.remote,'.herdr-upload-');os.close(fd)
+        old=Path(path);old.write_bytes(b'left behind');os.utime(old,(1,1))
+        unrelated=self.remote/'.herdr-upload-old.part';unrelated.touch();os.utime(unrelated,(1,1))
         fresh=self.remote/'.herdr-upload-new.part';fresh.write_bytes(b'in progress')
         mine=self.remote/'notes.part';mine.write_bytes(b'user file');os.utime(mine,(1,1))
         source=self.local/'next.bin';source.write_bytes(b'next')
         bridge.upload(self.client,str(source),str(self.remote))
-        self.assertEqual(sorted(p.name for p in self.remote.iterdir()),['.herdr-upload-new.part','next.bin','notes.part'])
+        self.assertEqual(sorted(p.name for p in self.remote.iterdir()),['.herdr-upload-new.part','.herdr-upload-old.part','next.bin','notes.part'])
         cache=self.root/'cache';cache.mkdir()
         dead=cache/'page.png.0123.part';dead.write_bytes(b'x');os.utime(dead,(1,1))
         live=cache/'page.png.4567.part';live.write_bytes(b'x')
         bridge.prune_cache(cache,r'\d+\.png',10,cache/'none.png')
         self.assertEqual([p.name for p in cache.glob('*.part')],[live.name])
+
+    @unittest.skipUnless(os.name=='nt','Windows NTFS and image export')
+    def test_zone_preserved_on_local_download_and_files_copy(self):
+        source=self.local/'sample.pdf'
+        source.write_bytes(b'local contents')
+        marker=b'[ZoneTransfer]\r\nZoneId=3\r\n'
+        Path(str(source)+':Zone.Identifier').write_bytes(marker)
+        saved=bridge.local_download(str(source),str(self.downloads))
+        self.assertTrue(saved['zone_marked'])
+        copied=self.remote/source.name
+        bridge.file_host.copy_file(source,copied)
+        for path in [saved['path'],copied]:
+            self.assertEqual(Path(str(path)+':Zone.Identifier').read_bytes(),marker)
+
+    @unittest.skipUnless(os.name=='nt','Windows PNG export')
+    def test_annotation_image_export_contains_only_selected_pixels(self):
+        cache=self.local/'data'/'personal-files'
+        directory=cache/'html-play-frames'/'2'
+        directory.mkdir(parents=True)
+        def chunk(kind,data):
+            return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
+        header=struct.pack('>IIBBBBB',6,4,8,2,0,0,0)
+        data=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(bytes([0]+[127,24,50]*6)*4))+chunk(b'IEND',b'')
+        source=directory/(hashlib.sha256(data).hexdigest()+'.png')
+        source.write_bytes(data)
+        fields=dict(image=str(source.relative_to(self.local)),pixels=[1,1,2,3])
+        clip=Path(bridge.annotation_clip(self.local,cache,fields)['path'])
+        self.assertEqual(clip.parent,cache/'annotation-clips')
+        self.assertEqual(struct.unpack('>II',clip.read_bytes()[16:24]),(2,3))
+        self.assertEqual(bridge.annotation_clip(self.local,cache,fields)['path'],str(clip))
+        with self.assertRaises(ValueError):bridge.annotation_clip(self.local,cache,{**fields,'pixels':[6,4,10,10]})
+
+    @unittest.skipUnless(sys.platform.startswith('linux'),'Linux POSIX ACLs')
+    def test_overwrite_preserves_owner_and_named_access_acl(self):
+        source=self.local/'acl.txt';source.write_text('new')
+        target=self.remote/source.name;target.write_text('old')
+        # Linux POSIX ACL xattr contains a version, then tag, perm and numeric ID triples.
+        entries=[(1,6,0xffffffff),(2,4,65534),(4,0,0xffffffff),(16,4,0xffffffff),(32,0,0xffffffff)]
+        acl=struct.pack('<I',2)+b''.join(struct.pack('<HHI',*e) for e in entries)
+        try:os.setxattr(target,'system.posix_acl_access',acl)
+        except OSError as e:self.skipTest(str(e))
+        before=target.stat()
+        bridge.local_upload(str(source),str(self.remote),overwrite=True)
+        self.assertEqual(os.getxattr(target,'system.posix_acl_access'),acl)
+        self.assertEqual((target.stat().st_uid,target.stat().st_gid),(before.st_uid,before.st_gid))
+        self.assertEqual(target.read_text(),'new')
 
     def test_change_poll_answers_without_the_full_helper(self):
         source=self.local/'poll.pdf';source.write_bytes(b'12345')

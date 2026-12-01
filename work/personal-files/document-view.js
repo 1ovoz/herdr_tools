@@ -91,7 +91,11 @@ export class DocumentView extends View {
   }
 
   close() {
-    for (const view of this.openViews?.values() || []) view.set_props({closing:true});
+    for (const view of this.openViews?.values() || []) {
+      view.set_props({closing:true});
+      view.release();
+    }
+    this.openViews?.clear();
   }
 
   renderDocument(cx) {
@@ -107,7 +111,10 @@ export class DocumentView extends View {
     const select=(doc,closing,event)=>{
       event.stop_propagation();
       if (group.pane) run("pane.focus",{pane:group.pane});
-      if (closing) closePage(this.groupId,doc.id);
+      if (closing) {
+        this.openViews.get(doc.id)?.set_props({closing:true});
+        closePage(this.groupId,doc.id);
+      }
       else choosePage(this.groupId,doc.id);
     };
     const strip=h_flex().id("pane-file-tabs").w_full().h(32).flex_none().items_center().gap(2)
@@ -151,7 +158,7 @@ export class DocumentView extends View {
     this.docFocus = cx.focus_handle();
     if (checking() || !p.source) return;
     this.checkForChanges(cx);
-    cx.timer.every(POLL_MS, tick => { if (this.isShown()) this.checkForChanges(tick); });
+    this.changePoll=cx.timer.every(POLL_MS, tick => { if (this.isShown()) this.checkForChanges(tick); });
   }
 
   isShown() {
@@ -319,6 +326,7 @@ export class DocumentView extends View {
         if (this.document.mode==="pdf" && this.scroll.y>this.flow().maxY)
           this.moveTo(this.scroll.x,this.flow().maxY,task);
       });
+      this.notes.open(cx);
       this.pausedFrame=this.playing?this.play.frame:null;
     } else this.notes.cancel(cx);
     cx.notify();
@@ -341,9 +349,9 @@ export class DocumentView extends View {
         if (this.annotating && !this.notes?.draft && (!this.pausedFrame || op==="scroll" || op==="resize"))
           this.pausedFrame=frame;
       });
-      cx.timer.every(1200,tick=>{
-        if (this.playing && !this.annotating && !this.showSource && this.isShown() && appWindow()?.visible && appWindow()?.active && this.play.session)
-          this.play.push({op:"frame"},tick);
+      this.playPoll=cx.timer.every(1000,tick=>{
+        const visible=this.playing && !this.annotating && !this.showSource && this.isShown() && appWindow()?.visible && appWindow()?.active;
+        this.play.tick(visible,tick);
       });
     }
     if (this.play.error) this.play.close();
@@ -735,11 +743,13 @@ export class DocumentView extends View {
     return h_flex().h(24).flex_none().gap(5).px(8).items_center().bg(t.chrome).text_size(11)
       .child(div().flex_1().truncate().text_color(t.muted).child(compact?"영역을 드래그하세요":"영역을 드래그하거나 번호가 있는 영역을 눌러 수정하세요"))
       .child(div().flex_none().text_color(t.foreground).child("주석 "+all.length+"개"))
+      .child(this.notes.copyOptions())
       .child(this.button("annotation-copy-all","CLI용 복사",cx=>this.notes.copy(this.notes.all(),cx),!all.length)
         .flex_none().tooltip("저장한 영역과 요청을 복사해 CLI에 붙여넣기"));
   }
 
   renderPage(cx) {
+    if (this.annotating) this.notes?.refresh(cx);
     const t=theme(), {source,on,mode}=this.document;
     const isPdf=mode==="pdf", caption=source?.split(/[\\/]/).pop()||"Document";
     const g=this.flow(), index=pageAt(g,this.scroll.y+1), data=this.pages.get(index);
@@ -772,8 +782,8 @@ export class DocumentView extends View {
           if (!this.showSource && this.htmlError) this.htmlAttemptKey=null;
           cx.notify();
         })))
-        .when(hasHtml,el=>el.child(this.button("html-open",compact?"Browser":"Open in browser",cx=>this.openHtml(cx))
-          .flex_none().tooltip("Open in browser")))
+        .when(hasHtml,el=>el.child(this.button("html-open",on?"브라우저 미리보기":compact?"Browser":"Open in browser",cx=>this.openHtml(cx))
+          .flex_none().tooltip(on?"기본 브라우저에서 스크립트 없이 보기 · 버튼과 메뉴는 탭의 재생으로 사용":"기본 브라우저에서 로컬 HTML 열기")))
         .when(!compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download","Download",()=>this.job([{action:"download",source,on,job:jobId()}]),!source)))
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
@@ -817,7 +827,13 @@ export class DocumentView extends View {
 // polling and are released on close or when evicted from the pane's four recent views.
 class GroupPage extends DocumentView {
   init(p,cx) { this.initPage(p,cx); }
-  update(p) { if (p?.closing) this.play?.close(); }
+  update(p) {
+    if (!p?.closing) return;
+    this.playing=false;
+    this.play?.close();
+    for (const timer of [this.changePoll,this.playPoll,this.retryTimer,this.htmlTimer,this.savePositionTimer])
+      timer?.cancel();
+  }
   render(cx) { return this.renderPage(cx); }
   button(id,label,action,disabled=false) {
     const t=theme();

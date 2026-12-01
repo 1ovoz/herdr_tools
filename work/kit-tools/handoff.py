@@ -1,5 +1,6 @@
 """Bundle the editable sources and the matching, already-built Windows installer."""
 from pathlib import Path, PurePosixPath
+import argparse
 from hashlib import sha256
 import shutil
 import sys
@@ -7,11 +8,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 root = Path(__file__).resolve().parents[2]
-out = root / 'outputs'
 sys.path.insert(0,str(root/'work'/'herdr-mod-kit'))
 from kit import VERSION
-installer = out / f'Herdr-Mod-Kit-Windows-x64-v{VERSION}.zip'
-archive = out / f'Herdr-Mod-Kit-Dev-v{VERSION}.zip'
 source_files = {
     '': ['HANDOFF.md', 'README.md', '.gitignore', '.gitattributes'],
     'docs': ['remote-work.md', 'changes-v1.7.0.md'],
@@ -19,9 +17,9 @@ source_files = {
                          'usage-sources.png', 'markdown-preview.png', 'image-preview.png', 'html-preview.png',
                          'folder-menu.png', 'file-groups.png', 'layout-menu.png', 'delete-confirmation.png',
                          'download-conflict.png', 'html-browser-preview.png', 'transfer-progress.png',
-                         'document-annotations.png', 'html-play.png', 'spaces-title-width.png'],
+                         'document-annotations.png', 'annotation-reopened.png', 'html-play.png', 'spaces-title-width.png'],
     'work': ['package-publish-notes.md'],
-    'work/kit-tools': ['stage.py', 'release.py', 'handoff.py', 'verify.py',
+    'work/kit-tools': ['stage.py', 'release.py', 'handoff.py', 'verify.py', 'vendor-lock.json',
                        'check-layout.py', 'check-tabs-and-links.cjs', 'check-file-actions.py', 'test_install.py', 'windows-kit.sh',
                        'check-upgrade.py','check-resources.py','check-speed.py',
                        'fixtures/main.json', 'fixtures/updated.pdf','fixtures/preview.md', 'fixtures/preview.html', 'fixtures/field-notes.css', 'fixtures/bee-visits.png'],
@@ -32,7 +30,7 @@ source_files = {
     'work/kit-agents': ['mod.json','main.js'],
     'work/kit-spaces': ['mod.json','main.js'],
     'work/lab-usage': ['mod.json', 'main.js', 'collect.py', 'codex.svg', 'gemini.svg', 'gemini-claude.svg', 'test_collect.py','test_sources.mjs'],
-    'work/personal-files': ['mod.json', 'main.js', 'file-plus.svg', 'folder-plus.svg', 'refresh.svg', 'actions.js', 'bridge.py','file_host.py', 'html_preview.py', 'document-drag.js',
+    'work/personal-files': ['mod.json', 'main.js', 'file-plus.svg', 'folder-plus.svg', 'refresh.svg', 'actions.js', 'bridge.py','file_host.py', 'html_preview.py', 'pdf_sandbox.py', 'pdf_worker.cs', 'document-drag.js',
                             'document-flow.js', 'document-view.js', 'document-annotations.js', 'document-play.js', 'pdf-geometry.js', 'fixture.pdf',
                             'test_bridge.py', 'test_archive.py', 'test_html_preview.py', 'test_pdf.py', 'test_ui.mjs', 'test_flow.mjs', 'test_pdf_ui.mjs', 'test_groups.mjs', 'test_annotations.mjs'],
     'work/personal-tabs': ['mod.json', 'main.js', 'test_layout.mjs'],
@@ -41,6 +39,11 @@ source_files = {
 }
 
 def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out-dir',type=Path,default=root/'outputs')
+    out=parser.parse_args().out_dir.resolve()
+    installer=out/f'Herdr-Mod-Kit-Windows-x64-v{VERSION}.zip'
+    archive=out/f'Herdr-Mod-Kit-Dev-v{VERSION}.zip'
     sources = [root / directory / name for directory, names in source_files.items() for name in names]
     for directory in ('lab-usage', 'personal-files', 'personal-tabs', 'personal-pane'):
         sources.extend(root / 'work' / directory / name for name in ('jsconfig.json', 'gpui-kit.d.ts'))
@@ -58,7 +61,8 @@ def main():
     installer_sum = f'{sha256(installer.read_bytes()).hexdigest()}  {installer.name}\n'
     with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=8) as bundle:
         for path in sorted(sources):
-            bundle.write(path, 'Herdr-Mod-Kit-Dev/' + path.relative_to(root).as_posix())
+            relative='outputs/'+installer.name if path==installer else path.relative_to(root).as_posix()
+            bundle.write(path, 'Herdr-Mod-Kit-Dev/' + relative)
         bundle.writestr('Herdr-Mod-Kit-Dev/outputs/SHA256SUMS', installer_sum)
     with ZipFile(archive) as bundle:
         if bundle.testzip() is not None:

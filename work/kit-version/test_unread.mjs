@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 const source=await readFile(new URL('./unread.js',import.meta.url),'utf8');
-const {accumulate,acknowledge,unreadCount}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const {accumulate,acknowledge,unreadCount,recent}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 const session=(terminal)=>({title:'Done',action:{name:'agent.focus',args:{terminal}}});
 let rows=[];
 for(const id of ['a','b','a'])rows=accumulate(rows,session(id));
@@ -16,6 +16,12 @@ rows=acknowledge(rows,rows.find(x=>x.terminal==='b').key,true);
 assert.equal(unreadCount(rows),2);
 assert.equal(rows.find(x=>x.title==='Downloaded').terminal,null);
 assert.equal(acknowledge(rows,'absent',true).length,2);
+const day=24*60*60*1000,now=60*day;
+const retained=recent([{title:'old',count:1,updated:now-31*day},{title:'legacy',count:1}],now);
+assert.equal(retained.length,1);assert.equal(retained[0].updated,now);
+let many=[];
+for (let i=0;i<110;i++) many=accumulate(many,{title:String(i)});
+assert.equal(many.length,100);assert.equal(many[0].title,'109');
 console.log('notification grouping, click acknowledgement, and session read counts passed');
 
 // Herdr gives a custom toast a fixed height and omits the built-in fitHeight prop.

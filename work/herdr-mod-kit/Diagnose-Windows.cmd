@@ -1,14 +1,14 @@
 @echo off
 setlocal
 set "NoDefaultCurrentDirectoryInExePath=1"
-py -3 -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
+py -3 -I -B -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
 if not errorlevel 1 goto pydiag
-python -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
+python -I -B -c "import sys; sys.exit(sys.version_info < (3, 10))" >nul 2>&1
 if errorlevel 1 goto nopython
-python -X utf8 "%~dp0kit.py" diagnose %*
+python -I -B -X utf8 "%~dp0kit.py" diagnose %*
 goto done
 :pydiag
-py -3 -X utf8 "%~dp0kit.py" diagnose %*
+py -3 -I -B -X utf8 "%~dp0kit.py" diagnose %*
 goto done
 :nopython
 echo Python 3.10 or newer is required. Install Python for Windows x64 and try again.
