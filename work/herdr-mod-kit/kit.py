@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9.4'
+VERSION = '1.9.5'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
 MODS = {'usage':'herdr-kit-usage', 'transfer':'herdr-kit-files', 'pdf':'herdr-kit-pdf', 'tabs':'herdr-kit-pane'}
 TABS_MOD = 'herdr-kit-tabs'
@@ -34,6 +34,7 @@ NATIVE_DEPS = {
     'tabs': (MODS['transfer'], MODS['tabs'], TABS_MOD),
 }
 DOCUMENT_MODULES = ('actions.js', 'document-drag.js', 'document-flow.js')
+EDITOR_METADATA_FILES = ('gpui-kit.d.ts', 'jsconfig.json', 'tsconfig.json')
 HELPERS = Path('data')/'herdr-mod-kit'/'helpers'
 LAYOUT = 'herdr-mod-kit'
 LAYOUT_KEYS = f'layout:{LAYOUT}'
@@ -139,8 +140,9 @@ def payload_records():
     return records
 
 
-def inspect_tree(base, relative, expected, *, require=True, dev_cache=False, required_names=None):
-    """Reject every unmanaged entry including links without following them. Accept an absent dormant mod."""
+def inspect_tree(base, relative, expected, *, require=True, dev_cache=False, required_names=None,
+                 optional_root_files=()):
+    """Check inventory and links. Optional unmanaged files are regular files at the tree root."""
     folder=base/relative
     check_target(base,folder)
     if not folder.exists() and not require:
@@ -161,6 +163,8 @@ def inspect_tree(base, relative, expected, *, require=True, dev_cache=False, req
                 continue
             entry=key.as_posix()
             if entry not in expected:
+                if entry in optional_root_files and item.is_file():
+                    continue
                 raise KitError(f'unexpected_file: {relative}/{entry}')
             digest=expected[entry]
             if not item.is_file() or digest is not None and hash_file(item)!=digest:
@@ -196,7 +200,8 @@ def previous_caches(home, records):
     caches=[]
     for relative,names in roots.items():
         folder=home/relative
-        inspect_tree(home,relative,{name:None for name in names},require=False,dev_cache=True,required_names=())
+        inspect_tree(home,relative,{name:None for name in names},require=False,dev_cache=True,required_names=(),
+                     optional_root_files=EDITOR_METADATA_FILES if relative!=HELPERS else ())
         if not folder.is_dir():
             continue
         for parent,dirs,_ in os.walk(folder):
@@ -558,12 +563,24 @@ def install_locked(options, home, app, core):
     keep_layout_bytes=False
     layout_conflict=f'local_file_conflict: preserve or move the modified file before retrying: {layout_relative}'
     layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
-    migrate_layout=layout_modified and state.get('version')==VERSION and features==tuple(state.get('features',()))
+    previous_version=state.get('version')
+    compatible_layout_upgrade=(previous_version, VERSION)==('1.9.4', '1.9.5')
+    migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)
+                    and features==tuple(state.get('features',())))
     if migrate_layout:
         try:
             installed_layout=read_json(layout_path)
-            # Refresh only the stock Spaces route. Other layout entries and click-state files stay intact.
-            keep_layout_bytes=not features or not route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
+            layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
+            if features and compatible_layout_upgrade:
+                for node in nodes(installed_layout):
+                    content=node.get('content')
+                    if node.get('id')!=VERSION_MOD or not isinstance(content,dict) or content.get('mod')!=VERSION_MOD:
+                        continue
+                    props=content.get('props')
+                    if isinstance(props,dict) and props.get('version')==previous_version:
+                        props['version']=VERSION
+                        layout_changed=True
+            keep_layout_bytes=not layout_changed
             customized=installed_layout!=layout
             layout=installed_layout
         except (ValueError, TypeError, AttributeError) as error:
@@ -681,7 +698,8 @@ def install_locked(options, home, app, core):
                     raise KitError(f'local_file_conflict: file changed after installation: {relative}')
             for mod in needed:
                 paths=module_sources(records,mod)
-                inspect_tree(home,Path('mods')/mod,{name:records[key] for name,key in paths.items()})
+                inspect_tree(home,Path('mods')/mod,{name:records[key] for name,key in paths.items()},
+                             optional_root_files=EDITOR_METADATA_FILES)
             def state_unchanged():
                 check_target(home,state_file)
                 if hash_file(state_file)!=state_previous:
@@ -768,7 +786,8 @@ def diagnose(options, home, app):
             for mod in MOD_FILES:
                 paths=module_sources(records,mod)
                 expected={name:records[key] for name,key in paths.items()}
-                inspect_tree(home,Path('mods')/mod,expected,require=mod in needed)
+                inspect_tree(home,Path('mods')/mod,expected,require=mod in needed,
+                             optional_root_files=EDITOR_METADATA_FILES)
                 if mod in needed:
                     stage_mod(records,mod,scratch/'mods'/mod)
             expected={name:records['common/'+name] for name in helper_files(FEATURES)

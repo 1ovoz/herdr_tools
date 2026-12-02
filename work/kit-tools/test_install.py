@@ -158,6 +158,32 @@ class Reinstall(unittest.TestCase):
         self.install(None)
         self.assertEqual(layout_path.read_bytes(), before)
 
+    def test_195_upgrade_preserves_customized_194_layout_and_updates_version_label(self):
+        layout_path = self.profile/'layouts/herdr-mod-kit.json'
+        with patch.object(kit, 'VERSION', '1.9.4'):
+            self.install(None)
+            layout = kit.read_json(layout_path)
+            sidebar = next(node for node in kit.nodes(layout) if node.get('id')=='sidebar')
+            sidebar['size'] = {'px': 321}
+            spaces = next(node for node in kit.nodes(layout) if node.get('id')=='spaces')
+            spaces['content']['mod'] = 'my-spaces'
+            kit.write_json(layout_path, layout)
+            self.install(None)
+            self.assertTrue(kit.read_json(self.state_file)['layout_customized'])
+        previous = layout_path.read_bytes()
+        label = next(node for node in kit.nodes(layout) if node.get('id')==kit.VERSION_MOD)
+        label['content']['props']['version'] = '1.9.5'
+
+        with patch.object(kit, 'VERSION', '1.9.5'):
+            self.install(None)
+            self.assertEqual(kit.read_json(layout_path), layout)
+            state = kit.read_json(self.state_file)
+            self.assertTrue(state['layout_customized'])
+            backup = self.state_file.parent/'backups'/state['backup']/'layouts'/layout_path.name
+            self.assertEqual(backup.read_bytes(), previous)
+            self.install(None)
+            self.assertEqual(kit.read_json(layout_path), layout)
+
     def test_copy_stock_machine_folding_only_to_new_spaces_stores(self):
         stock = self.profile/'data/spaces'
         usual = stock/'store.json'
@@ -176,11 +202,79 @@ class Reinstall(unittest.TestCase):
             self.assertEqual(item.read_bytes(),value)
 
     def test_extra_package_file_is_refused_before_native_execution(self):
-        rogue=self.package/'mods'/kit.MODS['transfer']/'unlisted.js'
-        rogue.write_text('test sentinel')
-        with patch.object(kit,'native_check') as check, self.assertRaisesRegex(kit.KitError,'unexpected'):
+        for name in ('unlisted.js', 'gpui-kit.d.ts', 'jsconfig.json', 'tsconfig.json'):
+            with self.subTest(name=name):
+                rogue=self.package/'mods'/kit.MODS['transfer']/name
+                rogue.write_text('test sentinel')
+                try:
+                    with patch.object(kit,'PAYLOAD_SHA256','package pin'), patch.object(kit,'native_check') as check:
+                        with self.assertRaisesRegex(kit.KitError,'unexpected_file'):
+                            self.install()
+                        check.assert_not_called()
+                finally:
+                    rogue.unlink()
+
+    def test_reinstall_preserves_unmanaged_editor_metadata(self):
+        folders=(self.profile/'mods'/'herdr-kit-version', self.profile/'mods'/'herdr-kit-files')
+        metadata={folder/name:contents for folder in folders for name,contents in (
+            ('gpui-kit.d.ts', b'declare const gpui: unknown;\n'),
+            ('jsconfig.json', b'{"compilerOptions":{"checkJs":true}}\n'),
+            ('tsconfig.json', b'{"compilerOptions":{"noEmit":true}}\n'),
+        )}
+        for path,contents in metadata.items():
+            path.write_bytes(contents)
+        stamps={path:path.stat().st_mtime_ns for path in metadata}
+        (self.package/'mods'/'herdr-kit-version'/'main.js').write_text('upgraded module')
+
+        self.install()
+
+        self.assertEqual((folders[0]/'main.js').read_text(), 'upgraded module')
+        owned=kit.read_json(self.state_file)['files']
+        for path,contents in metadata.items():
+            self.assertEqual(path.read_bytes(), contents)
+            self.assertEqual(path.stat().st_mtime_ns, stamps[path])
+            self.assertNotIn(path.relative_to(self.profile).as_posix(), owned)
+
+    def test_diagnose_executes_verified_mods_without_profile_editor_metadata(self):
+        mod=self.profile/'mods'/'herdr-kit-version'
+        names=('gpui-kit.d.ts', 'jsconfig.json', 'tsconfig.json')
+        for name in names:
+            (mod/name).write_text('profile-only editor metadata')
+        core=self.profile/'test-core.exe'
+        core.touch()
+        runtime=self.profile/kit.HELPERS/'runtime.json'
+        config=kit.read_json(runtime)
+        config['hc']=str(core)
+        kit.write_json(runtime,config)
+
+        def check_scratch(exe, home, path, verbose=False):
+            self.assertNotEqual(home,self.profile)
+            self.assertTrue((path/'main.js').is_file())
+            for name in names:
+                self.assertFalse((path/name).exists())
+            return True,'ok'
+
+        options=SimpleNamespace(features=None,verbose=False,hc=str(core))
+        with patch.object(kit,'native_check',side_effect=check_scratch) as check:
+            self.assertEqual(kit.diagnose(options,self.profile,'test-app'),0)
+            self.assertIn('herdr-kit-version',{call.args[2].name for call in check.call_args_list})
+
+    def test_editor_metadata_must_be_a_regular_file_in_installed_mod_root(self):
+        metadata=self.profile/'mods'/'herdr-kit-version'/'jsconfig.json'
+        metadata.mkdir()
+        with self.assertRaisesRegex(kit.KitError,'unexpected_file'):
             self.install()
-        check.assert_not_called()
+        metadata.rmdir()
+        outside=self.profile/'editor.json'
+        outside.touch()
+        os.link(outside,metadata)
+        with self.assertRaisesRegex(kit.KitError,'linked_install_path'):
+            self.install()
+
+    def test_editor_metadata_in_helper_directory_is_refused(self):
+        (self.target.parent/'jsconfig.json').touch()
+        with self.assertRaisesRegex(kit.KitError,'unexpected_file'):
+            self.install()
 
     def test_diagnose_checks_release_before_running_changed_installed_files(self):
         mod=self.profile/'mods'/kit.MODS['transfer']/'main.js'

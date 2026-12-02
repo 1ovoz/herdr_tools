@@ -26,6 +26,7 @@ def main():
     parser.add_argument('--features', help='Install the previous archive with a specific comma-separated feature selection')
     parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with the same version')
     parser.add_argument('--resized-layout', action='store_true', help='Keep a locally resized layout across the Spaces refresh')
+    parser.add_argument('--editor-files', action='store_true', help='Exercise existing Herdr editor metadata in the installed profile')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='herdr-upgrade-') as tmp:
         root=Path(tmp)
@@ -66,6 +67,14 @@ def main():
         selection=('--features',args.features) if args.features else ()
         run('previous','install','--usage-machine','previous-machine',*selection)
         old=json.loads(state.read_text(encoding='utf8'))
+        if args.editor_files:
+            fixture=Path(__file__).resolve().parents[1]/'personal-files'
+            for folder in (profile/'mods').glob('herdr-kit-*'):
+                for name in ('gpui-kit.d.ts','jsconfig.json'):
+                    target=folder/name
+                    if not target.exists():
+                        shutil.copyfile(fixture/name,target)
+                    originals[target]=target.read_bytes()
         installed=profile/'layouts'/'herdr-mod-kit.json'
         prior_layout=json.loads(installed.read_text(encoding='utf8'))
         if args.resized_layout:
@@ -122,6 +131,9 @@ def main():
         if args.resized_layout:
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
+            for node in nodes(prior_layout):
+                if node.get('mod')=='herdr-kit-version' and node.get('props',{}).get('version')==old['version']:
+                    node['props']['version']=new['version']
             assert kit_layout==prior_layout
             if installed.read_bytes()!=prior_bytes:
                 assert (backup/'layouts'/'herdr-mod-kit.json').read_bytes()==prior_bytes
