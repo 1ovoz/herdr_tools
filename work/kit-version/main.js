@@ -1,4 +1,4 @@
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as herdr from "herdr";
 import { props, theme, shared, setShared, openOverlay, closeOverlay, run, window, focused, checking } from "herdr";
@@ -39,12 +39,16 @@ export default class KitVersion extends View {
       this.last = count;
       herdr.setBadge?.(count ? badge(count) : null);
     }
-    return h_flex().id("kit-notifications").size_full().items_center().justify_center().gap(5)
+    return h_flex().id("kit-notifications").size_full().items_center().justify_between().pl(6).pr(4)
       .bg(t.chrome).border_t(1).border_color(t.border).cursor_pointer()
       .tooltip(count ? `${count} unread notifications` : "Notifications")
       .on_click(() => openOverlay({mod:"herdr-kit-version",kind:"dialog",width:360,height:260,props:{inbox:true}}))
-      .when(count > 0, el => el.child(div().px(4).rounded(6).bg(t.accent).text_color(t.chrome).text_size(10).child(badge(count))))
-      .child(div().text_color(t.muted).text_size(10).child(p.version ? `mod ${p.version}` : ""));
+      .child(div().min_w(0).truncate().text_color(t.muted).text_size(10).child(p.version ? `mod ${p.version}` : ""))
+      .child(h_flex().relative().w(29).h(23).flex_none().items_center().pl(5)
+        .child(svg("mods/herdr-kit-version/bell.svg").size(16).flex_none().text_color(t.muted))
+        .when(count > 0, icon => icon.child(h_flex().absolute().top(0).right(0).h(12).min_w(13).px(2)
+          .items_center().justify_center().rounded(6).bg(t.accent).text_color(t.chrome)
+          .text_size(8.5).line_height("10px").whitespace_nowrap().child(badge(count)))));
   }
   inbox(t, p) {
     const list = entries();

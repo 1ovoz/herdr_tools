@@ -21,6 +21,25 @@ class HtmlPreviewInstallation(unittest.TestCase):
 
 
 class KitLayout(unittest.TestCase):
+    def test_usage_upgrade_keeps_custom_dimensions(self):
+        base=kit.read_json(Path(__file__).parent/'fixtures'/'main.json')
+        layout=kit.make_layout(base,('usage',))
+        sections={node['id']:node for node in kit.nodes(layout)}
+        row,usage=sections['herdr-kit-status'],sections[kit.MODS['usage']]
+        defaults=row['size'],usage['size'],usage['min']
+        row['size'],usage['size'],usage['min']={'px':28},{'px':600},590
+        self.assertTrue(kit.update_usage_dimensions(layout))
+        self.assertEqual((row['size'],usage['size'],usage['min']),defaults)
+        custom={'px':35},{'px':640},395
+        row['size'],usage['size'],usage['min']=custom
+        self.assertFalse(kit.update_usage_dimensions(layout))
+        self.assertEqual((row['size'],usage['size'],usage['min']),custom)
+        usage['max']=760
+        usage['size'],usage['min']={'px':600},580
+        kit.update_usage_dimensions(layout)
+        self.assertEqual(usage['max'],760)
+        self.assertEqual(usage['min'],580)
+
     def test_spaces_agents_and_notification_routes_are_selected_with_any_feature(self):
         for features in ((), *((feature,) for feature in kit.FEATURES)):
             with self.subTest(features=features):

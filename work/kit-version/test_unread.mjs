@@ -46,3 +46,54 @@ vm.runInNewContext(toast+'\nrenderToast(()=>{});',{
 });
 assert.ok(text.includes(body),'The toast retains every line of the original message');
 assert.ok(scrollable,'A long message can be scrolled inside the fixed-height toast');
+
+const main=(await readFile(new URL('./main.js',import.meta.url),'utf8'))
+  .replace(/^import .*;$/gm,'').replace('export default class KitVersion','globalThis.KitVersion = class KitVersion');
+let stored=[], props={version:'1.9.6'}, opened;
+function build(node={}) {
+  const data={...node, childrenList:[], styles:new Map()};
+  const handle=new Proxy(data,{get(target,key) {
+    if (key in target) return target[key];
+    if (key==='child') return child=>{ data.childrenList.push(child); return handle; };
+    if (key==='children') return children=>{ data.childrenList.push(...children); return handle; };
+    if (key==='when') return (condition,create)=>{ if (condition) create(handle); return handle; };
+    if (key==='on_click') return handler=>{ data.click=handler; return handle; };
+    if (key==='id') return id=>{ data.idValue=id; return handle; };
+    return (...args)=>{ data.styles.set(key,args); return handle; };
+  }});
+  return handle;
+}
+const context={
+  View:class {}, props:()=>props, theme:()=>({}), shared:()=>stored, setShared:(_key,value)=>{stored=value;},
+  focused:()=>null, window:()=>({active:true}), checking:()=>false, herdr:{},
+  openOverlay:overlay=>{opened=overlay;}, closeOverlay:()=>{}, run:()=>{},
+  accumulate, acknowledge, unreadCount, recent, div:()=>build(), h_flex:()=>build(), v_flex:()=>build(),
+  svg:asset=>build({asset})
+};
+vm.runInNewContext(main,context);
+const view=new context.KitVersion();
+const bar=view.render();
+assert.deepEqual(bar.childrenList[0].childrenList,['mod 1.9.6'],'Version occupies the left side');
+assert.equal(bar.childrenList[1]?.childrenList[0]?.asset,'mods/herdr-kit-version/bell.svg','Bell occupies the right side');
+assert.equal(bar.childrenList[1].childrenList.length,1,'Zero unread keeps the bell without a badge');
+bar.click();
+assert.equal(opened.mod,'herdr-kit-version');
+assert.equal(opened.props.inbox,true);
+
+stored=accumulate(stored,session('a'));
+let status=view.render();
+assert.deepEqual(status.childrenList[1].childrenList[1].childrenList,['1']);
+for(let i=0;i<100;i++) stored=accumulate(stored,session('a'));
+status=view.render();
+assert.ok(status.childrenList[1].styles.has('relative'));
+const badge=status.childrenList[1].childrenList[1];
+assert.deepEqual(badge.childrenList,['99+']);
+assert.ok(badge.styles.has('absolute') && badge.styles.has('right') && badge.styles.has('top'),
+  'The badge is anchored to the bell’s top-right corner');
+props={inbox:true,overlay:'inbox'};
+const inbox=view.render();
+inbox.childrenList[0].childrenList.find(child=>child.idValue==='read-all').click();
+assert.equal(stored.length,0);
+props={version:'1.9.6'};
+assert.equal(view.render().childrenList[1].childrenList.length,1);
+console.log('notification bell, unread badge, inbox activation, and mark all read passed');

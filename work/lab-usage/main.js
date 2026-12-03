@@ -14,6 +14,7 @@ const MOD = "lab-weekly-usage";
 const PROVIDERS = ["codex", "claude", "antigravity"];
 const LABELS = {codex:"Codex", claude:"Claude Code", antigravity:"Antigravity"};
 const REFRESH = MOD + ".refresh";
+const ENABLED = MOD + ".enabled.";
 
 async function readConfig() {
   return {machine:"lab", python:"python3"};
@@ -22,6 +23,14 @@ async function readConfig() {
 function choice(provider) {
   const saved = shared(MOD + ".source." + provider);
   return saved?.host === null || typeof saved?.host === "string" ? saved.host : undefined;
+}
+
+function enabled(group) {
+  return shared(ENABLED + group) !== false;
+}
+
+function providerEnabled(provider) {
+  return provider === "antigravity" ? AG_GROUPS.some(group => enabled(group.key)) : enabled(provider);
 }
 
 function sourceHost(provider, config) {
@@ -59,12 +68,25 @@ const CLAUDE_COLOR = "#F0A477";
 const FABLE_COLOR = "#C6A4F5";
 
 const AG_GROUPS = [
-  {key:"gemini", label:"Gemini Models", icon:"gemini.svg", color:"#8DD7BF"},
-  {key:"claude_gpt", label:"Claude & GPT Models", icon:"gemini-claude.svg", color:"#BDACFB"}
+  {key:"gemini", label:"Gemini Models", toggle:"AG Gemini", icon:"gemini.svg", color:"#8DD7BF"},
+  {key:"claude_gpt", label:"Claude & GPT Models", toggle:"AG Claude & GPT", icon:"gemini-claude.svg", color:"#BDACFB"}
 ];
 
+const ICON_WIDTH = 15;
+const ICON_GAP = 3;
+const WINDOW_LABEL_WIDTH = 15;
+const PERCENT_WIDTH = 27;
+const RESET_WIDTH = 40;
+const ROW_GAP = 1;
+const METER_WIDTH = 24;
+const GROUP_GAP = 3;
+const STATUS_PADDING = 4;
+const REFRESH_WIDTH = 14;
+const SINGLE_ROW_WIDTH = ICON_WIDTH + ICON_GAP + PERCENT_WIDTH + RESET_WIDTH + 2 * ROW_GAP;
+const LABELED_ROW_WIDTH = SINGLE_ROW_WIDTH + WINDOW_LABEL_WIDTH + ROW_GAP;
+
 function agIcon(group) {
-  return image(`mods/${MOD}/${group.icon}`).size(15).flex_none();
+  return image(`mods/${MOD}/${group.icon}`).size(ICON_WIDTH).flex_none();
 }
 
 function usagePercent(item) {
@@ -73,31 +95,45 @@ function usagePercent(item) {
 
 function meter(t, item, color, width, height) {
   const percent = usagePercent(item);
-  return div().w(width).h(height).flex_none().rounded(height/2).overflow_hidden()
+  return div().flex_1().min_w(0).max_w(width).h(height).rounded(height/2).overflow_hidden()
     .bg(t.hover || t.border)
-    .when(percent > 0, bar => bar.child(div().w(width*percent/100).h_full().rounded(height/2).bg(color)));
+    .when(percent > 0, bar => bar.child(div().w(`${percent}%`).h_full().rounded(height/2).bg(color)));
 }
 
 function usageRow(t, label, item, color, compact = false) {
   const percent = usagePercent(item);
-  const size = compact ? 10.1 : 11.5;
-  const height = compact ? 11 : 16;
+  const height = compact ? 13 : 17;
   const reset = percent !== null ? remaining(item.reset) : item?.status === 429 ? `Retry ${remaining(item.next)}` : item?.error || "—";
   const tooltip = percent !== null && Number.isFinite(item.reset) && item.reset > Date.now() / 1000 ? `Resets in ${reset}` : reset;
-  return h_flex().tooltip(tooltip).h(height).gap(compact ? 2 : 7).items_center().text_size(size).text_color(t.muted)
-    .when(Boolean(label), row => row.child(div().w(compact ? 14 : 18).flex_none().text_center().font_semibold().text_color(color).child(label)))
-    .child(meter(t,item,color,compact?24:145,compact?4:6))
-    .child(div().w(compact ? 33 : 76).flex_none().text_right().text_color(t.foreground).child(percent===null ? "—" : `${percent}%${compact ? "" : " used"}`))
+  const amount = percent === null ? "—" : compact ? `${Math.round(percent)}%` : `${percent}% used`;
+  return h_flex().w_full().min_w(0).tooltip(tooltip).h(height).line_height(`${height}px`)
+    .gap(compact ? ROW_GAP : 7).items_center().text_size(compact ? 10 : 11.5).text_color(t.muted)
+    .when(Boolean(label), row => row.child(div().w(compact ? WINDOW_LABEL_WIDTH : 18).flex_none()
+      .whitespace_nowrap().text_center().font_semibold().text_color(color).child(label)))
+    .child(meter(t,item,color,compact ? METER_WIDTH : 145,compact ? 4 : 6))
+    .child(div().w(compact ? PERCENT_WIDTH : 76).flex_none().whitespace_nowrap()
+      .text_right().text_color(t.foreground).child(amount))
     .child(compact
-      ? div().w(44).pl(3).flex_none().truncate().child(remaining(item?.reset, true))
+      ? div().w(RESET_WIDTH).flex_none().whitespace_nowrap().text_center().child(remaining(item?.reset, true))
       : div().max_w(115).flex_none().truncate().child(reset));
 }
 
 function agRows(t, group, item, compact) {
   const limits = item?.groups?.[group.key];
-  return v_flex().gap(compact ? 2 : 4)
+  return v_flex().min_w(0).gap(compact ? 0 : 4)
     .child(usageRow(t,"5H",limits?.five_hour,group.color,compact))
     .child(usageRow(t,"W",limits?.weekly,group.color,compact));
+}
+
+function statusGroup(id, label, showDetails, icon, rows, width) {
+  return h_flex().id(id).flex_1().min_w(width).max_w(width + METER_WIDTH).gap(ICON_GAP)
+    .items_center().cursor_pointer().tooltip(label).on_click(showDetails)
+    .child(icon).child(rows.flex_1().min_w(0));
+}
+
+function showSources() {
+  if (props()?.overlay) closeOverlay(props().overlay);
+  openOverlay({mod:MOD, props:{sources:true}, kind:"popup", width:510, height:440});
 }
 
 export default class LabUsage extends View {
@@ -144,18 +180,32 @@ export default class LabUsage extends View {
     const script = readTextFile(`${appHome()}/mods/${MOD}/collect.py`);
     for (const [host, batch] of groups) {
       cx.spawn(async cx => {
+        let active = batch;
         let result;
         try {
           const source = await script;
           if (!source) throw new Error("Collector missing");
-          // -I: the collector reads login tokens, and its working directory must not supply its modules.
-          const response = await exec(host === null ? this.config.python : "python3",
-            ["-I", "-X", "utf8", "-c", source, ...batch], {on:host, timeout:25000});
-          if (response.code === 0) result = JSON.parse(response.stdout);
+          active = batch.filter(provider => {
+            const last = cached(provider, host);
+            if (last.flight?.id !== id) return false;
+            if (providerEnabled(provider)) return true;
+            setShared(cacheKey(provider, host), {item:last.item});
+            return false;
+          });
+          if (active.length) {
+            // -I: the collector reads login tokens, and its working directory must not supply its modules.
+            const response = await exec(host === null ? this.config.python : "python3",
+              ["-I", "-X", "utf8", "-c", source, ...active], {on:host, timeout:25000});
+            if (response.code === 0) result = JSON.parse(response.stdout);
+          }
         } catch {}
-        for (const provider of batch) {
+        for (const provider of active) {
           const last = cached(provider, host);
           if (last.flight?.id !== id) continue;
+          if (!providerEnabled(provider)) {
+            setShared(cacheKey(provider, host), {item:last.item});
+            continue;
+          }
           const entry = result?.[provider];
           const item = (provider === "antigravity" && AG_GROUPS.some(g => entry?.groups?.[g.key])) || Number.isFinite(entry?.used) || typeof entry?.error === "string"
             ? entry : {error:"Check usage host", code:"collector_unreachable"};
@@ -171,7 +221,27 @@ export default class LabUsage extends View {
     if (code !== "ok") console.error(`[${MOD}] ${provider} ${code}`);
   }
 
-  sources(t) {
+  sources(t, loading) {
+    const toggle = (group, label, color) => {
+      const active = enabled(group);
+      return h_flex().id("enabled-" + group).flex_1().min_w(0).h(28).px(8).gap(6)
+        .items_center().rounded(5).bg(t.hover).cursor_pointer()
+        .hover(el => el.bg(t.selected)).on_click(() => setShared(ENABLED + group, !enabled(group)))
+        .child(div().flex_1().truncate().child(label))
+        .child(div().flex_none().text_color(active ? color : t.muted).child(active ? "On" : "Off"));
+    };
+    return v_flex().size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground).text_size(13)
+      .child(div().font_semibold().child("Usage sources"))
+      .child(v_flex().gap(4)
+        .child(h_flex().gap(8)
+          .child(toggle("codex", LABELS.codex, CODEX_COLOR))
+          .child(toggle("claude", LABELS.claude, CLAUDE_COLOR)))
+        .child(h_flex().gap(8).children(AG_GROUPS.map(group => toggle(group.key, group.toggle, group.color)))))
+      .child(this.config ? this.sourceMachines(t) : div().flex_1().text_color(t.muted).child(loading))
+      .child(div().id("sources-close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child("Close"));
+  }
+
+  sourceMachines(t) {
     const choices = PROVIDERS.map(choice);
     const remotes = new Map(machines().filter(machine => typeof machine.name === "string")
       .map(machine => [machine.name, machine.layout]));
@@ -179,8 +249,7 @@ export default class LabUsage extends View {
       if (typeof host === "string" && !remotes.has(host)) remotes.set(host, "unavailable");
     }
     const rows = [undefined, null, ...remotes.keys()];
-    return v_flex().size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground).text_size(13)
-      .child(div().font_semibold().child("Usage sources"))
+    return v_flex().flex_1().min_h(0).gap(12)
       .child(h_flex().items_center().text_color(t.muted)
         .child(div().flex_1().child("Machine"))
         .children(PROVIDERS.map(provider => div().w(90).text_center().child(LABELS[provider]))))
@@ -199,13 +268,14 @@ export default class LabUsage extends View {
               .on_click(() => setShared(MOD + ".source." + provider, host === undefined ? null : {host}))
               .child(selected ? "Selected" : "Select");
           }));
-      })))
-      .child(div().id("sources-close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child("Close"));
+      })));
   }
 
   render(cx) {
     const t = theme();
     const data = {}, hosts = {};
+    const groups = AG_GROUPS.filter(group => enabled(group.key));
+    const providers = PROVIDERS.filter(provider => provider === "antigravity" ? groups.length > 0 : enabled(provider));
     let busy = false;
     const request = shared(REFRESH);
     if (this.panel && !checking() && this.request !== request) {
@@ -214,7 +284,7 @@ export default class LabUsage extends View {
     }
     if (this.config) {
       const changed = [];
-      for (const provider of PROVIDERS) {
+      for (const provider of providers) {
         const host = sourceHost(provider, this.config);
         const state = cached(provider, host);
         data[provider] = state.item;
@@ -228,19 +298,20 @@ export default class LabUsage extends View {
       if (this.panel && changed.length) this.refresh(cx, changed);
     }
     const loading = this.configError ? "Check usage configuration" : "Loading…";
-    if (props()?.sources) return this.config ? this.sources(t) : div().p(16).child(loading);
+    if (props()?.sources) return this.sources(t, loading);
     const requestRefresh = () => setShared(REFRESH, String(Date.now()) + "-" + Math.random());
     if (props()?.details) {
       return v_flex().size_full().id("usage-details").overflow_y_scroll().p(16).gap(10).bg(t.popover).text_color(t.foreground).text_size(13)
         .child(div().font_semibold().child("Usage"))
-        .children(PROVIDERS.map(provider => {
+        .when(!providers.length, el => el.child(div().text_color(t.muted).child("No usage groups enabled")))
+        .children(providers.map(provider => {
           const item = data[provider], reset = item?.reset;
           const label = this.config ? `${LABELS[provider]} · ${hostLabel(hosts[provider])}` : LABELS[provider];
           if (provider === "antigravity") {
             return v_flex().gap(5)
               .child(div().font_semibold().child(label + " · Used"))
               .when(!item || item.error, el => el.child(div().text_color(t.muted).child(item?.error || loading)))
-              .children(AG_GROUPS.map(group => v_flex().gap(3)
+              .children(groups.map(group => v_flex().gap(3)
                 .child(h_flex().gap(6).items_center().child(agIcon(group))
                   .child(div().font_semibold().text_color(group.color).child(group.label)))
                 .child(agRows(t,group,item,false))));
@@ -257,31 +328,45 @@ export default class LabUsage extends View {
             .when(Number.isFinite(reset), el => el.child(div().text_color(t.muted).child(`Reset: ${new Date(reset * 1000).toLocaleString()}`)))
             .when(Number.isFinite(item?.at), el => el.child(div().text_color(t.dim).text_size(11).child(`Updated: ${new Date(item.at * 1000).toLocaleString()}`)));
         }))
-        .child(div().text_color(t.dim).child("Codex & Antigravity every 2 min · Claude Code at least 5 min apart"))
+        .when(providers.length > 0, el => el.child(div().text_color(t.dim)
+          .child("Codex & Antigravity every 2 min · Claude Code at least 5 min apart")))
         .child(h_flex().gap(20)
-          .child(div().id("details-refresh").cursor_pointer().on_click(requestRefresh).child(busy ? "Loading…" : "Refresh"))
-          .child(div().id("details-sources").cursor_pointer().on_click(() => {
-            closeOverlay(props().overlay);
-            openOverlay({mod:MOD, props:{sources:true}, kind:"popup", width:510, height:360});
-          }).child("Sources"))
+          .when(providers.length > 0, el => el.child(div().id("details-refresh").cursor_pointer()
+            .on_click(requestRefresh).child(busy ? "Loading…" : "Refresh")))
+          .child(div().id("details-sources").cursor_pointer().on_click(showSources).child("Sources"))
           .child(div().id("details-close").cursor_pointer().on_click(() => closeOverlay(props().overlay)).child("Close")));
     }
     const showDetails = () => openOverlay({ mod: MOD, props: { details: true }, kind: "popup", width: 510, height: 515 });
-    return h_flex().size_full().min_w(0).px(4).gap(4).items_center().justify_end().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
-      .child(h_flex().id("weekly-codex").gap(5).items_center().cursor_pointer().text_color(CODEX_COLOR)
-        .tooltip("Codex usage details").on_click(showDetails)
-        .child(svg("mods/lab-weekly-usage/codex.svg").size(15).flex_none())
-        .child(usageRow(t,null,data?.codex,CODEX_COLOR,true)))
-      .child(div().w(1).h(16).flex_none().bg(t.border))
-      .child(h_flex().id("weekly-claude").gap(5).items_center().cursor_pointer().text_color(CLAUDE_COLOR)
-        .tooltip("Claude and Fable usage details").on_click(showDetails)
-        .child(svg("icons/claude.svg").size(15).flex_none())
-        .child(v_flex().gap(2)
-          .child(usageRow(t,"W",data?.claude,CLAUDE_COLOR,true))
-          .child(usageRow(t,"F",data?.claude?.fable,FABLE_COLOR,true))))
-      .children(AG_GROUPS.map(group => h_flex().id("ag-" + group.key).gap(4).items_center().cursor_pointer()
-        .tooltip("Antigravity · " + group.label).on_click(showDetails)
-        .child(agIcon(group)).child(agRows(t,group,data.antigravity,true))))
-      .child(div().id("lab-refresh").cursor_pointer().tooltip("Refresh usage").on_click(requestRefresh).child(busy ? "…" : "↻"));
+    const status = h_flex().size_full().min_w(0).px(STATUS_PADDING).gap(GROUP_GAP).items_center().justify_end()
+      .bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
+      .on_size_change(({width}, cx) => {
+        if (this.statusWidth === width) return;
+        this.statusWidth = width;
+        cx.notify();
+      });
+    if (!providers.length) {
+      return status.child(div().id("usage-sources").cursor_pointer().whitespace_nowrap()
+        .tooltip("Usage sources").on_click(showSources).child("Usage sources"));
+    }
+    const codex = providers.includes("codex"), claude = providers.includes("claude");
+    const minimum = 2 * STATUS_PADDING + REFRESH_WIDTH
+      + (codex ? SINGLE_ROW_WIDTH + GROUP_GAP : 0)
+      + (groups.length + Number(claude)) * (LABELED_ROW_WIDTH + GROUP_GAP);
+    if (this.statusWidth < minimum) {
+      status.child(div().id("usage-compact").cursor_pointer().whitespace_nowrap()
+        .tooltip("Usage details").on_click(showDetails).child("Usage"));
+    } else {
+      if (codex) status.child(statusGroup("weekly-codex", "Codex usage details", showDetails,
+        svg(`mods/${MOD}/codex.svg`).size(ICON_WIDTH).flex_none().text_color(CODEX_COLOR),
+        usageRow(t,null,data.codex,CODEX_COLOR,true), SINGLE_ROW_WIDTH));
+      if (claude) status.child(statusGroup("weekly-claude", "Claude and Fable usage details", showDetails,
+        svg("icons/claude.svg").size(ICON_WIDTH).flex_none().text_color(CLAUDE_COLOR),
+        v_flex().child(usageRow(t,"W",data.claude,CLAUDE_COLOR,true))
+          .child(usageRow(t,"F",data.claude?.fable,FABLE_COLOR,true)), LABELED_ROW_WIDTH));
+      status.children(groups.map(group => statusGroup("ag-" + group.key, "Antigravity · " + group.label,
+        showDetails, agIcon(group), agRows(t,group,data.antigravity,true), LABELED_ROW_WIDTH)));
+    }
+    return status.child(div().id("lab-refresh").w(REFRESH_WIDTH).flex_none().text_center()
+      .cursor_pointer().tooltip("Refresh usage").on_click(requestRefresh).child(busy ? "…" : "↻"));
   }
 }

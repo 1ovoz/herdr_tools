@@ -1,10 +1,18 @@
-# Herdr Mod Kit · Windows x64 v1.9.5
+# Herdr Mod Kit · Windows x64 v1.9.6
 
-Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.5입니다.
+Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.6입니다.
+
+## Usage 표시 설정
+
+하단 사용량을 누른 뒤 **Sources**에서 Codex, Claude Code, Antigravity Gemini와 Claude & GPT의 표시 여부를 각각 선택합니다. 선택은 이 프로필에 저장됩니다. 두 Antigravity 그룹이 모두 꺼지면 해당 CLI 조회도 멈춥니다.
+
+표시할 항목이 남은 공간보다 많으면 **Usage** 버튼을 눌러 상세 창에서 수치를 볼 수 있습니다. 네 항목을 모두 껐을 때는 하단의 **Usage sources**를 눌러 원하는 항목을 다시 켜세요.
+
+하단바 오른쪽 끝의 종을 누르면 알림 목록이 열립니다. 미확인 알림 수는 종 오른쪽 위에 표시되고, 버전은 종 왼쪽에 표시됩니다.
 
 ## 기존 설치 업데이트
 
-기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.5 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
+기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.6 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
 
 ## 새 Windows PC에 설치하기
 
@@ -18,7 +26,7 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 
 `py`가 없는 PC에서는 `python`을 사용합니다. Windows에 Codex·Claude Code를 직접 로그인해 사용하는 경우 `--usage-machine local`을 지정할 수 있습니다. 원격 조회는 해당 머신의 `python3` 및 두 CLI의 구독 로그인 파일이 필요합니다. Fable은 계정에서 별도 한도를 제공하는 경우에 표시됩니다. 로그인 파일이나 원격 연결 정보는 ZIP에 들어 있지 않습니다.
 
-업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.5`가 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
+업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.6`가 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
 
 ## 기능
 
@@ -36,7 +44,7 @@ HTML 파일(.html, .htm)을 열면 Windows의 Microsoft Edge가 탭 너비에 �
 
 PDF와 HTML의 **주석**에서 문서 영역을 드래그하고 메모를 저장할 수 있습니다. 주석은 이 PC의 Herdr 프로필에 문서별로 저장되며 직접 삭제할 때까지 유지됩니다. 예전 주석은 해당 문서의 주석 모드를 열 때 이전합니다. **CLI용 복사**는 문서 이름, 메모와 영역을 복사합니다. **경로 포함**을 선택하면 전체 경로와 머신 이름, HTML에서 선택한 영역만 자른 임시 PNG 경로도 함께 복사됩니다. HTML의 **재생**은 설치된 Chrome 또는 Edge에서 문서 스크립트, 클릭, 입력과 스크롤을 사용할 수 있게 합니다. 재생은 문서 폴더에서 읽을 수 있는 리소스로 제한됩니다.
 
-왼쪽 **Agents**에서 실행 중인 에이전트를 확인할 수 있습니다. 새 알림의 미확인 수는 오른쪽 아래 `mod 1.9.5` 옆에 표시됩니다. 버전 표시를 클릭해 목록을 열고 알림을 선택하거나 **Mark all read**로 모두 읽음 처리합니다. 최근 30일 동안 갱신된 알림을 최대 100개 항목까지 보관합니다.
+왼쪽 **Agents**에서 실행 중인 에이전트를 확인할 수 있습니다. 오른쪽 아래의 종을 눌러 알림을 선택하거나 **Mark all read**로 모두 읽음 처리합니다. 최근 30일 동안 갱신된 알림을 최대 100개 항목까지 보관합니다.
 
 PNG·JPEG와 Markdown 파일도 문서 탭에서 열립니다. 사진은 창에 맞게 표시되며 PNG 투명도와 JPEG 방향 정보를 지원합니다. Markdown은 제목, 표, 목록, 코드 블록을 읽기 화면으로 표시하며 Source 버튼으로 원문을 볼 수 있습니다. Ctrl+Enter로 오른쪽 분할에 엽니다.
 

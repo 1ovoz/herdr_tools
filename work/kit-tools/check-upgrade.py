@@ -114,6 +114,9 @@ def main():
                 for filename in files:
                     path=Path('mods')/name/filename
                     assert (profile/path).read_bytes()==(package/path).read_bytes()
+            bell=Path('mods')/'herdr-kit-version'/'bell.svg'
+            if (package/bell).is_file():
+                assert (profile/bell).read_bytes()==(package/bell).read_bytes()
             for filename in ('document-annotations.js','document-play.js'):
                 path=Path('mods')/'herdr-kit-pdf'/filename
                 if 'pdf' in new['features']:
@@ -132,6 +135,13 @@ def main():
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
             for node in nodes(prior_layout):
+                if new['version']=='1.9.6' and 'usage' in new['features']:
+                    if node.get('id')=='herdr-kit-status' and node.get('size')=={'px':28}:
+                        node['size']={'px':30}
+                    if node.get('id')=='herdr-kit-usage':
+                        if node.get('size')=={'px':600}:
+                            node['size']={'weight':6}
+                        if node.get('min')==590:node['min']=80
                 if node.get('mod')=='herdr-kit-version' and node.get('props',{}).get('version')==old['version']:
                     node['props']['version']=new['version']
             assert kit_layout==prior_layout

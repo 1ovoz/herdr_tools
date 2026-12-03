@@ -2,11 +2,23 @@
 
 Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
 
+## v1.9.6 · Usage 표시 설정
+
+하단 사용량을 누르고 **Sources**에서 Codex, Claude Code, Antigravity Gemini, Antigravity Claude & GPT를 각각 켜거나 끌 수 있습니다. 선택은 앱을 다시 열어도 유지됩니다. 끈 서비스의 사용량 조회는 멈추며, Antigravity는 두 그룹 중 하나라도 켜져 있으면 한 번에 조회합니다.
+
+공간이 좁아지면 막대가 먼저 줄어들고, 숫자까지 담기 어려우면 **Usage** 버튼으로 상세 창을 열 수 있습니다. 모두 껐을 때는 하단에 **Usage sources**가 남아 다시 켤 수 있습니다.
+
+하단바 오른쪽 끝의 종을 누르면 알림 목록이 열립니다. 미확인 알림 수는 종 오른쪽 위에 표시되고, 버전은 종 왼쪽에 표시됩니다.
+
+![사용량과 버전 오른쪽에 미확인 알림 3건을 표시하는 하단바](docs/screenshots/usage-compact.png)
+
+[네 그룹의 표시 설정 화면](docs/screenshots/usage-visibility.png)
+
+[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.6.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.6.zip) · [SHA-256](outputs/SHA256SUMS)
+
 ## v1.9.5 · Windows 설치 오류 수정
 
 기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.5 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
-
-[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.5.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.5.zip) · [SHA-256](outputs/SHA256SUMS)
 
 ## v1.9.4 동일 버전 업데이트
 

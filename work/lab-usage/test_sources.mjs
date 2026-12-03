@@ -13,7 +13,7 @@ let now = 1800000000000;
 class Clock extends Date { static now() { return now; } }
 
 function element() {
-  const el = {childrenList:[]};
+  const el = {childrenList:[], styles:new Map()};
   const proxy = new Proxy(el, {get(target,key) {
     if (key in target) return target[key];
     if (key === "child") return child => { el.childrenList.push(child); return proxy; };
@@ -21,13 +21,13 @@ function element() {
     if (key === "when") return (condition, build) => { if (condition) build(proxy); return proxy; };
     if (key === "id") return id => { el.control = id; return proxy; };
     if (key === "on_click") return click => { el.click = click; return proxy; };
-    return () => proxy;
+    return (...args) => { el.styles.set(key, args); return proxy; };
   }});
   return proxy;
 }
 
 function start(props = {}) {
-  const tree = {timers:[], controls:new Map()};
+  const tree = {timers:[], controls:new Map(), elements:[]};
   const cx = {
     timer:{every:(ms, fn) => tree.timers.push([ms,fn])},
     spawn: fn => fn(cx),
@@ -51,10 +51,12 @@ function start(props = {}) {
   view.init(props, cx);
   tree.render = () => {
     tree.controls.clear();
+    tree.elements.length = 0;
     const strings = [];
     function walk(node) {
       if (typeof node === "string") { strings.push(node); return; }
       if (!node?.childrenList) return;
+      tree.elements.push(node);
       if (typeof node.control === "string") tree.controls.set(node.control,node);
       node.childrenList.forEach(walk);
     }
@@ -67,6 +69,11 @@ function start(props = {}) {
     tree.controls.get(id).click({},cx);
   };
   tree.poll = () => tree.timers.find(([ms]) => ms === 120000)[1](cx);
+  tree.resize = width => {
+    tree.render();
+    tree.elements[0].styles.get("on_size_change")[0]({width,height:28}, cx);
+    return tree.render();
+  };
   return tree;
 }
 
@@ -89,6 +96,11 @@ await tick();
 assert.match(details.render(), /Gemini Models.*5H.*32%.*W.*12%.*Claude & GPT Models.*5H.*68%.*W.*45%/);
 assert.match(panel.render(), /5H.*32%.*W.*12%.*5H.*68%.*W.*45%/);
 assert.match(panel.render(), /12% \| 1d 0h.*35% \| 1h 0m.*5% \| 2m.*32% \| 1h 1m.*12% \| 7d 0h.*68% \| Due.*45% \| —/);
+assert.match(panel.resize(430), /5H.*32%.*W.*12%.*5H.*68%.*W.*45%/);
+assert.match(panel.resize(400), /^Usage \|/);
+panel.click("usage-compact");
+assert.deepEqual(overlays.at(-1).props,{details:true});
+assert.match(panel.resize(560), /5H.*32%.*W.*12%.*5H.*68%.*W.*45%/);
 now += 60000;
 assert.match(panel.render(), /32% \| 1h 0m/);
 panel.click("ag-claude_gpt");
@@ -96,6 +108,9 @@ details.click("details-sources");
 assert.equal(overlays.at(-1).mod, mod);
 assert.equal(overlays.at(-1).kind, "popup");
 const sources = start(overlays.at(-1).props);
+assert.match(sources.render(), /AG Claude & GPT \| On.*Loading….*Close/,
+  "Display controls are usable while machine configuration is loading");
+assert.ok(sources.controls.has("enabled-codex") && sources.controls.has("sources-close"));
 await tick();
 assert.match(sources.render(),/Install default/);
 sources.click("source-antigravity-1");
@@ -207,4 +222,92 @@ calls.at(-1).reply({claude:{used:7},antigravity:{error:"Install Antigravity CLI"
 await update(panel);
 assert.match(details.render(), /7% used/);
 assert.match(details.render(), /Install Antigravity CLI/);
+
+// Upgraded profiles show all four groups by default and keep their own choices.
+assert.match(sources.render(), /Codex.*Claude Code.*AG Gemini.*AG Claude & GPT/);
+const toggles = ["codex", "claude", "gemini", "claude_gpt"];
+for (const group of toggles) sources.click("enabled-" + group);
+await update(panel);
+assert.doesNotMatch(panel.render(), /5H|\bW\b|\bF\b/);
+assert.doesNotMatch(details.render(), /Gemini Models|Claude & GPT Models|\bused\b/);
+assert.equal(details.controls.has("details-refresh"), false);
+const beforeDisabled = calls.length;
+now += 1800000;
+panel.poll();
+store.set(mod + ".refresh", "all groups disabled");
+await update(panel);
+await update(panel);
+assert.equal(calls.length, beforeDisabled, "All groups off suppresses polling and shared refresh");
+panel.click("usage-sources");
+assert.deepEqual(overlays.at(-1).props,{sources:true});
+const afterDisable = start(overlays.at(-1).props);
+await tick();
+assert.match(afterDisable.render(), /Codex \| Off.*Claude Code \| Off.*AG Gemini \| Off.*AG Claude & GPT \| Off/);
+
+afterDisable.click("enabled-gemini");
+await update(panel);
+assert.equal(calls.length, beforeDisabled + 1);
+assert.deepEqual(calls.at(-1).providers, ["antigravity"]);
+const agReading = {antigravity:{groups:{
+  gemini:{five_hour:{used:33.25,reset:now/1000+3660},weekly:{used:20,reset:now/1000+604800}},
+  claude_gpt:{five_hour:{used:74,reset:now/1000+3600},weekly:{used:100,reset:now/1000+86340}}
+}}};
+calls.at(-1).reply(agReading);
+await update(panel);
+assert.match(panel.render(), /5H.*33%.*1h 1m.*W.*20%.*7d 0h/);
+assert.match(details.render(), /Gemini Models.*33\.25% used/);
+assert.doesNotMatch(details.render(), /Claude & GPT Models/);
+for (const label of ["5H", "W"]) {
+  const cell = panel.elements.find(el => el.childrenList.includes(label));
+  assert.ok(cell?.styles.has("whitespace_nowrap"), label + " stays on one line");
+}
+assert.ok(panel.elements.some(el => el.styles.has("line_height") && el.styles.get("h")?.[0] >= 13),
+  "Compact quota rows have a defined line height and room to draw it");
+assert.ok(panel.elements.some(el => el.styles.has("flex_1") && el.styles.get("h")?.[0] === 4),
+  "The meter gives up available width before text");
+
+afterDisable.click("enabled-claude_gpt");
+await update(panel);
+assert.equal(calls.length, beforeDisabled + 1, "A second AG group shares the current reading");
+assert.match(details.render(), /Claude & GPT Models.*74% used/);
+assert.match(panel.resize(430), /100% \| 23h 59m/);
+now += 120000;
+details.click("details-refresh");
+await update(panel);
+await update(panel);
+assert.equal(calls.length, beforeDisabled + 2);
+assert.deepEqual(calls.at(-1).providers, ["antigravity"], "Both AG groups still use one collector");
+calls.at(-1).reply(agReading);
+await update(panel);
+afterDisable.click("enabled-gemini");
+now += 120000;
+panel.poll();
+await update(panel);
+assert.deepEqual(calls.at(-1).providers, ["antigravity"]);
+assert.doesNotMatch(details.render(), /Gemini Models/);
+calls.at(-1).reply(agReading);
+await update(panel);
+
+// Disabling a provider after queuing also excludes it from the actual command.
+afterDisable.click("enabled-codex");
+panel.render();
+afterDisable.click("enabled-codex");
+await tick();
+assert.equal(calls.length, beforeDisabled + 3);
+afterDisable.click("enabled-claude");
+await update(panel);
+assert.deepEqual(calls.at(-1).providers, ["claude"]);
+calls.at(-1).reply({claude:{used:17}});
+await update(panel);
+assert.match(details.render(), /17% used/);
+if (staged) {
+  const previousPython = config.python;
+  config.python = null;
+  const invalidConfig = start({sources:true});
+  await tick();
+  config.python = previousPython;
+  assert.match(invalidConfig.render(), /AG Claude & GPT \| On.*Check usage configuration.*Close/);
+  invalidConfig.click("enabled-claude_gpt");
+  assert.match(invalidConfig.render(), /AG Claude & GPT \| Off/);
+}
 console.log("Usage Sources passed for " + mod);

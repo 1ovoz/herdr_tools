@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9.5'
+VERSION = '1.9.6'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
 MODS = {'usage':'herdr-kit-usage', 'transfer':'herdr-kit-files', 'pdf':'herdr-kit-pdf', 'tabs':'herdr-kit-pane'}
 TABS_MOD = 'herdr-kit-tabs'
@@ -24,7 +24,7 @@ LINKS_MOD = 'herdr-kit-links'
 VERSION_MOD = 'herdr-kit-version'
 AGENTS_MOD = 'herdr-kit-agents'
 SPACES_MOD = 'herdr-kit-spaces'
-LAYOUT_MOD_FILES = {VERSION_MOD: ('mod.json', 'main.js', 'toast.js', 'unread.js'),
+LAYOUT_MOD_FILES = {VERSION_MOD: ('mod.json', 'main.js', 'toast.js', 'unread.js', 'bell.svg'),
                     AGENTS_MOD: ('mod.json', 'main.js'),
                     SPACES_MOD: ('mod.json', 'main.js')}
 NATIVE_DEPS = {
@@ -36,6 +36,9 @@ NATIVE_DEPS = {
 DOCUMENT_MODULES = ('actions.js', 'document-drag.js', 'document-flow.js')
 EDITOR_METADATA_FILES = ('gpui-kit.d.ts', 'jsconfig.json', 'tsconfig.json')
 HELPERS = Path('data')/'herdr-mod-kit'/'helpers'
+USAGE_WEIGHT = 6
+USAGE_MIN_WIDTH = 80
+USAGE_STATUS_HEIGHT = 30
 LAYOUT = 'herdr-mod-kit'
 LAYOUT_KEYS = f'layout:{LAYOUT}'
 # The release builder pins the manifest in the distributed kit.py. Source checkouts use the
@@ -268,6 +271,27 @@ def route_layout_mods(layout, routes):
     return changed
 
 
+def update_usage_dimensions(layout):
+    """Migrate only the stock v1.9.4/v1.9.5 dimensions of the kit's status row."""
+    changed=False
+    for row in nodes(layout):
+        if row.get('id')!='herdr-kit-status' or row.get('type')!='row':
+            continue
+        for block in row.get('children',[]):
+            if block.get('id')!=MODS['usage'] or (block.get('content') or {}).get('mod')!=MODS['usage']:
+                continue
+            if row.get('size')=={'px':28}:
+                row['size']={'px':USAGE_STATUS_HEIGHT}
+                changed=True
+            if block.get('min')==590:
+                block['min']=USAGE_MIN_WIDTH
+                changed=True
+            if block.get('size')=={'px':600}:
+                block['size']={'weight':USAGE_WEIGHT}
+                changed=True
+    return changed
+
+
 def make_layout(base, features):
     selected = set(features)
     if 'transfer' in selected or 'pdf' in selected:
@@ -309,7 +333,10 @@ def make_layout(base, features):
         status['size']={'weight':1}
         children=[status]
         if 'usage' in selected:
-            children.append({'id':'herdr-kit-usage','type':'block','size':{'px':600},'min':590,'content':{'mod':MODS['usage']}})
+            if height=={'px':28}:
+                height={'px':USAGE_STATUS_HEIGHT}
+            children.append({'id':'herdr-kit-usage','type':'block','size':{'weight':USAGE_WEIGHT},
+                             'min':USAGE_MIN_WIDTH,'content':{'mod':MODS['usage']}})
         children.append({'id':VERSION_MOD,'type':'block','size':{'px':90},
                          'content':{'mod':VERSION_MOD,'props':{'version':VERSION}}})
         parent['children'][index]={'id':'herdr-kit-status','type':'row','size':height,'resizable':False,'children':children}
@@ -564,13 +591,18 @@ def install_locked(options, home, app, core):
     layout_conflict=f'local_file_conflict: preserve or move the modified file before retrying: {layout_relative}'
     layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
     previous_version=state.get('version')
-    compatible_layout_upgrade=(previous_version, VERSION)==('1.9.4', '1.9.5')
+    compatible_layout_upgrade=(previous_version, VERSION) in {
+        ('1.9.4', '1.9.5'), ('1.9.4', '1.9.6'), ('1.9.5', '1.9.6')
+    }
     migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)
                     and features==tuple(state.get('features',())))
     if migrate_layout:
         try:
             installed_layout=read_json(layout_path)
             layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
+            if compatible_layout_upgrade and VERSION=='1.9.6' and 'usage' in features:
+                if update_usage_dimensions(installed_layout):
+                    layout_changed=True
             if features and compatible_layout_upgrade:
                 for node in nodes(installed_layout):
                     content=node.get('content')
