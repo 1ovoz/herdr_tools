@@ -6,6 +6,8 @@ Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시�
 
 설치 중 `tabs_structure_changed: default layout needs one Tabs block`이 표시됐다면 아래의 **v1.9.6 설치 ZIP을 다시 다운로드**해 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기가 기존 기본 레이아웃과 Sheet 레이아웃을 인식해 별도의 `herdr-mod-kit` 레이아웃을 만듭니다. 기본 `main.json`은 그대로 사용할 수 있습니다. [Sheet 설치 화면](docs/screenshots/sheet-layout.png)
 
+Sheet에서 왼쪽 머신 선택 줄과 오른쪽 Usage·알림 줄 사이에 단차가 보이는 경우에도 같은 ZIP으로 재설치하세요. 기본 설정에서는 두 줄이 모두 창 하단에 맞닿고 높이는 32px입니다.
+
 ## v1.9.6 · Usage 표시 설정
 
 하단 사용량을 누르고 **Sources**에서 Codex, Claude Code, Antigravity Gemini, Antigravity Claude & GPT를 각각 켜거나 끌 수 있습니다. 선택은 앱을 다시 열어도 유지됩니다. 끈 서비스의 사용량 조회는 멈추며, Antigravity는 두 그룹 중 하나라도 켜져 있으면 한 번에 조회합니다.

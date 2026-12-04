@@ -39,6 +39,7 @@ HELPERS = Path('data')/'herdr-mod-kit'/'helpers'
 USAGE_WEIGHT = 6
 USAGE_MIN_WIDTH = 80
 USAGE_STATUS_HEIGHT = 30
+SHEET_BOTTOM_MARGIN = {'id':'work-bottom','type':'row','size':{'px':8},'children':[]}
 LAYOUT = 'herdr-mod-kit'
 LAYOUT_KEYS = f'layout:{LAYOUT}'
 # The release builder pins the manifest in the distributed kit.py. Source checkouts use the
@@ -299,14 +300,57 @@ def sheet_work_column(layout):
     return matches[0] if len(matches)==1 else None
 
 
+def is_sheet_bottom_margin(node):
+    return node.get('id')=='work-bottom' and node.get('type')=='row' and not node.get('children')
+
+
+def sheet_sidebar_footer_size(layout):
+    for sidebar in layout.get('children',[]):
+        children=sidebar.get('children',[])
+        if sidebar.get('id')!='sidebar' or sidebar.get('type')!='column' or not children:
+            continue
+        footer=children[-1]
+        content=footer.get('content',{})
+        if (footer.get('id')=='sidebar-footer' and content.get('mod')=='sheet-side'
+                and content.get('props',{}).get('part')=='foot'):
+            size=footer.get('size')
+            if isinstance(size,dict) and isinstance(size.get('px'),(int,float)) and size['px']>0:
+                return size.copy()
+    return None
+
+
+def align_installed_sheet_status(layout, features):
+    size=sheet_sidebar_footer_size(layout)
+    if not size:
+        return False
+    for work in layout.get('children',[]):
+        children=work.get('children',[])
+        if work.get('id')!='work' or work.get('type')!='column' or len(children)<2:
+            continue
+        status, margin=children[-2:]
+        status_children=status.get('children',[])
+        if (status.get('id')!='herdr-kit-status' or status.get('type')!='row'
+                or not is_sheet_bottom_margin(margin) or len(status_children)<2):
+            continue
+        workspace, version_block=status_children[0], status_children[-1]
+        if (workspace.get('id')!='status' or workspace.get('content',{}).get('mod')!='workspace-status'
+                or version_block.get('id')!=VERSION_MOD or version_block.get('content',{}).get('mod')!=VERSION_MOD):
+            continue
+        old_height=USAGE_STATUS_HEIGHT if 'usage' in features else 28
+        if status.get('size')=={'px':old_height}:
+            status['size']=size
+        children[-2:]=[status] if margin==SHEET_BOTTOM_MARGIN else [margin,status]
+        return True
+    return False
+
+
 def install_status_row(layout, selected, sheet_work):
     reserved={'herdr-kit-status', VERSION_MOD}
     if 'usage' in selected:
         reserved.add(MODS['usage'])
     hosts = [(node,index) for node in nodes(layout) for index,child in enumerate(node.get('children',[]))
              if child.get('id')=='status' and child.get('content',{}).get('mod')=='workspace-status']
-    spacer_indexes = [index for index,child in enumerate(sheet_work.get('children',[]))
-                      if child.get('id')=='work-bottom' and child.get('type')=='row' and not child.get('children')]
+    spacer_indexes=[index for index,child in enumerate(sheet_work.get('children',[])) if is_sheet_bottom_margin(child)]
     if len(hosts)==1:
         parent,index=hosts[0]
         status=parent['children'][index]
@@ -317,8 +361,12 @@ def install_status_row(layout, selected, sheet_work):
         parent=sheet_work
         index=spacer_indexes[0]
         status={'id':'status','type':'block','content':{'mod':'workspace-status'}}
-        height={'px':28}
-        replaced=0
+        height=sheet_sidebar_footer_size(layout) or {'px':32}
+        if parent['children'][index]==SHEET_BOTTOM_MARGIN:
+            replaced=1
+        else:
+            index+=1
+            replaced=0
     else:
         if 'usage' in selected:
             raise KitError('usage_structure_changed: default layout needs one workspace status block')
@@ -328,7 +376,7 @@ def install_status_row(layout, selected, sheet_work):
     status['size']={'weight':1}
     children=[status]
     if 'usage' in selected:
-        if height=={'px':28}:
+        if len(hosts)==1 and height=={'px':28}:
             height={'px':USAGE_STATUS_HEIGHT}
         children.append({'id':MODS['usage'],'type':'block','size':{'weight':USAGE_WEIGHT},
                          'min':USAGE_MIN_WIDTH,'content':{'mod':MODS['usage']}})
@@ -638,6 +686,8 @@ def install_locked(options, home, app, core):
         try:
             installed_layout=read_json(layout_path)
             layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
+            if features and previous_version==VERSION and align_installed_sheet_status(installed_layout,features):
+                layout_changed=True
             if compatible_layout_upgrade and VERSION=='1.9.6' and 'usage' in features:
                 if update_usage_dimensions(installed_layout):
                     layout_changed=True

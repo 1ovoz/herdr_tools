@@ -34,7 +34,7 @@ class KitLayout(unittest.TestCase):
                     self.assertEqual(len(blocks),sum(1 for _ in kit.nodes(layout)))
                     for key in ('options','preview'):
                         self.assertEqual(layout[key],source[key])
-                    for key in ('sidebar-top','sidebar-footer','sheet-left-margin','sheet-right-margin','work-bottom'):
+                    for key in ('sidebar-top','sidebar-footer','sheet-left-margin','sheet-right-margin'):
                         self.assertEqual(blocks[key],original[key])
                     self.assertEqual(blocks['sidebar']['size'],original['sidebar']['size'])
                     self.assertEqual(blocks['spaces']['content']['mod'],kit.SPACES_MOD if features else 'sheet-side')
@@ -56,7 +56,22 @@ class KitLayout(unittest.TestCase):
                         status=blocks['herdr-kit-status']
                         self.assertIs(status['children'][-1],blocks[kit.VERSION_MOD])
                         self.assertEqual(layout['toast'],kit.VERSION_MOD)
-                        self.assertEqual(blocks['work']['children'][-2:], [status,blocks['work-bottom']])
+                        self.assertEqual(status['size'],blocks['sidebar-footer']['size'])
+                        self.assertIs(blocks['work']['children'][-1],status)
+                        self.assertNotIn('work-bottom',blocks)
+                    else:
+                        self.assertEqual(layout,source)
+
+    def test_sheet_layout_uses_custom_footer_height_and_preserves_custom_bottom_row(self):
+        source=kit.read_json(Path(__file__).parent/'fixtures'/'sheet-main.json')
+        blocks={node['id']:node for node in kit.nodes(source)}
+        blocks['sidebar-footer']['size']={'px':28}
+        blocks['work-bottom']['size']={'px':12}
+        layout=kit.make_layout(copy.deepcopy(source),('usage',))
+        work=next(node for node in kit.nodes(layout) if node['id']=='work')
+        spacer,status=work['children'][-2:]
+        self.assertEqual(spacer,blocks['work-bottom'])
+        self.assertEqual(status['size'],{'px':28})
 
     def test_sheet_layout_rejects_a_conflicting_status_identifier(self):
         source=kit.read_json(Path(__file__).parent/'fixtures'/'sheet-main.json')
@@ -111,7 +126,7 @@ class Reinstall(unittest.TestCase):
         self.common.mkdir(parents=True)
         for name in ('kit_log.py', 'bridge.py','file_host.py', *kit.DOCUMENT_MODULES):
             (self.common / name).write_text(name)
-        for name in kit.enabled_mods(('transfer', 'tabs')):
+        for name in kit.enabled_mods(('usage', 'transfer', 'tabs')):
             mod = self.package / 'mods' / name
             mod.mkdir(parents=True)
             (mod / 'main.js').write_text('old module')
@@ -220,6 +235,41 @@ class Reinstall(unittest.TestCase):
         self.assertEqual(layout_path.read_bytes(), before)
         self.install(None)
         self.assertEqual(layout_path.read_bytes(), before)
+
+    def test_same_version_upgrade_aligns_legacy_sheet_status(self):
+        main=kit.system_layout(self.profile)
+        source=(Path(__file__).parent/'fixtures'/'sheet-main.json').read_bytes()
+        main.write_bytes(source)
+        self.install(('usage','transfer'))
+        layout_path=self.profile/'layouts/herdr-mod-kit.json'
+        fixed=kit.read_json(layout_path)
+        old_spacer=next(node for node in kit.nodes(kit.read_json(main)) if node['id']=='work-bottom')
+        for edited_height,spacer_height,expected_height in ((30,8,32),(40,12,40)):
+            with self.subTest(status=edited_height,spacer=spacer_height):
+                legacy=copy.deepcopy(fixed)
+                blocks={node['id']:node for node in kit.nodes(legacy)}
+                sidebar, work, status=(blocks[key] for key in ('sidebar','work','herdr-kit-status'))
+                work['children']=[child for child in work['children'] if child['id']!='work-bottom']
+                sidebar['size']={'px':321}
+                status['size']={'px':edited_height}
+                spacer={**old_spacer,'size':{'px':spacer_height}}
+                work['children'].append(spacer)
+                kit.write_json(layout_path,legacy)
+                before=layout_path.read_bytes()
+
+                self.install(None)
+                work['children'].remove(spacer)
+                if spacer_height!=8:
+                    work['children'].insert(-1,spacer)
+                status['size']={'px':expected_height}
+                self.assertEqual(kit.read_json(layout_path),legacy)
+                self.assertEqual(main.read_bytes(),source)
+                state=kit.read_json(self.state_file)
+                self.assertTrue(state['layout_customized'])
+                backup=self.state_file.parent/'backups'/state['backup']/'layouts'/layout_path.name
+                self.assertEqual(backup.read_bytes(),before)
+                self.install(None)
+                self.assertEqual(kit.read_json(layout_path),legacy)
 
     def test_195_upgrade_preserves_customized_194_layout_and_updates_version_label(self):
         layout_path = self.profile/'layouts/herdr-mod-kit.json'
