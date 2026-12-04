@@ -3,6 +3,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, window, layout } from "herdr";
+import * as herdr from "herdr";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -19,6 +20,11 @@ const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 // To the rail (on macOS wide enough for the traffic lights), or back to the width it had.
 function toggleSidebar() {
   const width = find(layout(), "sidebar")?.size?.px;
+  if (props()?.part === "agents") {
+    const remembered = shared(JSON.stringify(["sidebar.width", shared("layout")]));
+    run("layout.resize", { id: "sidebar", px: remembered >= 160 ? remembered : 268 });
+    return;
+  }
   if (!narrow()) setShared("sidebar.width", width);
   // Mods edited before the rail went by width still read the flag.
   setShared("sidebar.collapsed", !narrow());
@@ -64,6 +70,16 @@ const SORTS = [
   { id: "grouped", label: "Grouped by space", icon: "layers" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
+
+function helperChoices() {
+  try {
+    const saved = JSON.parse(localStorage.getItem("helpers.folded") ?? "{}");
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      return new Map(Object.entries(saved).filter(([, folded]) => typeof folded === "boolean"));
+    }
+  } catch {}
+  return new Map();
+}
 const SECTION = { 4: "Needs you", 3: "Done", 2: "Working", 1: "Idle" };
 const SECTION_STATUS = { 4: "blocked", 3: "done", 2: "working" };
 
@@ -222,6 +238,8 @@ export default class Agents extends View {
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
+    const helpers = props()?.part === "agents" ? herdr.layoutOptions?.()?.helpers : undefined;
+    const choices = helpers ? helperChoices() : null;
     const collapsed = narrow();
     const sort = sortOf();
     let list = agents();
@@ -248,10 +266,28 @@ export default class Agents extends View {
     list = [...pinned, ...rest];
     setAgentOrder(list.map((a) => a.address));
 
+    const helperNeedsAttention = subs => Boolean(choices && subs.some(s => kidStatus(s.t, this.listed) === "blocked"));
+    const helpersFolded = (a, subs) => choices
+      ? !helperNeedsAttention(subs) && (choices.get(a.address) ?? helpers === "folded")
+      : this.folded.has(a.address);
+    const toggleHelpers = (a, subs, cx) => {
+      if (helperNeedsAttention(subs)) return;
+      const open = !helpersFolded(a, subs);
+      if (choices) {
+        if (!herdr.checking?.()) {
+          const updated = helperChoices();
+          updated.set(a.address, open);
+          localStorage.setItem("helpers.folded", JSON.stringify(Object.fromEntries(updated)));
+        }
+      } else if (open) this.folded.add(a.address);
+      else this.folded.delete(a.address);
+      cx.notify();
+    };
+
     const withKids = (a, i) => {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
-      if (this.folded.has(a.address)) return [r];
+      if (helpersFolded(a, subs)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
     };
 
@@ -259,7 +295,7 @@ export default class Agents extends View {
     const fold = (a, subs) => {
       const sts = subs.map((s) => kidStatus(s.t, this.listed));
       const top = sts.reduce((m, s) => ((RANK[s] ?? 0) > (RANK[m] ?? 0) ? s : m), null);
-      const open = !this.folded.has(a.address);
+      const open = !helpersFolded(a, subs);
       return div()
         .id(`fold-${a.address}`)
         .h(18)
@@ -270,13 +306,12 @@ export default class Agents extends View {
         .rounded(4)
         .text_size(11)
         .text_color(open ? t.dim : (t[top] ?? t.dim))
-        .cursor_pointer()
-        .hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => {
-          cx.stop_propagation();
-          open ? this.folded.add(a.address) : this.folded.delete(a.address);
-          cx.notify();
-        })
+        .when(!helperNeedsAttention(subs), el => el.cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            toggleHelpers(a, subs, cx);
+          }))
         .child(svg(`mods/workspace-chrome/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none())
         .when(!open, (el) => el.child(String(subs.length)));
     };
@@ -363,10 +398,9 @@ export default class Agents extends View {
         })
         .on_click(() => run("pane.focus", { pane: a.pane }))
         .when(Boolean(pic), el => el.child(div().id(`agent-fold-${a.address}`)
-          .when(subs.length > 0, el => el.on_click((_e, cx) => {
+          .when(subs.length > 0 && !helperNeedsAttention(subs), el => el.on_click((_e, cx) => {
             cx.stop_propagation();
-            this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
-            cx.notify();
+            toggleHelpers(a, subs, cx);
           })).child(pic)))
         .child(h_flex().flex_1().min_w(0).gap(5).items_center()
           .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))

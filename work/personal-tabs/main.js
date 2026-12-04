@@ -1,6 +1,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, props, run, openOverlay, closeOverlay, theme, window, shared, layout, settings } from "herdr";
+import * as herdr from "herdr";
 import { attachGroup } from "../personal-files/document-drag.js";
 import { jobId } from "../personal-files/actions.js";
 
@@ -152,6 +153,26 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
+  syncSheetSidebar(sidebar, w) {
+    const mode = herdr.layoutOptions?.()?.sidebar_button === "hide" ? "hide" : "rail";
+    const previous = this.sheetSidebarMode;
+    this.sheetSidebarMode = mode;
+    if (previous === mode || herdr.checking?.()) return;
+    const width = sidebar.size?.px ?? 268;
+    const key = JSON.stringify(["sidebar.width", shared("layout")]);
+    if (mode === "hide" && previous === "rail" && width < 160) {
+      const remembered = shared(key);
+      run("layout.hide", { id: "sidebar" });
+      run("layout.show", { id: "sheet-left-margin" });
+      run("layout.resize", { id: "sidebar", px: remembered >= 160 ? remembered : 268 });
+    } else if (mode === "rail" && previous === "hide" && sidebar.hidden) {
+      if (width >= 160) herdr.setShared(key, width);
+      run("layout.resize", { id: "sidebar", px: w?.platform === "macos" ? 76 : 44 });
+      run("layout.show", { id: "sidebar" });
+      run("layout.hide", { id: "sheet-left-margin" });
+    }
+  }
+
   render() {
     if (props()?.mode === "layout") return this.layoutMenu();
     const t = theme();
@@ -209,6 +230,8 @@ export default class Tabs extends View {
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
+    const sheetSidebar = sidebar && find(root, "sheet-left-margin");
+    if (sheetSidebar) this.syncSheetSidebar(sidebar, w);
     const currentPanes = panes().filter(p => p.tab === selected);
     const target = currentPanes.find(p => p.zoomed) ?? currentPanes.find(p => p.focused)
       ?? currentPanes.find(p => p.pane === this.layoutPane) ?? currentPanes[0];
@@ -233,6 +256,12 @@ export default class Tabs extends View {
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; this.documentPress=null; })
       .on_scroll_wheel(e => this.wheel(e))
+      .when(sheetSidebar && sidebar.hidden, el => el.child(button("show-sidebar", svg("mods/workspace-chrome/sidebar.svg").size(15), () => {
+        const remembered = shared(JSON.stringify(["sidebar.width", shared("layout")]));
+        if ((sidebar.size?.px ?? 0) < 160) run("layout.resize", { id: "sidebar", px: remembered >= 160 ? remembered : 268 });
+        run("layout.show", { id: "sidebar" });
+        run("layout.hide", { id: "sheet-left-margin" });
+      }).accessibility_label("Show sidebar").tooltip("Show sidebar")))
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))

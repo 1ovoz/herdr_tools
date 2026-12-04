@@ -1,3 +1,4 @@
+import copy
 import io
 import os
 import shutil
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, redirect_stdout
+from itertools import combinations
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,6 +23,48 @@ class HtmlPreviewInstallation(unittest.TestCase):
 
 
 class KitLayout(unittest.TestCase):
+    def test_sheet_layout_supports_all_feature_combinations(self):
+        source=kit.read_json(Path(__file__).parent/'fixtures'/'sheet-main.json')
+        original={node['id']:node for node in kit.nodes(source)}
+        for count in range(len(kit.FEATURES)+1):
+            for features in combinations(kit.FEATURES,count):
+                with self.subTest(features=features):
+                    layout=kit.make_layout(copy.deepcopy(source),features)
+                    blocks={node['id']:node for node in kit.nodes(layout)}
+                    self.assertEqual(len(blocks),sum(1 for _ in kit.nodes(layout)))
+                    for key in ('options','preview'):
+                        self.assertEqual(layout[key],source[key])
+                    for key in ('sidebar-top','sidebar-footer','sheet-left-margin','sheet-right-margin','work-bottom'):
+                        self.assertEqual(blocks[key],original[key])
+                    self.assertEqual(blocks['sidebar']['size'],original['sidebar']['size'])
+                    self.assertEqual(blocks['spaces']['content']['mod'],kit.SPACES_MOD if features else 'sheet-side')
+                    self.assertEqual(blocks['agents']['content']['mod'],kit.AGENTS_MOD if features else 'sheet-side')
+                    self.assertEqual(blocks['tabs']['content']['mod'],
+                                     kit.TABS_MOD if {'pdf','tabs'}.intersection(features) else 'sheet-tabs')
+                    self.assertEqual(blocks['main']['content']['pane']['header']['content']['mod'],
+                                     kit.MODS['tabs'] if 'tabs' in features else 'sheet-pane')
+                    if {'transfer','pdf'}.intersection(features):
+                        self.assertEqual(blocks['files']['content']['mod'],kit.MODS['transfer'])
+                        self.assertEqual(blocks['files']['content']['props'],
+                                         {'bare':True,'transfer':'transfer' in features,'pdf':'pdf' in features})
+                    else:
+                        self.assertEqual(blocks['files'],original['files'])
+                    self.assertEqual(kit.LINKS_MOD in layout.get('link_handlers',[]),'pdf' in features)
+                    self.assertEqual(kit.MODS['usage'] in blocks,'usage' in features)
+                    self.assertEqual(kit.VERSION_MOD in blocks,bool(features))
+                    if features:
+                        status=blocks['herdr-kit-status']
+                        self.assertIs(status['children'][-1],blocks[kit.VERSION_MOD])
+                        self.assertEqual(layout['toast'],kit.VERSION_MOD)
+                        self.assertEqual(blocks['work']['children'][-2:], [status,blocks['work-bottom']])
+
+    def test_sheet_layout_rejects_a_conflicting_status_identifier(self):
+        source=kit.read_json(Path(__file__).parent/'fixtures'/'sheet-main.json')
+        work=next(node for node in kit.nodes(source) if node['id']=='work')
+        work['children'].append({'id':'herdr-kit-version','type':'block','content':{'mod':'files'}})
+        with self.assertRaisesRegex(kit.KitError,'status_layout_conflict'):
+            kit.make_layout(source,('usage',))
+
     def test_usage_upgrade_keeps_custom_dimensions(self):
         base=kit.read_json(Path(__file__).parent/'fixtures'/'main.json')
         layout=kit.make_layout(base,('usage',))

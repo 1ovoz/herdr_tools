@@ -12,6 +12,8 @@ Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전�
 
 ## 기존 설치 업데이트
 
+Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v1.9.6 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
+
 기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.6 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
 
 ## 새 Windows PC에 설치하기

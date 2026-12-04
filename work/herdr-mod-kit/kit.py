@@ -292,8 +292,55 @@ def update_usage_dimensions(layout):
     return changed
 
 
+def sheet_work_column(layout):
+    matches = [node for node in nodes(layout) if node.get('id')=='work' and node.get('type')=='column'
+               and any(child.get('id')=='tabs' and child.get('content',{}).get('mod')=='sheet-tabs'
+                       for child in node.get('children',[]))]
+    return matches[0] if len(matches)==1 else None
+
+
+def install_status_row(layout, selected, sheet_work):
+    reserved={'herdr-kit-status', VERSION_MOD}
+    if 'usage' in selected:
+        reserved.add(MODS['usage'])
+    hosts = [(node,index) for node in nodes(layout) for index,child in enumerate(node.get('children',[]))
+             if child.get('id')=='status' and child.get('content',{}).get('mod')=='workspace-status']
+    spacer_indexes = [index for index,child in enumerate(sheet_work.get('children',[]))
+                      if child.get('id')=='work-bottom' and child.get('type')=='row' and not child.get('children')]
+    if len(hosts)==1:
+        parent,index=hosts[0]
+        status=parent['children'][index]
+        height=status.pop('size',{'px':28})
+        replaced=1
+    elif not hosts and len(spacer_indexes)==1:
+        reserved.add('status')
+        parent=sheet_work
+        index=spacer_indexes[0]
+        status={'id':'status','type':'block','content':{'mod':'workspace-status'}}
+        height={'px':28}
+        replaced=0
+    else:
+        if 'usage' in selected:
+            raise KitError('usage_structure_changed: default layout needs one workspace status block')
+        return
+    if any(node.get('id') in reserved for node in nodes(layout)):
+        raise KitError('status_layout_conflict: default layout already contains a reserved status block')
+    status['size']={'weight':1}
+    children=[status]
+    if 'usage' in selected:
+        if height=={'px':28}:
+            height={'px':USAGE_STATUS_HEIGHT}
+        children.append({'id':MODS['usage'],'type':'block','size':{'weight':USAGE_WEIGHT},
+                         'min':USAGE_MIN_WIDTH,'content':{'mod':MODS['usage']}})
+    children.append({'id':VERSION_MOD,'type':'block','size':{'px':90},
+                     'content':{'mod':VERSION_MOD,'props':{'version':VERSION}}})
+    parent['children'][index:index+replaced]=[{'id':'herdr-kit-status','type':'row','size':height,
+                                               'resizable':False,'children':children}]
+
+
 def make_layout(base, features):
     selected = set(features)
+    sheet_work=sheet_work_column(base) if selected else None
     if 'transfer' in selected or 'pdf' in selected:
         files = [node for node in nodes(base) if node.get('id')=='files' and node.get('content',{}).get('mod')=='files']
         if len(files)!=1:
@@ -302,17 +349,19 @@ def make_layout(base, features):
         content['mod'] = MODS['transfer']
         content['props'] = {**content.get('props',{}), 'transfer':'transfer' in selected, 'pdf':'pdf' in selected}
     if selected.intersection(('pdf','tabs')):
-        tabs = [node for node in nodes(base) if node.get('id')=='tabs' and node.get('content',{}).get('mod')=='tabs']
+        tabs_mod='sheet-tabs' if sheet_work else 'tabs'
+        tabs = [node for node in nodes(base) if node.get('id')=='tabs' and node.get('content',{}).get('mod')==tabs_mod]
         if len(tabs)!=1:
             raise KitError('tabs_structure_changed: default layout needs one Tabs block')
         tabs[0]['content']['mod'] = TABS_MOD
     if 'pdf' in selected:
         base['link_handlers'] = list(dict.fromkeys([*base.get('link_handlers',[]), LINKS_MOD]))
     if 'tabs' in selected:
+        pane_mod='sheet-pane' if sheet_work else 'pane'
         headers=[]
         for node in nodes(base):
             header=node.get('content',{}).get('pane',{}).get('header',{}).get('content',{})
-            if header.get('mod')=='pane':
+            if header.get('mod')==pane_mod:
                 headers.append(header)
         if not headers:
             raise KitError('tabs_header_structure_changed: default layout needs a Pane header')
@@ -321,25 +370,14 @@ def make_layout(base, features):
     if selected:
         base['toast'] = VERSION_MOD
         route_layout_mods(base, {'agents': AGENTS_MOD, 'spaces': SPACES_MOD})
-        hosts = [(node,index) for node in nodes(base) for index,child in enumerate(node.get('children',[]))
-                 if child.get('id')=='status' and child.get('content',{}).get('mod')=='workspace-status']
-        if len(hosts)!=1:
-            if 'usage' in selected:
-                raise KitError('usage_structure_changed: default layout needs one workspace status block')
-            return base
-        parent,index=hosts[0]
-        status=parent['children'][index]
-        height=status.pop('size',{'px':28})
-        status['size']={'weight':1}
-        children=[status]
-        if 'usage' in selected:
-            if height=={'px':28}:
-                height={'px':USAGE_STATUS_HEIGHT}
-            children.append({'id':'herdr-kit-usage','type':'block','size':{'weight':USAGE_WEIGHT},
-                             'min':USAGE_MIN_WIDTH,'content':{'mod':MODS['usage']}})
-        children.append({'id':VERSION_MOD,'type':'block','size':{'px':90},
-                         'content':{'mod':VERSION_MOD,'props':{'version':VERSION}}})
-        parent['children'][index]={'id':'herdr-kit-status','type':'row','size':height,'resizable':False,'children':children}
+        if sheet_work:
+            sheet_sidebar={'spaces':SPACES_MOD,'agents':AGENTS_MOD}
+            for node in nodes(base):
+                content=node.get('content',{})
+                part=node.get('id')
+                if part in sheet_sidebar and content.get('mod')=='sheet-side' and content.get('props',{}).get('part')==part:
+                    content['mod']=sheet_sidebar[part]
+        install_status_row(base,selected,sheet_work or {})
     return base
 
 

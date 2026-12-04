@@ -25,6 +25,8 @@ def main():
     parser.add_argument('current',type=Path)
     parser.add_argument('--features', help='Install the previous archive with a specific comma-separated feature selection')
     parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with the same version')
+    parser.add_argument('--current-layout', type=Path, help='Replace the source profile layout before installing the current archive')
+    parser.add_argument('--app', type=Path, help='Use an alternate Windows Herdr executable')
     parser.add_argument('--resized-layout', action='store_true', help='Keep a locally resized layout across the Spaces refresh')
     parser.add_argument('--editor-files', action='store_true', help='Exercise existing Herdr editor metadata in the installed profile')
     args=parser.parse_args()
@@ -62,8 +64,9 @@ def main():
                 zipped.extractall(root/label)
         def run(label,action,*options):
             tool=root/label/'Herdr-Mod-Kit'/'kit.py'
+            app=('--herdr-app',str(args.app.resolve())) if args.app else ()
             subprocess.run([sys.executable,'-B','-X','utf8',str(tool),action,
-                            '--app-home',str(profile),*options],check=True)
+                            '--app-home',str(profile),*app,*options],check=True)
         selection=('--features',args.features) if args.features else ()
         run('previous','install','--usage-machine','previous-machine',*selection)
         old=json.loads(state.read_text(encoding='utf8'))
@@ -82,6 +85,9 @@ def main():
             sidebar['size']={'px':321}
             installed.write_text(json.dumps(prior_layout,indent=2)+'\n',encoding='utf8')
         prior_bytes=installed.read_bytes()
+        if args.current_layout:
+            shutil.copyfile(args.current_layout,layout)
+            originals[layout]=layout.read_bytes()
         run('current','install')
         new=json.loads(state.read_text(encoding='utf8'))
         previous_package=root/'previous'/'Herdr-Mod-Kit'
@@ -98,12 +104,17 @@ def main():
                 if not previous.exists() or previous.read_bytes()!=module.read_bytes():
                     changed.append(path)
                     assert (profile/path).read_bytes()==module.read_bytes(), path
-            assert changed, 'Expected the same-version build to update an installed module'
+            installer_changed=(previous_package/'kit.py').read_bytes()!=(package/'kit.py').read_bytes()
+            assert changed or installer_changed, 'Expected the same-version build to update a module or the installer'
         else:
             assert old['version'] != new['version']
         assert new['features']==old['features'] and new['usage_machine']=='previous-machine'
         assert (profile/'mods'/'herdr-kit-version'/'main.js').is_file()
         kit_layout=json.loads(installed.read_text(encoding='utf8'))
+        if args.current_layout and not args.resized_layout:
+            source_layout=json.loads(layout.read_text(encoding='utf-8-sig'))
+            assert kit_layout.get('options')==source_layout.get('options')
+            assert kit_layout.get('preview')==source_layout.get('preview')
         assert any(n.get('mod')=='herdr-kit-version' and n['props']['version']==new['version']
                    for n in nodes(kit_layout))
         if (package/'mods'/'herdr-kit-agents').is_dir():
