@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import vm from "node:vm";
 
 const staged = process.argv.includes("--staged");
+const stagedRoot = staged && process.argv[process.argv.indexOf("--staged") + 1];
 const work = new URL("../", import.meta.url);
-const sourcePath = (name, source) => new URL(staged ? `herdr-mod-kit/mods/herdr-kit-${name}/main.js` : `${source}/main.js`, work);
+const sourcePath = (name, source) => stagedRoot ? resolve(stagedRoot, `mods/herdr-kit-${name}/main.js`)
+  : new URL(staged ? `herdr-mod-kit/mods/herdr-kit-${name}/main.js` : `${source}/main.js`, work);
 const ids = new Map();
 const calls = [];
 const sharedValues = new Map();
@@ -14,6 +17,11 @@ let props = {};
 let agentRows = [];
 let terminalRows = [];
 let rooms = [];
+let active = true;
+let windowPresent = true;
+let now = 1800000000000;
+class Clock extends Date { static now() { return now; } }
+let machineCommand;
 const sidebar = { id: "sidebar", size: { px: 268 } };
 const leftMargin = { id: "sheet-left-margin", hidden: true };
 const layout = { children: [sidebar, leftMargin] };
@@ -45,7 +53,8 @@ function loadView(name, source) {
   const context = {
     View: class {}, div: element, h_flex: element, v_flex: element, svg: element, image: element,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
-    layout: () => layout, window: () => ({ platform: "windows" }), props: () => props,
+    Date: Clock, layout: () => layout, window: () => windowPresent ? { platform: "windows", active } : null, props: () => props,
+    hc: args => machineCommand([...args]),
     theme: () => ({}), shared: key => sharedValues.get(key), setShared: (key, value) => sharedValues.set(key, value),
     run: (command, args) => calls.push([command, { ...args }]),
     localStorage: {
@@ -139,4 +148,196 @@ paint(reopened);
 assert.ok(ids.has("sub-helper"), "A blocked helper remains visible independently of the fold decision.");
 assert.equal(ids.get("fold-parent").click, undefined);
 
-console.log("Sheet sidebar restoration, space marks, and helper fold preferences passed.");
+if (!staged || stagedRoot) await checkReconnect();
+
+async function checkReconnect() {
+  const machineCalls = [];
+  const pending = [];
+  let notifyCount = 0;
+  let timer;
+  const machineCx = {
+    timer: { every(_, fn) { timer = fn; }, after(_, fn) { timer = fn; } },
+    notify() { notifyCount++; }, stop_propagation() {}, spawn(fn) { pending.push(fn(machineCx)); },
+  };
+  const drain = async () => {
+    while (pending.length) await Promise.all(pending.splice(0));
+  };
+  const registration = {name:"lab", target:"user@lab:2222", session:"tools", state:"unreachable", why:'a different core answers there ("private-core-id")'};
+  const registry = new Map([[registration.name, registration]]);
+  let listResponse;
+  let addSucceeds = false;
+  let addRegistration = registration;
+  let rollbackFails = false;
+  let cleanupFails = false;
+  machineCommand = async args => {
+    machineCalls.push(args);
+    const [, action, , delimiter, ...names] = args;
+    if (action === "ls") return listResponse ?? {code:0, stdout:JSON.stringify({machines:[...registry.values()]})};
+    assert.equal(args[2], "--json");
+    if (action === "rename") {
+      assert.equal(delimiter, "--");
+      const [from, to] = names;
+      assert.ok(registry.has(from));
+      assert.ok(!registry.has(to));
+      if (rollbackFails && to === "lab") return {code:1};
+      registry.set(to, {...registry.get(from), name:to});
+      registry.delete(from);
+    }
+    if (action === "rm") {
+      assert.equal(delimiter, "--");
+      assert.ok(registry.has(names[0]));
+      if (cleanupFails) return {code:1};
+      registry.delete(names[0]);
+    }
+    if (action === "add") {
+      const target = addRegistration.via ? ["--via=ssh -J jump user@lab"] : ["--", "user@lab:2222"];
+      assert.deepEqual(args, ["machine", "add", "--json", "--name=lab", "--session=tools", ...target]);
+      assert.ok(!registry.has("lab"));
+      const record = stored.get("machines.reconnecting");
+      if (registry.size) assert.doesNotMatch(record, /user@lab|private-core-id|tools|command|error|jump/);
+      if (!addSucceeds) return {code:1, stderr:"private ssh diagnostic"};
+      registry.set("lab", {...addRegistration, state:"connected", why:undefined});
+    }
+    return {code:0};
+  };
+
+  active = false;
+  windowPresent = false;
+  rooms = [];
+  const machineView = loadView("spaces", "kit-spaces");
+  machineView.init({}, machineCx);
+  timer(machineCx);
+  await drain();
+  assert.equal(machineCalls.length, 0, "Headless native checks do not start machine lookup");
+  windowPresent = true;
+  timer(machineCx);
+  await drain();
+  assert.equal(machineCalls.length, 0, "A background window starts no machine lookup");
+  active = true;
+  let resolveList;
+  listResponse = new Promise(resolve => { resolveList = resolve; });
+  timer(machineCx);
+  now += 16000;
+  timer(machineCx);
+  assert.equal(machineCalls.length, 1, "A slow machine lookup cannot overlap another lookup");
+  resolveList({code:0, stdout:JSON.stringify({machines:[registration]})});
+  await drain();
+  listResponse = undefined;
+  assert.equal(notifyCount, 1);
+  now += 16000;
+  timer(machineCx);
+  await drain();
+  assert.equal(notifyCount, 1, "An unchanged machine list causes no repaint");
+
+  now += 16000;
+  listResponse = new Promise(resolve => { resolveList = resolve; });
+  timer(machineCx);
+  active = false;
+  rooms = [{id:"background/new", name:"New background space", tabs:[]}];
+  timer(machineCx);
+  rooms = [];
+  registry.set("lab", {...registration, keeps_running_after_logout:true});
+  resolveList({code:0, stdout:JSON.stringify({machines:[...registry.values()]})});
+  await drain();
+  assert.equal(notifyCount, 1, "A newly arrived snapshot or space does not repaint in the background");
+  listResponse = undefined;
+  active = true;
+  timer(machineCx);
+  await drain();
+  assert.equal(notifyCount, 2, "A changed machine list repaints once after focus returns");
+
+  const clickMachine = (view = machineView) => {
+    paint(view);
+    ids.get("machine-connect-lab").click(null, machineCx);
+  };
+  machineCalls.length = 0;
+  clickMachine();
+  assert.equal(machineCalls.length, 0, "Replacing a Core requires explicit confirmation");
+  clickMachine();
+  await drain();
+  assert.deepEqual([...registry.keys()], ["lab"], "Failed registration rolls back the original name");
+  assert.equal(registry.get("lab").state, "unreachable");
+  assert.ok(!machineCalls.some(([, action]) => action === "rm"));
+  assert.doesNotMatch(texts(paint(machineView)).join(" "), /private ssh diagnostic/);
+
+  addSucceeds = true;
+  clickMachine();
+  clickMachine();
+  await drain();
+  assert.deepEqual([...registry.keys()], ["lab"]);
+  assert.equal(registry.get("lab").state, "connected");
+  assert.equal(stored.has("machines.reconnecting"), false);
+
+  addSucceeds = false;
+  rollbackFails = true;
+  registry.set("lab", registration);
+  now += 16000;
+  timer(machineCx);
+  await drain();
+  clickMachine();
+  clickMachine();
+  await drain();
+  const [backup] = registry.keys();
+  assert.match(backup, /^herdr-reconnect-/);
+  assert.match(stored.get("machines.reconnecting"), new RegExp(backup));
+  registry.set(backup, {...registry.get(backup), why:"SSH unavailable"});
+  const interrupted = loadView("spaces", "kit-spaces");
+  interrupted.init({}, machineCx);
+  await drain();
+  rollbackFails = false;
+  paint(interrupted);
+  ids.get("machine-restore-lab").click(null, machineCx);
+  await drain();
+  assert.deepEqual([...registry.keys()], ["lab"], "Restart can restore the preserved registration without connecting");
+  assert.equal(stored.has("machines.reconnecting"), false);
+
+  addSucceeds = true;
+  addRegistration = {...registration, via:true, target:"ssh -J jump user@lab"};
+  registry.set("lab", addRegistration);
+  now += 16000;
+  timer(machineCx);
+  await drain();
+  clickMachine(interrupted);
+  clickMachine(interrupted);
+  await drain();
+  assert.equal(registry.get("lab").state, "connected", "A jump command reaches hc as one --via argument");
+
+  cleanupFails = true;
+  registry.set("lab", addRegistration);
+  now += 16000;
+  timer(machineCx);
+  await drain();
+  clickMachine(interrupted);
+  clickMachine(interrupted);
+  await drain();
+  const remoteRoom = {...room, name:"Lab Project", machine:"lab"};
+  rooms = [remoteRoom];
+  interrupted.ordered = () => [{w:remoteRoom, i:0}];
+  assert.ok(texts(paint(interrupted)).includes("Lab Project"), "A backup cleanup failure leaves the connected machine's spaces visible");
+  const abandoned = [...registry.keys()].find(name => name !== "lab");
+  assert.match(stored.get("machines.reconnecting"), new RegExp(abandoned));
+  registry.delete(abandoned);
+  now += 16000;
+  timer(machineCx);
+  await drain();
+  assert.equal(stored.has("machines.reconnecting"), false, "A backup removed in Settings clears the saved repair marker");
+  cleanupFails = false;
+  rooms = [];
+
+  registry.clear();
+  addRegistration = registration;
+  stored.set("machines.reconnecting", JSON.stringify({lab:{machine:registration, removed:true, busy:true, error:"private ssh diagnostic"}}));
+  const migrated = loadView("spaces", "kit-spaces");
+  migrated.init({}, machineCx);
+  await drain();
+  assert.doesNotMatch(stored.get("machines.reconnecting"), /private-core-id|private ssh diagnostic|busy/);
+  paint(migrated);
+  ids.get("machine-connect-lab").click(null, machineCx);
+  paint(migrated);
+  ids.get("machine-connect-lab").click(null, machineCx);
+  await drain();
+  assert.equal(registry.get("lab").state, "connected", "An already removed legacy registration remains recoverable");
+  assert.equal(stored.has("machines.reconnecting"), false);
+}
+
+console.log("Sheet sidebar restoration, view preferences, and applicable machine regressions passed.");

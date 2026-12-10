@@ -1,13 +1,37 @@
-"""Stage portable variants of the live Herdr mods for the Windows installer."""
+"""Stage portable variants of the live Herdr mods for a Windows or Apple Silicon installer."""
 
 from pathlib import Path
+import argparse
 import json
+import platform
 import shutil
 import sys
+import tempfile
 
 work = Path(__file__).resolve().parents[1]
-kit = work / "herdr-mod-kit"
-sys.path.insert(0, str(kit))
+template = work / "herdr-mod-kit"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--macos-dir', type=Path, help='Stage a macOS development installer in a new or empty directory')
+options = parser.parse_args()
+macos = options.macos_dir is not None
+kit = template
+if macos:
+    if sys.platform != 'darwin' or platform.machine() != 'arm64':
+        parser.error('Build the Apple Silicon worker on an Apple Silicon Mac.')
+    destination = options.macos_dir.absolute()
+    if destination.is_symlink() or (destination.exists() and (not destination.is_dir() or any(destination.iterdir()))):
+        parser.error('Choose a new or empty directory for the development installer.')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = tempfile.TemporaryDirectory(prefix='.herdr-stage-', dir=destination.parent)
+    kit = Path(staging.name)/'kit'
+    (kit/'common').mkdir(parents=True, exist_ok=True)
+    shutil.copy2(template/'common/kit_log.py', kit/'common/kit_log.py')
+    shutil.copytree(template/'licenses', kit/'licenses')
+    shutil.copy2(template/'README-macOS.md', kit/'README.md')
+    for launcher in ('Install-macOS.command', 'Diagnose-macOS.command'):
+        shutil.copy2(template/launcher, kit/launcher)
+        (kit/launcher).chmod(0o755)
+sys.path.insert(0, str(template))
 from kit import COMMON_FILES, LAYOUT_MOD_FILES, MOD_FILES, check_target, hash_file
 
 source = work / "personal-files"
@@ -170,7 +194,7 @@ bridge = adapt(
     ('import ctypes\n', 'import ctypes\nfrom kit_log import record\n'),
     ("str(Path(__file__).parent/'vendor')", "str(Path(__file__).parents[3]/'mods'/'herdr-kit-pdf'/'vendor')"),
     ("'personal-files'", "'herdr-mod-kit'/'files'"),
-    ("Reinstall the personal-files helper.", "Run the PDF diagnostics."),
+    ("Check the personal-files helper.", "Run the PDF diagnostics."),
     ('    parser=argparse.ArgumentParser()', '    global active_log\n    parser=argparse.ArgumentParser()'),
     ("    unfinished=False\n    try:", """    unfinished=False
     feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'html-preview', 'html-open', 'html-play','annotation-store','annotation-clip') else 'transfer'
@@ -195,7 +219,8 @@ write(common / "bridge.py", bridge.replace("import sys\n","import sys\nsys.dont_
 shutil.copy2(source / "file_host.py",common / "file_host.py")
 write(common / "html_preview.py",read(source / "html_preview.py").replace(
     "import sys\n","import sys\nsys.dont_write_bytecode = True\n",1))
-for name in ('pdf_sandbox.py','pdf_worker.cs'):
+decoder_sources = ('pdf_sandbox.py', 'macos_decoder.py') if macos else ('pdf_sandbox.py', 'pdf_worker.cs')
+for name in decoder_sources:
     shutil.copyfile(source/name,common/name)
 
 usage_main = adapt(
@@ -231,7 +256,7 @@ collector = adapt(
 write(usage / "collect.py", collector)
 
 # The vendor lock is reviewed with a wheel update. Extra files in the working folder never enter a kit.
-vendor = json.loads(read(Path(__file__).with_name('vendor-lock.json')))
+vendor = {} if macos else json.loads(read(Path(__file__).with_name('vendor-lock.json')))
 for name, digest in vendor.items():
     item = source/'vendor'/name
     check_target(source,item)
@@ -240,8 +265,24 @@ for name, digest in vendor.items():
     shutil.copyfile(item,target)
     if hash_file(target)!=digest:
         raise ValueError(f'Vendored PDFium file changed: {name}')
-entries = [common/name for name in COMMON_FILES]
+common_files = COMMON_FILES
+if macos:
+    sys.path.insert(0, str(source))
+    from macos_decoder import build_worker
+    build_worker(common/'macos_decoder')
+    common_files = tuple(name for name in COMMON_FILES if name not in ('pdf_worker.cs', 'default-windows-keys.json'))
+    common_files += ('macos_decoder.py', 'macos_decoder')
+entries = [common/name for name in common_files]
 entries.extend(kit/'mods'/mod/name for mod,names in MOD_FILES.items() for name in names)
 entries.extend(pdf/'vendor'/name for name in vendor)
 manifest={entry.relative_to(kit).as_posix():hash_file(entry) for entry in entries}
 (kit/'payload.json').write_bytes((json.dumps(manifest,indent=2,sort_keys=True)+'\n').encode())
+
+if macos:
+    installer = adapt(read(template/'kit.py'),
+                      ("PACKAGE_TARGET = 'windows-x64'", "PACKAGE_TARGET = 'macos-arm64'"),
+                      ('PAYLOAD_SHA256 = None', f"PAYLOAD_SHA256 = '{hash_file(kit/'payload.json')}'"))
+    write(kit/'kit.py', installer)
+    kit.replace(destination)
+    staging.cleanup()
+    print(f'macOS development installer: {destination}')

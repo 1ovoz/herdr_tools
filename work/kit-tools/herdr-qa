@@ -1,0 +1,40 @@
+#!/usr/bin/python3 -I
+"""Launch Herdr with the staged Mac kit in a fresh, private QA workspace."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def launch(assets, desktop, temp_root):
+    os.umask(0o077)
+    qa = Path(tempfile.mkdtemp(prefix='herdr-qa-', dir=temp_root))
+    profile = qa / 'profile'
+    layouts = profile / 'layouts'
+    layouts.mkdir(parents=True)
+    shutil.copyfile(assets / 'sheet-main.json', layouts / 'main.json')
+    (profile / 'shared.json').write_text('{"layout":"herdr-mod-kit"}\n')
+    workspace = qa / 'Herdr QA'
+    shutil.copytree(assets / 'samples', workspace)
+    shutil.copyfile(assets / 'finder-drop.txt', qa / 'finder-drop.txt')
+
+    env = dict(os.environ, HERDR_APP_HOME=str(profile), HERDR_APP_NO_UPDATE='1', HC_SESSION=qa.name)
+    env.pop('HC_SOCKET', None)
+    env.pop('HC_TERMINAL_ID', None)
+    for variable, name in [('XDG_CONFIG_HOME', 'config'), ('XDG_STATE_HOME', 'state'),
+                           ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data'), ('XDG_RUNTIME_DIR', 'run')]:
+        directory = qa / name
+        directory.mkdir()
+        env[variable] = str(directory)
+
+    print(f'Herdr QA: {workspace}', flush=True)
+    os.chdir(workspace)
+    subprocess.run(['/usr/bin/python3', '-I', '-B', assets / 'installer/kit.py',
+                    'install', '--app-home', profile], env=env, check=True)
+    os.execve(desktop, [str(desktop)], env)
+
+
+if __name__ == '__main__':
+    prefix = Path(__file__).resolve().parents[1]
+    launch(prefix / 'share/herdr-qa', Path('/Applications/Herdr.app/Contents/MacOS/Herdr'), Path('/private/tmp'))
