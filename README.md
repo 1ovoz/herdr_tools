@@ -1,10 +1,16 @@
 # Herdr Tools
 
-Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다. v1.9.6은 Windows x64와 macOS Apple Silicon에서 사용할 수 있습니다.
+Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다. v1.9.7은 Windows x64와 macOS Apple Silicon에서 사용할 수 있습니다.
 
-## v1.9.6 · macOS Apple Silicon
+## v1.9.7 · Files 폴더 작업
 
-Mac용 ZIP의 SHA-256을 확인하고 새 폴더에 압축을 푼 뒤 `Install-macOS.command`를 실행하세요. 설치에는 Python 3.9 이상이 필요합니다. [Mac arm64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.6.zip) · [SHA-256](outputs/SHA256SUMS) · [설치 안내](work/herdr-mod-kit/README-macOS.md)
+Windows와 Mac에서 폴더를 우클릭해 **Rename…**으로 이름을 바꿀 수 있습니다. 폴더 전체를 옮기려면 **Cut**을 누른 뒤 같은 머신의 대상 폴더에서 **Paste**를 선택하세요. **Delete Permanently…**를 확인하면 하위 파일까지 삭제됩니다.
+
+Mac에서는 Finder가 만든 파일이 있어도 재설치할 수 있습니다. 원격 다운로드를 취소하는 동안 응답을 기다리는 시간을 줄였고, 폴더 ZIP을 만들 때 남은 디스크 공간을 확인합니다.
+
+## macOS Apple Silicon 설치
+
+Mac용 ZIP의 SHA-256을 확인하고 새 폴더에 압축을 푼 뒤 `Install-macOS.command`를 실행하세요. 설치에는 Python 3.9 이상이 필요합니다. [Mac arm64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.7.zip) · [SHA-256](outputs/SHA256SUMS) · [설치 안내](work/herdr-mod-kit/README-macOS.md)
 
 소스에서 빌드하려면 Xcode Command Line Tools를 설치한 뒤 다음 명령을 실행하세요.
 
@@ -15,7 +21,7 @@ python3 -B work/kit-tools/stage.py --macos-dir "$dev_dir/Herdr-Mod-Kit"
 
 ## v1.9.6 설치기 업데이트 · Sheet 레이아웃
 
-설치 중 `tabs_structure_changed: default layout needs one Tabs block`이 표시됐다면 아래의 **v1.9.6 설치 ZIP을 다시 다운로드**해 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기가 기존 기본 레이아웃과 Sheet 레이아웃을 인식해 별도의 `herdr-mod-kit` 레이아웃을 만듭니다. 기본 `main.json`은 그대로 사용할 수 있습니다. [Sheet 설치 화면](docs/screenshots/sheet-layout.png)
+설치 중 `tabs_structure_changed: default layout needs one Tabs block`이 표시됐다면 아래의 **최신 설치 ZIP을 다시 다운로드**해 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기가 기존 기본 레이아웃과 Sheet 레이아웃을 인식해 별도의 `herdr-mod-kit` 레이아웃을 만듭니다. 기본 `main.json`은 그대로 사용할 수 있습니다. [Sheet 설치 화면](docs/screenshots/sheet-layout.png)
 
 Sheet에서 왼쪽 머신 선택 줄과 오른쪽 Usage·알림 줄 사이에 단차가 보이는 경우에도 같은 ZIP으로 재설치하세요. 기본 설정에서는 두 줄이 모두 창 하단에 맞닿고 높이는 32px입니다.
 
@@ -31,7 +37,7 @@ Sheet에서 왼쪽 머신 선택 줄과 오른쪽 Usage·알림 줄 사이에 �
 
 [네 그룹의 표시 설정 화면](docs/screenshots/usage-visibility.png)
 
-[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.6.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.6.zip) · [SHA-256](outputs/SHA256SUMS)
+[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.7.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.7.zip) · [SHA-256](outputs/SHA256SUMS)
 
 ## v1.9.5 · Windows 설치 오류 수정
 

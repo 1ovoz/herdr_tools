@@ -32,7 +32,7 @@ if macos:
         shutil.copy2(template/launcher, kit/launcher)
         (kit/launcher).chmod(0o755)
 sys.path.insert(0, str(template))
-from kit import COMMON_FILES, LAYOUT_MOD_FILES, MOD_FILES, check_target, hash_file
+from kit import COMMON_FILES, LAYOUT_MOD_FILES, MOD_FILES, SPACES_MOD, check_target, hash_file
 
 source = work / "personal-files"
 common = kit / "common"
@@ -65,7 +65,14 @@ for mod, module_files in LAYOUT_MOD_FILES.items():
     dest = kit / "mods" / mod
     dest.mkdir(parents=True, exist_ok=True)
     for filename in module_files:
-        shutil.copy2(work / mod.removeprefix("herdr-") / filename, dest / filename)
+        module = work / mod.removeprefix("herdr-") / filename
+        if mod == SPACES_MOD and filename == "main.js":
+            write(dest / filename, adapt(read(module),
+                  ('../personal-files/git-program.js', './git-program.js')))
+        else:
+            shutil.copy2(module, dest / filename)
+
+shutil.copy2(source / "git-program.js", common / "git-program.js")
 
 main = read(source / "main.js")
 files_main = adapt(

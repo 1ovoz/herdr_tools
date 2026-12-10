@@ -150,13 +150,18 @@ REMOTE = file_host.host_program(Path(file_host.__file__).read_text(encoding='utf
 
 class RemoteClient:
     def __init__(self, on, hc): self.on, self.hc = on, hc
+
+    def cancellable_request(self, action, control, stop, **args):
+        return self.request(action,_control=control,_stop=stop,**args)
+
     def request(self, action, *, _control=None, _stop=None, **args):
         request={'action':action,**args}
         if self.on:
+            request['mac_client']=sys.platform=='darwin'
             # Whole-file hashes can take longer than a chunk.
             seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish','verify-upload') else 60
             if action in ('html-resource','html-resources','publish-upload'):seconds=10
-            bounded_abort=action=='abort' and os.name!='nt'
+            bounded_abort=(action=='abort' and os.name!='nt') or (action=='archive-drop' and sys.platform=='darwin')
             if bounded_abort:seconds=ABORT_SECONDS
             # -I: the host's home folder is the working directory there, and must not supply modules.
             command=[self.hc,'exec','--timeout',str(seconds),'--on',self.on,'-i','python3','-I','-c',REMOTE]
@@ -201,8 +206,8 @@ def run_transfer_call(command,payload,timeout,control,stop):
                 with suppress(ProcessLookupError):process.kill()
 
 def transfer_request(client,control,action,*,stop=None,**args):
-    if isinstance(client,RemoteClient) and client.on:
-        return client.request(action,_control=control,_stop=stop,**args)
+    request=getattr(client,'cancellable_request',None)
+    if request is not None and client.on:return request(action,control,stop,**args)
     return client.request(action,**args)
 
 def safe_leaf(name):
@@ -212,6 +217,10 @@ def safe_leaf(name):
     if not isinstance(name,str) or re.search(WINDOWS_INVALID_LEAF,name):
         raise Failure('name', 'This filename cannot be saved on Windows. Rename it on the server first.')
     return name
+
+def download_leaf(name):
+    if sys.platform=='darwin' and isinstance(name,str):name=name.replace(':','：')
+    return safe_leaf(name)
 
 def remote_leaf(path):
     if path.startswith('\\\\') or re.match(r'^[a-zA-Z]:[\\/]',path):
@@ -254,7 +263,7 @@ def open_download(result):
         else:
             open_local_path(path)
             return
-    result['message']='Saved. Open this file manually from its destination.'
+    result['message']=result.get('message','Saved.')+' Open this file manually from its destination.'
 
 def discard(client, state):
     """Remove the staging file of a transfer that will not continue."""
@@ -402,16 +411,20 @@ def publish_download(part, target, overwrite, private=False, keep_both=False):
 def download(client, source, target_dir, overwrite=False, progress=None, filename=None, info=None, control=None, resume=None, private=False, keep_both=False):
     control=control or Control()
     remote=bool(getattr(client,'on',None))
+    mac=sys.platform=='darwin'
     leaf=remote_leaf(source) if remote else Path(source).name
-    name=safe_leaf(filename or leaf)
+    name=download_leaf(filename or leaf)
     directory=Path(target_dir);directory.mkdir(parents=True,exist_ok=True)
     target=directory/name
     if os.path.lexists(target) and not overwrite and not keep_both: raise Failure('exists','A file with this name already exists. Replace it?',resume)
+    def request(action, *, stop=None, **fields):
+        if mac:return transfer_request(client,control,action,stop=stop,**fields)
+        return client.request(action,**fields)
     if resume:
         part,offset=resumed_part(directory,resume,'.herdr-download-')
         info,step=resume['info'],resume['step']
     else:
-        info=info or client.request('stat',path=source,hash_limit=HASH_LIMIT)
+        info=info or request('stat',path=source,hash_limit=HASH_LIMIT)
         fd,name_part=file_host.new_stage(directory,'.herdr-download-');os.close(fd)
         part,offset,step=Path(name_part),0,0
     total=info['size']
@@ -420,8 +433,8 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
     def state():
         return {'kind':'download','part':str(part),'offset':offset,'step':proven,'info':info,
                 'directory':str(directory),'filename':name}
-    def read(start,length):
-        result=client.request('read',path=source,offset=start,length=length,revision=info['revision'])
+    def read(start,length,stop):
+        result=request('read',path=source,offset=start,length=length,revision=info['revision'],stop=stop)
         block=base64.b64decode(result['data'],validate=True)
         if len(block)!=length:raise Failure('transfer','Incomplete download; retry.')
         return block
@@ -429,10 +442,12 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
     pinned=None
     try:
         pinned=file_host.pin_stage(part)
+        if private and mac:private_preview_permissions(pinned,0o600)
         output=part.open('r+b') if pinned is None else os.fdopen(pinned,'r+b',closefd=False)
         with output as stream, ThreadPoolExecutor(max(workers for _,workers in CHUNK_STEPS)) as pool:
             stream.truncate(offset);stream.seek(offset)
             flights=[];position=offset;received=False
+            stopped=threading.Event() if mac else None
             try:
                 while offset<total:
                     size,workers=CHUNK_STEPS[step]
@@ -441,11 +456,12 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
                         while position<total and len(flights)<workers and not control.due():
                             control.check()
                             length=min(size,total-position)
-                            flights.append((pool.submit(read,position,length),length));position+=length
+                            flights.append((pool.submit(read,position,length,stopped),length));position+=length
                         if not flights:break
                         future,length=flights.pop(0)
                         block=future.result()
                     except Failure as error:
+                        if stopped is not None:stopped.set()
                         for future,_ in flights:future.cancel()
                         flights=[];position=offset
                         if error.code!='connection':raise
@@ -454,17 +470,20 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
                             keep=True
                             raise Failure('connection',str(error),state()) from error
                         step+=1;received=False
+                        if mac:stopped=threading.Event()
                         continue
                     stream.write(block);offset+=length;received=True;proven=step
                     if digest:digest.update(block)
                     if progress:progress(offset,total)
             finally:
+                if stopped is not None:stopped.set()
                 for future,_ in flights:future.cancel()
+        if mac:control.check()
         if offset<total or not control.fresh():
             keep=True
             return {'partial':True,'resume':state()}
-        expected=info.get('sha256') or client.request('digest',path=source,revision=info['revision'])['sha256']
-        actual=digest.hexdigest() if digest else file_digest(part)
+        expected=info.get('sha256') or request('digest',path=source,revision=info['revision'])['sha256']
+        actual=digest.hexdigest() if digest else file_digest(part,control if mac else None)
         if actual!=expected:raise Failure('hash','Download verification failed; retry.')
         marked=mark_download(part) if remote and sys.platform in ('darwin','win32') else True
         control.check()
@@ -537,7 +556,7 @@ def local_download(source, target_dir, overwrite=False, progress=None, filename=
     source=Path(source)
     if not source.is_file(): raise Failure('transfer','Select an individual file')
     directory=Path(target_dir);directory.mkdir(parents=True,exist_ok=True)
-    target=directory/safe_leaf(filename or source.name)
+    target=directory/download_leaf(filename or source.name)
     if os.path.lexists(target) and not overwrite and not keep_both: raise Failure('exists','A file with this name already exists. Replace it?',resume)
     return local_copy(source,target,overwrite,'.herdr-download-',progress,control,resume,keep_both)
 
@@ -610,7 +629,7 @@ def choose_download_path(name, zip_archive=False, control=None):
     control=control or Control()
     control.check()
     try:
-        suggested=safe_leaf(name)
+        suggested=download_leaf(name)
     except Failure:
         suggested='folder.zip' if zip_archive else 'download'
     options=json.dumps(dict(name=suggested,directory=downloads_folder(),zip=zip_archive))
@@ -673,7 +692,7 @@ def download_file(client, request, progress, control, resume):
         target=choose_download_path(leaf,control=control)
         if target is None:return {'cancelled':True}
     else:
-        target=Path(request.get('directory') or downloads_folder())/safe_leaf(leaf)
+        target=Path(request.get('directory') or downloads_folder())/download_leaf(leaf)
     if target.is_dir():raise Failure('folder','Choose a file as the download destination.')
     # A decision about one chosen path must never follow a new Save As selection.
     confirmed = bool(resume) or not request.get('choose')
@@ -686,6 +705,8 @@ def download_file(client, request, progress, control, resume):
                      keep_both=keep_both,progress=progress,control=control,resume=transfer)
         if result.get('partial'):
             result['resume'].update(overwrite=overwrite,keep_both=keep_both)
+        elif sys.platform=='darwin' and ':' in leaf:
+            result['message']=f'Saved as {Path(result["path"]).name}.'
         return result
     except Failure as error:
         if error.code!='exists':
@@ -695,6 +716,10 @@ def download_file(client, request, progress, control, resume):
         raise Failure('exists',f'Replace the existing file at {target}?',destination) from error
 
 def download_zip(client, source, progress, control, resume=None, overwrite=False, keep_both=False):
+    leaf=remote_leaf(source) if client.on else Path(source).name
+    def archive_request(action, **fields):
+        if sys.platform=='darwin':return transfer_request(client,control,action,**fields)
+        return client.request(action,**fields)
     if resume:
         if resume.get('kind')!='zip':raise Failure('transfer','Invalid ZIP job.')
         state=dict(resume)
@@ -702,9 +727,8 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
         if overwrite:state['overwrite']=True
         if keep_both:state['keep_both']=True
     else:
-        leaf=remote_leaf(source) if client.on else Path(source).name
         suggestion=(leaf or 'folder')+'.zip'
-        try:safe_leaf(suggestion)
+        try:suggestion=download_leaf(suggestion)
         except Failure:suggestion='folder.zip'
         target=choose_download_path(suggestion,zip_archive=True,control=control)
         if target is None:return {'cancelled':True}
@@ -722,7 +746,7 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
         if not state.get('started'):
             token=state.setdefault('token',uuid.uuid4().hex)
             exclude='' if client.on else str(target.parent.resolve()/target.name)
-            client.request('archive-start',path=source,token=token,exclude=exclude,mac_names=sys.platform=='darwin')
+            archive_request('archive-start',path=source,token=token,exclude=exclude,mac_names=sys.platform=='darwin')
             state['started']=True
             progress(0,0,'archive')
         while True:
@@ -730,7 +754,7 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
             if control.due():
                 keep=True
                 return {'partial':True,'resume':state}
-            status=client.request('archive-next',token=state['token'])
+            status=archive_request('archive-next',token=state['token'])
             if status.get('ready'):break
             progress(status['done'],0,'archive')
         control.check()
@@ -741,6 +765,11 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
             keep=True
             state['transfer']=result['resume']
             return {'partial':True,'resume':state}
+        if sys.platform=='darwin' and (':' in leaf or status.get('renamed')):
+            result['message']=f'Saved as {Path(result["path"]).name}.'
+            renamed=status.get('renamed',0)
+            if renamed==1:result['message']+=' One name was adjusted for macOS in the ZIP.'
+            if renamed>1:result['message']+=f' {renamed} names were adjusted for macOS in the ZIP.'
         return result
     except Failure as error:
         if error.code in ('exists','connection'):
@@ -779,13 +808,77 @@ def file_digest(path,control=None):
             digest.update(block)
     return digest.hexdigest()
 
-def prune_cache(directory, pattern, budget, keep):
+def private_preview_permissions(fd, mode):
+    # A legacy cache may contain an alias to a file outside the profile. Only repair its own inode.
+    info=os.fstat(fd)
+    regular=mode==0o600 and stat.S_ISREG(info.st_mode) and info.st_nlink==1
+    if info.st_uid!=os.geteuid() or not (regular or mode==0o700 and stat.S_ISDIR(info.st_mode)):
+        raise Failure('cache','The preview cache contains an unsafe path. Check the Herdr profile.')
+    file_host.copy_mac_acl(None,fd)
+    if stat.S_IMODE(info.st_mode)!=mode:os.fchmod(fd,mode)
+
+def prepare_preview_directory(directory):
+    if sys.platform!='darwin':
+        directory.mkdir(parents=True,exist_ok=True)
+        return
+    try:
+        directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        fd=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:private_preview_permissions(fd,0o700)
+        finally:os.close(fd)
+    except OSError as error:
+        raise Failure('cache','Cannot secure the preview cache directory. Check the Herdr profile.') from error
+
+def prepare_profile_preview_cache(home, root):
+    # The staged kit adds a level below data. Validate each ancestor before making its child.
+    try:
+        home.mkdir(parents=True,exist_ok=True)
+        directory=home
+        for component in root.parent.relative_to(home).parts:
+            directory=directory/component
+            directory.mkdir(mode=0o700,exist_ok=True)
+            info=directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_mode&0o022:
+                raise Failure('cache','The preview cache must be in the Herdr profile data directory.')
+    except OSError as error:
+        raise Failure('cache','Cannot secure the preview cache directory. Check the Herdr profile.') from error
+    prepare_preview_directory(root)
+
+def preview_cached_file(path):
+    if sys.platform!='darwin':return path.exists()
+    try:
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:private_preview_permissions(fd,0o600)
+        finally:os.close(fd)
+    except FileNotFoundError:return False
+    except OSError as error:
+        raise Failure('cache','Cannot secure this preview cache file. Check the Herdr profile.') from error
+    return True
+
+def open_preview_temp(path):
+    if sys.platform!='darwin':return path.open('xb')
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        private_preview_permissions(fd,0o600)
+        return os.fdopen(fd,'wb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+def prune_cache(directory, pattern, budget, keep, private=False):
     # Keep recently used assets available to open tabs. Limit directory scans to once per minute.
     now=time.time()
     marker=directory/'.last-cleanup'
     try:
-        if marker.exists() and now-marker.stat().st_mtime<60:return
-        marker.touch()
+        if private:
+            if preview_cached_file(marker):
+                if now-marker.stat().st_mtime<60:return
+                marker.touch()
+            else:
+                with open_preview_temp(marker):pass
+        else:
+            if marker.exists() and now-marker.stat().st_mtime<60:return
+            marker.touch()
         entries=[]
         for entry in directory.iterdir():
             if entry.name.endswith('.part') and not entry.is_symlink():
@@ -803,7 +896,7 @@ def prune_cache(directory, pattern, budget, keep):
                 with suppress(OSError):
                     entry.unlink()
                     total-=size
-    except OSError:
+    except (OSError,Failure):
         pass
 
 def mark_used(path):
@@ -827,9 +920,9 @@ def render_image(source, cache):
     is_png=signature==b'\x89PNG\r\n\x1a\n'
     if not is_png and not signature.startswith(b'\xff\xd8\xff'):raise Failure('image','Expected a PNG or JPEG image.')
     identity=hashlib.sha256((str(source)+str(stamp)).encode()).hexdigest()
-    cache.mkdir(parents=True,exist_ok=True)
+    prepare_preview_directory(cache)
     target=cache/(identity+'.png')
-    if not target.exists():
+    if not preview_cached_file(target):
         # WIC runs on the Windows desktop. Never give it a URL or an executable document.
         script=r'''
 $ErrorActionPreference='Stop'
@@ -873,7 +966,7 @@ try {
         temp=target.with_name(target.name+'.'+uuid.uuid4().hex+'.part')
         try:
             if sys.platform=='darwin':
-                with temp.open('xb') as output:
+                with open_preview_temp(temp) as output:
                     macos_image_png(source,output)
             else:
                 shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -884,7 +977,7 @@ try {
             os.replace(temp,target)
         finally:temp.unlink(missing_ok=True)
     mark_used(target)
-    prune_cache(cache,r'[a-f0-9]{64}\.png',PAGE_CACHE_BYTES,target)
+    prune_cache(cache,r'[a-f0-9]{64}\.png',PAGE_CACHE_BYTES,target,private=sys.platform=='darwin')
     with target.open('rb') as stream:
         width,height=struct.unpack('>II',stream.read(24)[16:24])
     return dict(image=str(target),width=width,height=height)
@@ -903,7 +996,7 @@ def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, incl
     width=max(300,min(sandbox.MAX_EDGE,int(width)))
     budget=MAX_BATCH_CHARS
     value={'pdf':str(path),'rendered':[]}
-    cache.mkdir(parents=True,exist_ok=True)
+    prepare_preview_directory(cache)
     try:
         worker=sandbox.runtime(vendor)
         with sandbox.launch(worker,path) as (requests,replies):
@@ -923,12 +1016,12 @@ def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, incl
                 w=max(1,min(width,math.ceil(pw*scale)))
                 h=max(1,min(sandbox.MAX_EDGE,math.ceil(ph*scale)))
                 result=cache/f'{identity}-{page_index}-{w}x{h}.png'
-                pixels=not result.exists()
+                pixels=not preview_cached_file(result)
                 requests.write(struct.pack('<ii??',w,h,pixels,bool(wanted)))
                 if pixels:
                     temp=result.with_name(result.name+'.'+uuid.uuid4().hex+'.part')
                     try:
-                        with temp.open('xb') as stream:write_pdf_png(replies,w,h,stream)
+                        with open_preview_temp(temp) as stream:write_pdf_png(replies,w,h,stream)
                         os.replace(temp,result)
                     finally:temp.unlink(missing_ok=True)
                 chars=sandbox.characters(replies) if wanted else []
@@ -942,7 +1035,7 @@ def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, incl
     except (OSError,subprocess.SubprocessError) as error:
         platform_name='macOS' if sys.platform=='darwin' else 'Windows'
         raise Failure('renderer',f'{platform_name} PDF sandbox unavailable. Check the personal-files helper.') from error
-    prune_cache(cache,r'[a-f0-9]{64}-\d+-(?:\d+|\d+x\d+)\.png',PAGE_CACHE_BYTES,result)
+    prune_cache(cache,r'[a-f0-9]{64}-\d+-(?:\d+|\d+x\d+)\.png',PAGE_CACHE_BYTES,result,private=sys.platform=='darwin')
     return value
 
 def render_pdf(path, page_index, width, cache, include_sizes=False, include_chars=True):
@@ -1031,10 +1124,16 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--hc',required=True);parser.add_argument('--home',required=True);parser.add_argument('--request',required=True)
     args=parser.parse_args();q=json.loads(args.request)
-    root=Path(args.home)/'data'/'personal-files'
-    root.mkdir(parents=True,exist_ok=True)
+    home=Path(args.home)
+    root=home/'data'/'personal-files'
     job=q.get('job','')
     if not re.fullmatch('[a-f0-9]{32}',job):raise Failure('job','Invalid file job')
+    action=q['action']
+    mac_preview=sys.platform=='darwin' and action in ('preview','image','render')
+    if mac_preview:
+        prepare_profile_preview_cache(home,root)
+    else:
+        root.mkdir(parents=True,exist_ok=True)
     jobs=root/'jobs'
     progress_path=jobs/(job+'.json')
     progress_temp=progress_path.with_suffix('.tmp')
@@ -1048,7 +1147,6 @@ def main():
             progress_temp.write_text(json.dumps(snapshot),encoding='utf8')
             os.replace(progress_temp,progress_path)
     client=RemoteClient(q.get('on'),args.hc)
-    action=q['action']
     control=Control(cancel_file,SLICE_SECONDS)
     resume=q.get('resume')
     if isinstance(resume,str):resume=json.loads(resume)
@@ -1076,9 +1174,15 @@ def main():
             if q.get('on'):result=upload(client,q['source'],q['directory'],**options)
             else:result=local_upload(q['source'],q['directory'],**options)
         elif action in ('new-file','new-folder'):result=client.request(action,path=q['directory'],name=q['name'])
-        elif action in ('copy','move'):result=client.request(action,path=q['source'],directory=q['directory'])
-        elif action=='rename':result=client.request(action,path=q['source'],name=q['name'])
-        elif action=='delete':result=client.request(action,path=q['source'],confirmed=q.get('confirmed'))
+        elif action in ('copy','move','rename','delete'):
+            fields={'path':q['source']}
+            if q.get('is_directory') is True:
+                fields.update(is_directory=True,source_root=q['source_root'])
+                if 'destination_root' in q:fields['destination_root']=q['destination_root']
+            if action in ('copy','move'):fields['directory']=q['directory']
+            if action=='rename':fields['name']=q['name']
+            if action=='delete':fields['confirmed']=q.get('confirmed')
+            result=client.request(action,**fields)
         elif action=='download-zip':
             sweep_jobs(jobs)
             result=download_zip(client,q['source'],progress,control,resume,q.get('overwrite') is True,q.get('keep_both') is True)
@@ -1112,14 +1216,17 @@ def main():
                     raise Failure('size',f'Remote preview limit is {limit//1024**2} MiB. Download the file to open it locally.')
                 identity=hashlib.sha256(json.dumps([q['on'],q['source'],info['revision']]).encode()).hexdigest()
                 local=root/'image-sources'/(identity+'.img') if action=='image' else root/'pdf'/(identity+'.pdf')
-                if not local.exists():
+                if mac_preview:prepare_preview_directory(local.parent)
+                if not preview_cached_file(local):
                     try:
                         # Verified against the host's hash before it takes its cache name.
                         download(client,q['source'],str(local.parent),progress=progress,filename=local.name,info=info,private=True)
                     except Failure as error:
                         if error.code!='exists':raise
+                    if mac_preview and not preview_cached_file(local):
+                        raise Failure('cache_miss','Remote preview cache expired.')
                 mark_used(local)
-                prune_cache(local.parent,r'[a-f0-9]{64}\.(?:pdf|img)',PDF_CACHE_BYTES,local)
+                prune_cache(local.parent,r'[a-f0-9]{64}\.(?:pdf|img)',PDF_CACHE_BYTES,local,private=mac_preview)
                 revision=info['revision']
             else:
                 local=Path(q['source'])
@@ -1132,10 +1239,20 @@ def main():
             if not q.get('on') and revision!=file_revision(local):raise Failure('changed','File changed while opening')
             result['revision']=[str(number) for number in revision]
         elif action=='render':
-            local=Path(q['source']).resolve()
-            allowed=(root/'pdf').resolve()
-            if not local.is_relative_to(allowed):raise Failure('pdf','Invalid PDF cache path')
-            if not local.is_file():raise Failure('cache_miss','Remote preview cache expired.')
+            if mac_preview:
+                pdf_directory=root/'pdf'
+                requested=Path(q['source'])
+                if (requested.parent.resolve()!=root.resolve()/'pdf'
+                        or not re.fullmatch(r'[a-f0-9]{64}\.pdf',requested.name)):
+                    raise Failure('pdf','Invalid PDF cache path')
+                prepare_preview_directory(pdf_directory)
+                local=pdf_directory/requested.name
+                if not preview_cached_file(local):raise Failure('cache_miss','Remote preview cache expired.')
+            else:
+                local=Path(q['source']).resolve()
+                allowed=(root/'pdf').resolve()
+                if not local.is_relative_to(allowed):raise Failure('pdf','Invalid PDF cache path')
+                if not local.is_file():raise Failure('cache_miss','Remote preview cache expired.')
             mark_used(local)
             result=render_request(q,local,root/'pages',args.home)
         elif action=='folder':
@@ -1148,7 +1265,7 @@ def main():
         if result.get('resume') is not None:
             result['resume']=json.dumps(result['resume'],separators=(',',':'))
     except Failure as error:
-        if error.code == 'cancelled' and resume:
+        if error.code == 'cancelled' and resume and not (action=='download-zip' and sys.platform=='darwin'):
             discard(client,resume)
         raise
     finally:

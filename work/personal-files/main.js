@@ -3,6 +3,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, Editor, EditorState, Input, InputState, Progress, ProgressTrack, ProgressIndicator } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, checking, appHome, openOverlay, closeOverlay, shared, setShared, run, layout, notify } from "herdr";
 import { bridge, jobId, uploadRequests } from "./actions.js";
+import { gitProgram } from "./git-program.js";
 import { DocumentView } from "./document-view.js";
 import { dropSide } from "./document-flow.js";
 import { fileDocument, openDocument, movement, startDocumentDrag, splitDocument, liftPane } from "./document-drag.js";
@@ -30,15 +31,19 @@ const CHANGE_DIALOG_HEIGHT = 210, JOB_DIALOG_HEIGHT = 300;
 const TRANSFER_ACTIONS = new Set(["upload","download","download-zip"]);
 const CLIPBOARD = "personal-files.clipboard";
 const TRUSTED = "personal-files.trusted-repositories";
+const CUT = {id:"cut", label:"Cut", feature:"transfer", key:"ctrl-x", hint:"Ctrl+X"};
+const RENAME = {id:"rename", label:"Rename…", feature:"transfer", key:"f2", hint:"F2"};
+const DELETE = {id:"delete", label:"Delete Permanently…", feature:"transfer", key:"delete", hint:"Del"};
+const FOLDER_EDITS = [CUT, RENAME, DELETE];
 const FILE_ACTIONS = [
   {id:"open-side", label:"Open to the Side", feature:"pdf", key:"ctrl-enter", hint:"Ctrl+Enter"},
-  {id:"cut", label:"Cut", feature:"transfer", key:"ctrl-x", hint:"Ctrl+X"},
+  CUT,
   {id:"copy", label:"Copy", feature:"transfer", key:"ctrl-c", hint:"Ctrl+C"},
   {id:"download", label:"Download…", feature:"transfer"},
   {id:"copy-path", label:"Copy Path", feature:"transfer", key:"alt-shift-c", hint:"Shift+Alt+C"},
   {id:"copy-relative", label:"Copy Relative Path", feature:"transfer", key:"ctrl-k ctrl-shift-c", hint:"Ctrl+K, Ctrl+Shift+C"},
-  {id:"rename", label:"Rename…", feature:"transfer", key:"f2", hint:"F2"},
-  {id:"delete", label:"Delete Permanently…", feature:"transfer", key:"delete", hint:"Del"},
+  RENAME,
+  DELETE,
   {id:"view-file", label:"Open in tab", feature:"pdf"},
   {id:"view-split-left", label:"Open left", feature:"pdf"},
   {id:"download-open", label:"Download & Open", feature:"transfer"},
@@ -48,15 +53,18 @@ const OPEN_DOWNLOADS = {id:"open-downloads", label:"Open Downloads folder", feat
 const FOLDER_ACTIONS = [
   {id:"new-file", label:"New File…", feature:"transfer"},
   {id:"new-folder", label:"New Folder…", feature:"transfer"},
+  CUT,
   PASTE,
+  RENAME,
+  DELETE,
   {id:"download-zip", label:"Download as ZIP…", feature:"transfer"},
   OPEN_DOWNLOADS,
 ];
 const CHANGE_DIALOGS = {
-  "new-file": {title:"New file", button:"Create", directory:true},
-  "new-folder": {title:"New folder", button:"Create", directory:true},
-  rename: {title:"Rename file", button:"Rename", directory:false},
-  delete: {title:"Permanently delete this file?", button:"Delete permanently", directory:false},
+  "new-file": {title:"New file", button:"Create", create:true},
+  "new-folder": {title:"New folder", button:"Create", create:true},
+  rename: {button:"Rename"},
+  delete: {button:"Delete permanently"},
 };
 
 function transferBytes(bytes) {
@@ -66,12 +74,29 @@ function transferBytes(bytes) {
   return (bytes/1024 ** 3).toFixed(1) + " GiB";
 }
 
-function menuTarget(root, on, relative, dir, name) {
-  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(root) ||
-    (!on && root.startsWith("//") && window()?.platform === "windows");
+function windowsPath(path, on) {
+  return /^[A-Za-z]:[\\/]|^\\\\/.test(path) ||
+    (!on && path.startsWith("//") && window()?.platform === "windows");
+}
+
+function pathKey(path, on) {
+  const normalized = windowsPath(path,on) ? path.replace(/\\/g,"/").toLowerCase() : path;
+  return normalized.replace(/\/+$/, "");
+}
+
+function withinPath(path, folder) {
+  return path === folder || path.startsWith(folder + "/");
+}
+
+function canEditFolder(target) {
+  return Boolean(target.path) && !target.link;
+}
+
+function menuTarget(root, on, relative, dir, name, link = false) {
+  const windows = windowsPath(root,on);
   const path = windows ? relative.replace(/\//g,"\\") : relative;
   const base = windows ? root.replace(/\//g,"\\").replace(/\\+$/, "") : root.replace(/\/+$/, "");
-  return {root, on, path:relative, relative:path, source:relative ? base + (windows ? "\\" : "/") + path : root, dir, name};
+  return {root, on, path:relative, relative:path, source:relative ? base + (windows ? "\\" : "/") + path : root, dir, name, link};
 }
 
 function findNode(node,id) {
@@ -99,7 +124,8 @@ $rows=@(foreach ($path in $paths) {
   try {
     if (![IO.Directory]::Exists($path)) { @{missing=$true}; continue }
     $entries=@(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object {
-      @{name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))}
+      $link=[bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+      @{name=$_.Name; link=$link; dir=($_.PSIsContainer -and (-not $link -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))}
     })
     @{entries=$entries}
   } catch { @{error=$_.Exception.Message} }
@@ -267,8 +293,8 @@ function changedFolders(paths, root, expanded) {
 
 // A repository's config can name programs that `git status` would run. Listing a folder must not run what the
 // folder supplies, so its marks are skipped. Config from the account and the system is the person's own.
-async function repositoryRunsPrograms(cwd, on) {
-  const ask = flags => exec("git", ["config", ...flags, "-z", "--get-regexp", GIT_COMMAND_KEYS], { cwd, on });
+async function repositoryRunsPrograms(git, cwd, on) {
+  const ask = flags => exec(git, ["config", ...flags, "-z", "--get-regexp", GIT_COMMAND_KEYS], { cwd, on });
   try {
     const scoped = await ask(["--show-scope"]);
     if (scoped.code === 0) {
@@ -312,7 +338,7 @@ export default class Files extends DocumentView {
         this.nameInput.on("submit", (_e,task)=>this.submitChange(task));
         this.nameInput.focus();
         if (name) {
-          const dot = name.lastIndexOf(".");
+          const dot = props().target.dir ? -1 : name.lastIndexOf(".");
           this.nameInput.set_selected_range({start:0,end:dot > 0 ? dot : name.length});
         }
       }
@@ -519,14 +545,18 @@ export default class Files extends DocumentView {
       .child(slot("left",left)).child(slot("right",(left+right)/2));
   }
 
-  menuActions(dir) {
-    return (dir ? FOLDER_ACTIONS : [...FILE_ACTIONS,OPEN_DOWNLOADS]).filter(a=>this[a.feature]);
+  menuActions(target) {
+    const actions = target.dir ? FOLDER_ACTIONS : [...FILE_ACTIONS, OPEN_DOWNLOADS];
+    if (target.dir && !canEditFolder(target)) {
+      return actions.filter(action=>this[action.feature] && !FOLDER_EDITS.includes(action));
+    }
+    return actions.filter(action=>this[action.feature]);
   }
 
-  menuHeight(dir) {
-    const rows = this.menuActions(dir).length;
+  menuHeight(target) {
+    const rows = this.menuActions(target).length;
     // Folder popups also fit the upload hint below the native action rows.
-    return dir ? 84 + 34 * rows : 42 + 30 * rows;
+    return target.dir ? 84 + 34 * rows : 42 + 30 * rows;
   }
 
   keyContext() {
@@ -546,7 +576,7 @@ export default class Files extends DocumentView {
         const popup = this.mode === "menu";
         const active = popup ? target : this.selected || target;
         cx.stop_propagation();
-        if ((popup || this.current(this.context)) && this.menuActions(active.dir).includes(item)) {
+        if (popup || this.current(this.context)) {
           this.menuAction(item.id,active,cx);
         }
       });
@@ -559,17 +589,24 @@ export default class Files extends DocumentView {
     this.selected = target;
     this.openPane = focused()?.pane ?? this.openPane;
     this.treeFocus.focus();
-    openOverlay({mod:"personal-files",kind:"popup",width:310,height:this.menuHeight(target.dir),
+    openOverlay({mod:"personal-files",kind:"popup",width:310,height:this.menuHeight(target),
       props:{mode:"menu",target,transfer:this.transfer,pdf:this.pdf,openPane:this.openPane}});
   }
 
   pasteSource(target) {
     const clip = shared(CLIPBOARD);
-    return target.dir && clip?.source && clip.on === target.on &&
-      (clip.action === "copy" || clip.action === "move") ? clip : null;
+    if (!target.dir || !clip?.source || clip.on !== target.on ||
+      (clip.action !== "copy" && clip.action !== "move")) return null;
+    if (clip.is_directory) {
+      const source = pathKey(clip.source,clip.on), destination = pathKey(target.source,target.on);
+      if (clip.action !== "move" || target.link || withinPath(destination,source) ||
+        destination === source.slice(0,source.lastIndexOf("/"))) return null;
+    }
+    return clip;
   }
 
   menuAction(id, target, cx) {
+    if (!this.menuActions(target).some(action=>action.id === id)) return;
     const clip = id === "paste" ? this.pasteSource(target) : null;
     if (id === "paste" && !clip) return;
     const overlay = this.mode === "menu" && props()?.overlay;
@@ -585,11 +622,13 @@ export default class Files extends DocumentView {
         break;
       case "cut":
       case "copy":
-        setShared(CLIPBOARD,{action:id === "cut" ? "move" : "copy",source,on,id:jobId()});
+        setShared(CLIPBOARD,{action:id === "cut" ? "move" : "copy",source,on,id:jobId(),
+          ...(target.dir ? {is_directory:true, source_root:target.root} : {})});
         break;
       case "paste":
         this.job([{action:clip.action,source:clip.source,on,directory:target.source,
-          cutId:clip.action === "move" ? clip.id : null,job:jobId()}]);
+          cutId:clip.action === "move" ? clip.id : null,job:jobId(),
+          ...(clip.is_directory ? {is_directory:true, source_root:clip.source_root, destination_root:target.root} : {})}]);
         break;
       case "copy-path":
       case "copy-relative":
@@ -618,11 +657,18 @@ export default class Files extends DocumentView {
 
   submitChange(cx) {
     const {target,overlay} = props();
-    const creating = CHANGE_DIALOGS[this.mode].directory;
-    if (!this.transfer || this.busy || target.dir !== creating) return;
+    const creating = CHANGE_DIALOGS[this.mode].create;
+    if (!this.transfer || this.busy || (creating && !target.dir) ||
+      (!creating && target.dir && !canEditFolder(target))) return;
     const request = {action:this.mode,on:target.on,job:jobId()};
     if (creating) request.directory = target.source;
-    else request.source = target.source;
+    else {
+      request.source = target.source;
+      if (target.dir) {
+        request.is_directory = true;
+        request.source_root = target.root;
+      }
+    }
     if (this.nameInput) {
       request.name = this.nameInput.value();
       if (!request.name || request.name === "." || request.name === ".." || /[\/\0]/.test(request.name)) {
@@ -641,7 +687,7 @@ export default class Files extends DocumentView {
         if (!result.ok) throw new Error(result.error);
         setShared("personal-files.changed",creating
           ? {id:request.job,on:target.on,root:target.root,expand:target.path}
-          : {id:request.job,on:target.on,source:target.source});
+          : {id:request.job,on:target.on,source:target.source,isDirectory:target.dir});
         closeOverlay(overlay);
       } catch (error) {
         this.error = String(error.message || error);
@@ -675,18 +721,23 @@ export default class Files extends DocumentView {
 
   renderChange() {
     const t = theme(), {target,overlay} = props(), change = CHANGE_DIALOGS[this.mode];
-    const deleting = this.mode === "delete";
+    const deleting = this.mode === "delete", item = target.dir ? "folder" : "file";
+    const title = change.title ?? (deleting ? `Permanently delete this ${item}?` : `Rename ${item}`);
+    const bin = windowsPath(target.source,target.on) || (!target.on && window()?.platform === "windows")
+      ? "Recycle Bin" : !target.on && window()?.platform === "macos" ? "Trash" : null;
+    const warning = target.dir ? "This deletes the folder and everything in it." : "This deletes the file.";
     const body = v_flex()
       .child(div().flex_none().truncate().tooltip(target.source).child((target.on ? target.on + " · " : "") + target.source))
       .when(!deleting, el=>el.child(Input.new(this.nameInput).flex_none().h(34).px(9).items_center().rounded(5).border_1()
         .border_color(t.accent).bg(t.background).text_color(t.foreground)))
-      .when(deleting, el=>el.child(div().flex_none().text_color(t.muted).child("This file cannot be recovered from the Recycle Bin.")))
+      .when(deleting, el=>el.child(div().flex_none().text_color(t.muted)
+        .child(bin ? `${warning} Recovery from the ${bin} is unavailable.` : warning)))
       .when(Boolean(this.error), el=>el.child(div().flex_none().text_color(t.blocked).child(this.error)));
     const actions = h_flex()
       .child(this.dialogButton("cancel-change","Cancel",()=>closeOverlay(overlay)))
       .child(this.dialogButton("confirm-" + this.mode, change.button,
         cx=>this.submitChange(cx), deleting ? "danger" : "primary"));
-    return this.renderDialog(CHANGE_DIALOG_HEIGHT, change.title, body, actions);
+    return this.renderDialog(CHANGE_DIALOG_HEIGHT, title, body, actions);
   }
 
   async pollProgress(cx) {
@@ -781,7 +832,7 @@ export default class Files extends DocumentView {
           this.progress = null;
           if (cutId && shared(CLIPBOARD)?.id === cutId) setShared(CLIPBOARD,null);
           setShared("personal-files.changed", request.action === "move"
-            ? {id:request.job,source:request.source,on:request.on} : jobId());
+            ? {id:request.job,source:request.source,on:request.on,isDirectory:request.is_directory} : jobId());
           if (this.cancelling && this.index < this.queue.length) {
             stopQueue();
             return;
@@ -813,9 +864,9 @@ export default class Files extends DocumentView {
   renderMenu() {
     const t=theme(), target=props().target;
     // Native popups measure their contents before assigning a height to the scroll area.
-    const menu = v_flex().w_full().h(this.menuHeight(target.dir)).min_h(0).overflow_y_scrollbar().p(6).gap(2).bg(t.popover).text_size(13).text_color(t.foreground)
+    const menu = v_flex().w_full().h(this.menuHeight(target)).min_h(0).overflow_y_scrollbar().p(6).gap(2).bg(t.popover).text_size(13).text_color(t.foreground)
       .child(div().px(9).py(5).truncate().text_color(t.dim).child(target.name))
-      .children(this.menuActions(target.dir).map(item=>{
+      .children(this.menuActions(target).map(item=>{
         const label = h_flex().items_center().justify_between().gap(8).child(item.label)
           .when(Boolean(item.hint),el=>el.child(div().text_size(11).text_color(t.dim).child(window()?.platform === "macos" ? item.hint.replace(/Ctrl\+/g, "⌘").replace("Alt+", "⌥") : item.hint)));
         return this.button(item.id,label,cx=>this.menuAction(item.id,target,cx),item.id === "paste" && !this.pasteSource(target));
@@ -826,7 +877,8 @@ export default class Files extends DocumentView {
 
   renderJob() {
     const t=theme(), current=this.queue?.[this.index], done=this.index>=this.queue.length;
-    const title=current?.action==="upload"?"Upload to "+(current.on||"this computer"):
+    const title = current?.action === "move" && current.is_directory ? "Move folder" :
+      current?.action==="upload"?"Upload to "+(current.on||"this computer"):
       ({copy:"Copy file",move:"Move file",folder:"Open Downloads folder","download-zip":"Download folder as ZIP"})[current?.action] || "Download";
     const cancelled = done && this.result?.cancelled;
     const stoppable = this.busy && TRANSFER_ACTIONS.has(current?.action);
@@ -996,16 +1048,17 @@ export default class Files extends DocumentView {
           }
         }
         if (this.selected?.path && this.entryAt(this.selected.path)?.dir !== this.selected.dir) this.selected = null;
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
+        const git = await gitProgram(on);
+        const top = git ? await exec(git, ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null) : null;
         const marks = {};
         let gitNote = null;
         if (top?.code === 0) {
           const repository = `${on ?? ""}\n${top.stdout.trim()}`;
-          if (!(shared(TRUSTED) || []).includes(repository) && await repositoryRunsPrograms(cwd, on)) gitNote = repository;
+          if (!(shared(TRUSTED) || []).includes(repository) && await repositoryRunsPrograms(git, cwd, on)) gitNote = repository;
           else {
             // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
             // A submodule is compared by its commit only, so no status runs inside it under its own config.
-            const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty"], { cwd, on }).catch(() => null);
+            const status = await exec(git, ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty"], { cwd, on }).catch(() => null);
             if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
               const xy = entry.slice(0, 2);
               marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
@@ -1083,13 +1136,13 @@ export default class Files extends DocumentView {
     else this.show(target.path,cx);
   }
 
-  rows(prefix, depth, out, t) {
+  rows(prefix, depth, out, t, linked = false) {
     const root=this.root,on=this.on;
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
-      const target = menuTarget(root,on,path,entry.dir,entry.name);
+      const target = menuTarget(root,on,path,entry.dir,entry.name,linked || entry.link);
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(this.dropFolder === path ? t.selected : t.hover))
         .when(this.selected?.source === target.source && this.selected?.on === on,el=>el.bg(t.selected))
         .on_click((event, cx) => {
@@ -1114,7 +1167,7 @@ export default class Files extends DocumentView {
         .when(Boolean(entry.link), el => el.tooltip("Symbolic link"))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
-      if (entry.dir && open) this.rows(path, depth + 1, out, t);
+      if (entry.dir && open) this.rows(path, depth + 1, out, t, target.link);
     }
     return out;
   }
@@ -1128,12 +1181,16 @@ export default class Files extends DocumentView {
     if(this.mode==="lift") return this.renderLift();
     const changed=shared("personal-files.changed");
     const changeId = changed?.id ?? changed;
-    if (!checking() && (key() !== this.context?.key || changeId !== this.changed)) {
-      if (changeId !== this.changed && changed?.source && changed.on === this.on) {
-        if (this.selected?.source === changed.source) this.selected = null;
-        if (this.file && menuTarget(this.root,this.on,this.file,false,"").source === changed.source) this.show(null);
+    const newContext = !checking() && key() !== this.context?.key;
+    const newChange = changeId !== this.changed;
+    if (!checking() && (newContext || newChange)) {
+      if (newChange && changed?.source && changed.on === this.on) {
+        const source = pathKey(changed.source,this.on);
+        const affected = path => path && (changed.isDirectory
+          ? withinPath(pathKey(path,this.on),source) : path === changed.source);
+        if (affected(this.selected?.source)) this.selected = null;
+        if (this.file && affected(menuTarget(this.root,this.on,this.file,false,"").source)) this.show(null);
       }
-      const newChange = changeId !== this.changed;
       if (newChange && changed?.expand && changed.root === this.root && changed.on === this.on && this.current(this.context)) {
         let path = "";
         for (const name of changed.expand.split("/")) {
@@ -1141,7 +1198,8 @@ export default class Files extends DocumentView {
           this.folders.add(path);
         }
       }
-      this.changed=changeId; this.refresh(cx,newChange);
+      this.changed=changeId;
+      if (newContext || !changed?.isDirectory || changed.on === this.on) this.refresh(cx,newChange);
     } else if (!checking() && this.stale && !this.loading && this.shown()) this.refresh(cx);
     const t = theme();
     this.openPane = focused()?.pane ?? this.openPane;

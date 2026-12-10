@@ -297,6 +297,43 @@ class Reinstall(unittest.TestCase):
             self.install(None)
             self.assertEqual(kit.read_json(layout_path), layout)
 
+    def test_197_upgrade_preserves_user_layout_and_only_migrates_old_usage_defaults(self):
+        self.install(('usage', 'transfer'))
+        path = self.profile/'layouts/herdr-mod-kit.json'
+        original = kit.read_json(path)
+        state = kit.read_json(self.state_file)
+        state['usage_machine'] = 'my-machine'
+        for previous in ('1.9.4', '1.9.5', '1.9.6'):
+            with self.subTest(previous=previous):
+                layout = copy.deepcopy(original)
+                blocks = {node['id']: node for node in kit.nodes(layout)}
+                blocks['sidebar']['size'] = {'px': 321}
+                blocks['spaces']['content']['mod'] = 'my-spaces'
+                label = blocks[kit.VERSION_MOD]['content']['props']
+                label['version'] = previous
+                status = blocks['herdr-kit-status']
+                usage = blocks[kit.MODS['usage']]
+                status['size'], usage['size'], usage['min'] = {'px': 28}, {'px': 600}, 590
+                kit.write_json(path, layout)
+                before = path.read_bytes()
+                kit.write_json(self.state_file, {**state, 'version': previous})
+
+                with patch.object(kit, 'VERSION', '1.9.7'):
+                    self.install(None)
+                    label['version'] = '1.9.7'
+                    if previous in ('1.9.4', '1.9.5'):
+                        status['size'], usage['size'], usage['min'] = {'px': 30}, {'weight': 6}, 80
+                    self.assertEqual(kit.read_json(path), layout)
+                    result = kit.read_json(self.state_file)
+                    self.assertEqual(result['features'], state['features'])
+                    self.assertEqual(result['usage_machine'], 'my-machine')
+                    self.assertTrue(result['layout_customized'])
+                    backup = self.state_file.parent/'backups'/result['backup']/'layouts'/path.name
+                    self.assertEqual(backup.read_bytes(), before)
+                    upgraded = path.read_bytes()
+                    self.install(None)
+                    self.assertEqual(path.read_bytes(), upgraded)
+
     def test_copy_stock_machine_folding_only_to_new_spaces_stores(self):
         stock = self.profile/'data/spaces'
         usual = stock/'store.json'

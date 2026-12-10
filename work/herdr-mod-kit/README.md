@@ -1,6 +1,6 @@
-# Herdr Mod Kit · Windows x64 v1.9.6
+# Herdr Mod Kit · Windows x64 v1.9.7
 
-Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.6입니다.
+Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.7입니다.
 
 ## Usage 표시 설정
 
@@ -12,11 +12,11 @@ Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전�
 
 ## 기존 설치 업데이트
 
-Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v1.9.6 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
+Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v1.9.7 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
 
-Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v1.9.6 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
+Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v1.9.7 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
 
-기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.6 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
+기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.7 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
 
 ## 새 Windows PC에 설치하기
 
@@ -30,7 +30,7 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 
 `py`가 없는 PC에서는 `python`을 사용합니다. Windows에 Codex·Claude Code를 직접 로그인해 사용하는 경우 `--usage-machine local`을 지정할 수 있습니다. 원격 조회는 해당 머신의 `python3` 및 두 CLI의 구독 로그인 파일이 필요합니다. Fable은 계정에서 별도 한도를 제공하는 경우에 표시됩니다. 로그인 파일이나 원격 연결 정보는 ZIP에 들어 있지 않습니다.
 
-업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.6`가 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
+업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.7`가 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
 
 ## 기능
 
@@ -41,6 +41,8 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 Files 제목 아래 왼쪽 아이콘은 차례로 새 파일, 새 폴더, 새로고침입니다. 오른쪽에는 선택한 항목 이름이 보입니다. 새 항목은 선택한 폴더 안에 생성되며, 파일을 선택하면 같은 폴더에 생성됩니다.
 
 Files에서 폴더나 목록 빈 곳을 우클릭하면 **New File…**과 **New Folder…**로 그 위치에 파일과 폴더를 만듭니다. **Download as ZIP…**을 누르면 선택한 폴더를 ZIP으로 묶어 Windows에서 고른 위치에 저장합니다.
+
+폴더 우클릭 메뉴에서 **Rename…**으로 이름을 바꾸거나 **Cut**을 선택한 뒤 같은 머신의 대상 폴더에서 **Paste**로 옮길 수 있습니다. **Delete Permanently…**를 확인하면 하위 항목도 함께 삭제됩니다.
 
 Files에서 파일을 한 번 클릭하면 선택하고, 더블클릭이나 `Enter`를 누르면 마지막으로 사용한 문서 창에서 엽니다. 같은 작업 공간에서 이미 열린 파일은 기존 탭으로 이동합니다. 상단 **Layout**에서 좌우·상하로 분할하면 각 문서 창에 파일 탭 줄이 생깁니다. 터미널만 있는 창에서는 첫 파일을 터미널 옆에 엽니다. **Refresh** 또는 목록의 `F5`로 펼친 폴더까지 새로 읽습니다. 선택한 파일에서 `Del`을 누르면 삭제 확인창이 열립니다.
 
@@ -108,6 +110,6 @@ py -3 -X utf8 .\kit.py install --features usage,transfer --activate
 
 ## macOS
 
-이번 ZIP의 설치 및 PDF 엔진은 Windows x64용입니다. macOS 배포는 실제 Mac에서 앱 실행 경로, PDFium의 macOS 바이너리, 드롭·다운로드 후 열기, PDF 마우스 선택을 확인한 뒤 진행합니다.
+이 ZIP은 Windows x64용입니다. 저장소의 macOS 개발본은 Apple Silicon과 PDFKit을 사용합니다. 개발 절차와 검증 상태는 저장소의 README.md와 HANDOFF.md에서 확인하세요.
 
 Herdr Files 원본 코드는 Apache 2.0 조건에 따릅니다. 원문은 `licenses/`에 있습니다. PDFium 관련 라이선스는 `mods/herdr-kit-pdf/vendor/pypdfium2-5.15.2.dist-info/licenses/`에 있습니다.

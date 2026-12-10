@@ -49,7 +49,8 @@ const context = {
   appHome: () => 'C:/app', writeTextFile: async (...args) => { written.push(args); }, layout: () => layoutValue,
   openOverlay: q => overlays.push(q), closeOverlay: id => closed.push(id),
   uploadRequests: (paths,directory,on) => paths.map(source => ({action:'upload',source,directory,on})),
-  InputState: {new: ({value}) => ({value:() => value, set_value(next) { value = next; }, on() {}, focus() {}, set_selected_range() {}})},
+  InputState: {new: ({value}) => ({value:() => value, set_value(next) { value = next; }, on() {}, focus() {},
+    set_selected_range(range) { this.selection = range; }})},
   Button: {new: id => element().id(id)}, Input: {new:element}, EditorState:{}, Editor:{}, notify() {},
   Progress: {new: id => element().id(id)}, ProgressTrack: {new:element}, ProgressIndicator: {new:element},
   spaces:() => [], panes:() => [], focused:() => focusedPane, window:() => ({platform:'windows',active:windowActive}),
@@ -68,9 +69,15 @@ const context = {
   }
 };
 const staged = process.argv[2];
+const gitModule = staged && [
+  path.resolve(path.dirname(staged),'git-program.js'),
+  path.resolve(path.dirname(staged),'../../common/git-program.js'),
+].find(candidate=>fs.existsSync(candidate));
+const gitSource = fs.readFileSync(gitModule || new URL('./git-program.js',import.meta.url),'utf8')
+  .replace(/^import .*;\r?\n/gm,'').replace(/^export /gm,'');
 const source = fs.readFileSync(staged || new URL('./main.js',import.meta.url),'utf8')
   .replace(/^import .*;\r?\n/gm,'').replace('export default class Files','globalThis.Files = class Files');
-vm.runInNewContext(source,context);
+vm.runInNewContext(gitSource + '\n' + source,context);
 function view(p = {}) {
   propsValue = p;
   const instance = new context.Files();
@@ -252,8 +259,84 @@ dialog = openDialog(); click('confirm-delete'); click('confirm-delete'); await f
 assert.equal(jobs.length,beforeDelete+1);
 assert.equal(jobs.at(-1).source,'/project/a.pdf');
 assert.equal(jobs.at(-1).confirmed,true);
-popup = menuAt(files,'file-folder');
-assert.ok(!ids.has('delete') && !ids.has('rename') && !ids.has('cut'));
+assert.equal(jobs.at(-1).is_directory,undefined,'File deletion keeps the original helper request');
+
+const folderHost = panel('C:/project','lab');
+folderHost.file.entries.get('').push({name:'folder.v1',dir:true},{name:'junction',dir:true,link:true});
+folderHost.file.entries.get('folder').push({name:'nested',dir:true});
+folderHost.file.folders.add('junction');
+folderHost.file.entries.set('junction',[{name:'outside',dir:true}]);
+popup = menuAt(folderHost,'file-folder.v1');
+assert.ok(ids.has('rename') && ids.has('delete') && ids.has('cut'),'Selected folders offer edit actions');
+click('rename');
+dialog = openDialog();
+assert.equal(dialog.instance.nameInput.selection.end,'folder.v1'.length,'The entire folder name is selected');
+assert.equal(dialog.instance.nameInput.value(),'folder.v1');
+dialog.instance.nameInput.set_value('자료.v2');
+bridgeResult = {ok:false,code:'exists',error:'The destination exists.'};
+click('confirm-rename'); await finish();
+assert.equal(dialog.instance.error,bridgeResult.error,'A naming collision keeps the dialog open');
+assert.equal(dialog.instance.nameInput.value(),'자료.v2');
+assert.deepEqual(jobs.at(-1),{
+  action:'rename', source:'C:\\project\\folder.v1', on:'lab', job:jobs.at(-1).job, name:'자료.v2',
+  is_directory:true, source_root:'C:/project'
+});
+bridgeResult = {ok:true,path:'C:\\project\\자료.v2'};
+click('confirm-rename'); await finish();
+assert.equal(closed.at(-1),'dialog');
+
+popup = menuAt(folderHost,'file-folder'); click('delete');
+dialog = openDialog();
+const deletion = dialogText(render(dialog.instance,dialog.p));
+assert.match(deletion,/folder and everything in it/);
+assert.match(deletion,/Recycle Bin/);
+const beforeFolderDelete = jobs.length;
+click('cancel-change'); await finish();
+assert.equal(jobs.length,beforeFolderDelete,'Cancelling a folder deletion does not call the helper');
+popup = menuAt(folderHost,'file-folder'); click('delete'); openDialog();
+bridgeResult = {ok:true,path:'C:\\project\\folder'};
+click('confirm-delete'); click('confirm-delete'); await finish();
+assert.equal(jobs.length,beforeFolderDelete+1);
+assert.deepEqual(jobs.at(-1),{
+  action:'delete', source:'C:\\project\\folder', on:'lab', job:jobs.at(-1).job, confirmed:true,
+  is_directory:true, source_root:'C:/project'
+});
+
+for (const id of ['upload-root','file-junction','file-junction/outside']) {
+  popup = menuAt(folderHost,id);
+  assert.ok(!ids.has('rename') && !ids.has('delete') && !ids.has('cut'),`Edit actions must be unavailable on ${id}`);
+  const beforeProtectedKeys = overlays.length;
+  runKey(popup.el,'delete'); runKey(popup.el,'f2'); runKey(popup.el,'ctrl-x');
+  assert.equal(overlays.length,beforeProtectedKeys,'Shortcuts cannot edit protected folders');
+}
+
+popup = menuAt(folderHost,'file-folder'); click('cut');
+for (const [host,id] of [
+  [folderHost,'upload-root'],[folderHost,'file-folder'],[folderHost,'file-folder/nested'],[folderHost,'file-junction'],
+  [panel('c:\\PROJECT\\FOLDER', 'lab'),'upload-root'],[panel('C:/else','other'),'upload-root']
+]) {
+  popup = menuAt(host,id);
+  const beforeInvalidPaste = overlays.length;
+  click('paste'); runKey(popup.el,'ctrl-v');
+  assert.equal(overlays.length,beforeInvalidPaste,`Paste cannot move a folder to ${popup.p.target.source}`);
+}
+const destinationHost = panel('C:/else','lab');
+popup = menuAt(destinationHost,'file-folder'); click('paste');
+bridgeResult = {ok:false,code:'exists',error:'The destination exists.'};
+work = fileJob(); await finish();
+assert.equal(work.worker.error,bridgeResult.error,'A move conflict keeps the pending cut');
+assert.match(dialogText(render(work.worker,work.p)),/Move folder/);
+assert.deepEqual(jobs.at(-1),{
+  action:'move',source:'C:\\project\\folder',on:'lab',directory:'C:\\else\\folder',
+  is_directory:true,source_root:'C:/project',destination_root:'C:/else',job:jobs.at(-1).job
+});
+popup = menuAt(destinationHost,'file-folder'); runKey(popup.el,'ctrl-v');
+bridgeResult = {ok:true,path:'C:\\else\\folder\\folder'};
+work = fileJob(); await finish();
+popup = menuAt(destinationHost,'file-folder');
+const afterFolderMove = overlays.length;
+click('paste');
+assert.equal(overlays.length,afterFolderMove,'A successful folder move clears the pending cut');
 
 // Deliver row events, then the bubbled panel event in its own coordinate space.
 const drag = panel();
@@ -341,7 +424,9 @@ assert.equal(overlays.at(-1).props.target.source,'/project/folder/한글.txt','A
 pointer('file-folder',down,255,275);
 const beforeFolderKey = overlays.length;
 runKey(ids.get('files-tree'),'delete');
-assert.equal(overlays.length,beforeFolderKey,'A stale file binding cannot open deletion on a folder');
+assert.equal(overlays.length,beforeFolderKey+1,'Del opens confirmation for the latest folder selection');
+assert.equal(overlays.at(-1).props.target.source,'/project/folder');
+assert.equal(overlays.at(-1).props.target.dir,true);
 focusedPane = {pane:'pane-right',tab:'tab-1'};
 render(drag.file,drag.props);
 pointer('file-a.pdf',down,255,275);
@@ -650,9 +735,9 @@ if (staged) {
 const creationHost = panel();
 creationHost.file.folders.clear();
 popup = menuAt(creationHost,'file-folder');
-// At the native Windows popup scale the five actions, heading, upload hint and padding need 248 units.
+// At native popup scale each folder action and the upload hint need room.
 const folderMenuHeight = overlays.at(-1).height;
-assert.ok(folderMenuHeight >= 248 && popup.el.styles.h[0] >= 248, 'The folder upload hint must fit below all five actions');
+assert.ok(folderMenuHeight >= 350 && popup.el.styles.h[0] >= 350, 'The folder upload hint must fit below all eight actions');
 click('new-file');
 dialog = openDialog();
 assert.equal(dialog.p.target.source,'/project/folder');
@@ -803,6 +888,65 @@ assert.ok(bindings.some(binding => binding.keystroke === 'cmd-v'));
 const macMenu = menuAt(macPanel, 'file-a.pdf');
 assert.match(dialogText(ids.get('copy')), /⌘C/);
 runKey(macMenu.el, 'cmd-c');
+popup = menuAt(macPanel,'file-folder');
+assert.match(dialogText(ids.get('cut')), /⌘X/);
+runKey(popup.el,'cmd-x');
+macPanel.file.entries.get('folder').push({name:'nested',dir:true});
+macPanel.file.folders.add('folder/nested');
+macPanel.file.entries.set('folder/nested',[{name:'keep.txt',dir:false}]);
+menuAt(macPanel,'file-folder/nested/keep.txt');
+macPanel.file.file = 'folder/nested/keep.txt';
+const macDestination = panel('/another-project',null);
+macDestination.file.entries = new Map([['',[]]]);
+macDestination.file.folders.clear();
+popup = menuAt(macDestination,'upload-root');
+runKey(popup.el,'cmd-v');
+bridgeResult = {ok:true,path:'/another-project/folder'};
+work = fileJob(); await finish();
+assert.equal(jobs.at(-1).directory,'/another-project');
+assert.equal(jobs.at(-1).is_directory,true);
+
+const remotePane = panel('/project','unrelated');
+listings.set('/project',[{name:'a.pdf',dir:false}]);
+listings.set('/another-project',[{name:'folder',dir:true}]);
+listings.delete('/project/folder');
+listings.delete('/project/folder/nested');
+const beforeMoveRefresh = listed.length;
+const originalExec = context.exec;
+const macGitQueries = [];
+context.exec = async (program,args,options) => {
+  if (program === '/bin/sh') {
+    macGitQueries.push(['probe',options]);
+    return {code:0,stdout:''};
+  }
+  if (program === 'git') macGitQueries.push(['git',options.on]);
+  return originalExec(program,args,options);
+};
+context.checking = () => false;
+for (const movedPanel of [macPanel,macDestination,remotePane]) {
+  render(movedPanel.file,movedPanel.props);
+  await finish();
+}
+context.checking = () => true;
+context.exec = originalExec;
+assert.equal(macGitQueries.length,1,'Files resolves local Git once when tools are unavailable');
+assert.equal(macGitQueries[0][0],'probe','Files never invokes the local Git shim on an unsupported Mac');
+assert.ok(macGitQueries[0][1].timeout > 0);
+assert.deepEqual(listed.slice(beforeMoveRefresh).map(([machine])=>machine),[null,null,null,null],
+  'Move refreshes the two affected panels without listing another machine');
+render(macPanel.file,macPanel.props);
+assert.ok(!ids.has('file-folder'),'The source tree loses the moved folder');
+assert.equal(macPanel.file.file,null,'The preview does not retain a document inside the old path');
+assert.equal(macPanel.file.selected,null);
+assert.ok(!macPanel.file.folders.has('folder/nested') && !macPanel.file.entries.has('folder/nested'));
+popup = menuAt(macDestination,'file-folder'); click('delete');
+dialog = openDialog();
+assert.match(dialogText(render(dialog.instance,dialog.p)),/Trash/);
+click('cancel-change');
+popup = menuAt(macPanel,'file-a.pdf'); click('delete');
+dialog = openDialog();
+assert.match(dialogText(render(dialog.instance,dialog.p)),/Trash/);
+click('cancel-change');
 if (process.platform !== 'win32') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-folder-list-'));
   const run = context.exec;

@@ -1,6 +1,8 @@
-# Herdr 플러그인 개발 인계 · Windows x64 v1.9.6
+# Herdr Mod Kit 개발 인계 · v1.9.7
 
-2026-12-04 기준. 다른 컴퓨터에서 개발을 이어가려면 `Herdr-Mod-Kit-Dev-v1.9.6.zip` 하나를 복사해 압축을 풀고 `Herdr-Mod-Kit-Dev` 폴더를 작업 공간으로 여세요. 이 문서, 수정할 원본, 테스트, 설치 도구, 완성된 Windows 설치 ZIP이 들어 있습니다.
+이 버전은 Windows x64와 macOS Apple Silicon에서 Files 폴더 이름 변경, 같은 머신 안에서의 이동, 확인 후 영구 삭제를 지원합니다. Mac 설치·다운로드 관련 변경과 설치 방법은 [README](README.md)에 있습니다.
+
+Windows용 개발 ZIP은 수정할 원본, 테스트, 빌드 도구와 같은 버전의 Windows 설치 ZIP을 포함합니다. Mac 설치기는 저장소의 소스에서 Apple Silicon Mac으로 빌드할 수 있습니다.
 
 ## v1.9.6 동일 버전 업데이트 · Sheet 설치 호환성
 

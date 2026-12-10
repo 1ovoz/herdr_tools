@@ -350,7 +350,9 @@ export class DocumentView extends View {
           this.pausedFrame=frame;
       });
       this.playPoll=cx.timer.every(1000,tick=>{
-        const visible=this.playing && !this.annotating && !this.showSource && this.isShown() && appWindow()?.visible && appWindow()?.active;
+        const win=appWindow();
+        const windowShown=win?.visible ?? (win?.platform === "macos");
+        const visible=this.playing && !this.annotating && !this.showSource && this.isShown() && win?.active && windowShown;
         this.play.tick(visible,tick);
       });
     }

@@ -27,7 +27,7 @@ def main():
     parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with the same version')
     parser.add_argument('--current-layout', type=Path, help='Replace the source profile layout before installing the current archive')
     parser.add_argument('--app', type=Path, help='Use an alternate Windows Herdr executable')
-    parser.add_argument('--resized-layout', action='store_true', help='Keep a locally resized layout across the Spaces refresh')
+    parser.add_argument('--resized-layout', action='store_true', help='Verify a locally resized layout survives upgrade and reinstall')
     parser.add_argument('--editor-files', action='store_true', help='Exercise existing Herdr editor metadata in the installed profile')
     args=parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='herdr-upgrade-') as tmp:
@@ -146,7 +146,7 @@ def main():
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
             for node in nodes(prior_layout):
-                if new['version']=='1.9.6' and 'usage' in new['features']:
+                if old['version'] in ('1.9.4','1.9.5') and new['version'] in ('1.9.6','1.9.7') and 'usage' in new['features']:
                     if node.get('id')=='herdr-kit-status' and node.get('size')=={'px':28}:
                         node['size']={'px':30}
                     if node.get('id')=='herdr-kit-usage':

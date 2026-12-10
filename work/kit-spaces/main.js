@@ -8,6 +8,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
 import * as herdr from "herdr";
+import { gitProgram } from "../personal-files/git-program.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -160,10 +161,14 @@ export default class Spaces extends View {
     this.refreshMachines(cx);
     // Refresh only when the refs could have changed (see `due`).
     const poll = cx => {
-      const active = window()?.active;
+      const current = window();
       this.refreshMachines(cx);
-      if (active) this.checkNew(cx);
-      cx.timer.after(active ? 250 : 3000, poll);
+      let delay = 3000;
+      if (current?.active) {
+        const changed = this.checkNew(cx);
+        delay = current.platform === "macos" && !changed ? 1000 : 250;
+      }
+      cx.timer.after(delay, poll);
     };
     cx.timer.after(250, poll);
   }
@@ -174,7 +179,9 @@ export default class Spaces extends View {
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    const redraw = sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now);
+    if (redraw) cx.notify();
+    return redraw || due.size > 0;
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -409,11 +416,16 @@ export default class Spaces extends View {
     this.checked[key] = Date.now();
     this.unsure.delete(key);
     try {
+      const git = await gitProgram(on);
+      if (!git) {
+        this.git[key] = null;
+        return;
+      }
       // Ref-only reads avoid scanning the worktree or waking its index watch.
       // Two reads: a folder name may itself contain a newline.
       const [r, common] = await both(
-        exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
-        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+        exec(git, ["rev-parse", "--path-format=absolute", "--show-toplevel"], { cwd, on }),
+        exec(git, ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
       );
       if (r.code !== 0 || common.code !== 0) {
         // Only git's own "no" is remembered as no repo; anything else is asked again.
@@ -426,8 +438,8 @@ export default class Spaces extends View {
       // The repo's own .git folder names it; a worktree's top differs from it.
       const top = r.stdout.replace(/\n$/, ""), repo = common.stdout.replace(/\n$/, "");
       const [branch, counts] = await both(
-        exec("git", ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
-        exec("git", ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
+        exec(git, ["symbolic-ref", "-q", "HEAD"], { cwd, on }),
+        exec(git, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], { cwd, on }),
       );
       const name = repoName(repo);
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];

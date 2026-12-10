@@ -103,7 +103,7 @@ for method in ('initialize', 'initialized', 'account/rateLimits/read'):
         print(json.dumps({'id': request['id'], 'result': result}), flush=True)
 """)
             executable.chmod(0o700)
-            self.assertEqual(collect.mac_codex_quota(home), {'used': 31, 'reset': 222})
+            self.assertEqual(collect.mac_codex_quota(home), {'used': 31, 'reset': 222, 'via': 'cli'})
 
     @unittest.skipIf(os.name == 'nt', 'macOS CLI fixture uses a POSIX executable')
     def test_codex_timeout_releases_a_child_holding_the_output_pipe(self):

@@ -1,4 +1,4 @@
-"""Exercise file menu requests through a staged or installed Windows kit helper."""
+"""Exercise Files menu requests through a staged or installed kit helper."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -65,7 +65,18 @@ def main():
         assert not request("delete", source=str(moved), confirmed=False)["ok"] and moved.exists()
         success("delete", source=str(moved), confirmed=True)
         assert not moved.exists() and source.is_file()
-    print("File helper passed create, collision, copy, rename, move, and delete confirmation checks.")
+
+        selected = {"is_directory": True, "source_root": str(root)}
+        renamed_folder = success("rename", source=str(created), name="renamed", **selected)
+        assert (renamed_folder / new_file.name).read_bytes() == b"keep"
+        moved_folder = success("move", source=str(renamed_folder), directory=str(root),
+                               destination_root=str(root), **selected)
+        assert not renamed_folder.exists() and (moved_folder / new_file.name).read_bytes() == b"keep"
+        assert not request("delete", source=str(moved_folder), confirmed=False, **selected)["ok"]
+        assert (moved_folder / new_file.name).is_file()
+        success("delete", source=str(moved_folder), confirmed=True, **selected)
+        assert not moved_folder.exists() and root.is_dir() and source.is_file()
+    print("Files helper passed file and folder edits, collisions, and delete confirmation checks.")
 
 
 if __name__ == "__main__":

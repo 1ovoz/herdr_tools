@@ -7,6 +7,15 @@ const shipped = process.argv.includes("--shipped");
 const mod = staged ? "herdr-kit-usage" : "lab-weekly-usage";
 const code = fs.readFileSync(staged || new URL("./main.js", import.meta.url), "utf8")
   .replace(/^import .*;\r?\n/gm, "").replace("export default class LabUsage", "globalThis.Usage = class LabUsage");
+if (!shipped) {
+  const schedule = platform => vm.runInNewContext(code + "\nreading", {View:class {}, window:()=>({platform})});
+  const mac = schedule("macos"), win = schedule("windows");
+  assert.equal(mac("antigravity",{groups:{}},null,0).next,300);
+  assert.equal(mac("antigravity",{code:"agy_missing"},null,0).next,600);
+  assert.equal(mac("codex",{via:"cli"},null,0).next,300);
+  assert.equal(mac("codex",{used:25},null,0).next,0);
+  assert.equal(win("antigravity",{groups:{}},null,0).next,0);
+}
 const config = {machine: staged ? null : "lab", python: "C:/installed/python.exe"};
 const store = new Map(), calls = [], overlays = [], logs = [], messages = [];
 let machines = [{name:null, layout:"ready"}, {name:"lab", layout:"ready"}, {name:"office", layout:"ready"}];

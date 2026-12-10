@@ -3,6 +3,7 @@ import zipfile
 import zlib
 import unicodedata
 from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
 # Windows also reserves device names with extensions, spaces, and superscript digits.
 WINDOWS_INVALID_LEAF = (
@@ -20,6 +21,33 @@ ARCHIVE_SLICE_BYTES = 32 * 1024**2
 ARCHIVE_SLICE_SECONDS = 1.5
 ARCHIVE_MAX_ENTRIES = 100_000
 ARCHIVE_MAX_NAME_BYTES = 16 * 1024**2
+ARCHIVE_MAX_SOURCE_BYTES = 4 * 1024**3
+ARCHIVE_MAX_OUTPUT_BYTES = 4 * 1024**3
+ARCHIVE_FREE_RESERVE = 256 * 1024**2
+ARCHIVE_DATABASE_RESERVE = 64 * 1024**2
+ARCHIVE_SWEEP_SECONDS = 600
+ARCHIVE_NAME = re.compile(r'\.herdr-archive-[a-f0-9]{32}')
+ARCHIVE_SPACE_ERROR = 'Not enough temporary space on the source machine. Free space or download smaller subfolders.'
+ARCHIVE_SIZE_ERROR = 'This folder is too large for one ZIP. Download smaller subfolders.'
+ARCHIVE_MAINTENANCE_ACTIONS = ('begin','stat','text','new-file','new-folder','copy','move','rename','delete')
+MAC_CLIENT = ContextVar('mac_client',default=None)
+
+def mac_client():
+    platform=MAC_CLIENT.get()
+    return sys.platform=='darwin' if platform is None else platform
+
+def private_state_directory():
+    if os.name=='nt':
+        base=Path(os.environ.get('LOCALAPPDATA') or Path.home()/'AppData'/'Local')
+    else:
+        base=Path(os.environ.get('XDG_STATE_HOME',''))
+        if not base.is_absolute():
+            base=Path.home()/('Library/Application Support' if sys.platform=='darwin' else '.local/state')
+    directory=base/'herdr-mod-kit'
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if not archive_owned(directory):
+        raise OSError('Unsafe Herdr state directory.')
+    return directory
 
 def host_program(source):
     # hc passes the command through the Windows process command line. Keep source and paths
@@ -31,7 +59,7 @@ def archive_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info,'st_file_attributes',0)&stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 @contextmanager
-def archive_directory(path, name, parent_fd, expected):
+def archive_directory(path, name, parent_fd, expected, changed='A folder changed while creating the ZIP. Retry.'):
     if os.name=='nt':
         # Pin each directory against rename/deletion while its children are inspected.
         # OPEN_REPARSE_POINT opens the junction itself so the check never follows it.
@@ -46,7 +74,7 @@ def archive_directory(path, name, parent_fd, expected):
         try:
             actual=path.lstat()
             if archive_link(actual) or not os.path.samestat(expected,actual):
-                raise ValueError('A folder changed while creating the ZIP. Retry.')
+                raise ValueError(changed)
             yield None
         finally:
             kernel.CloseHandle(wintypes.HANDLE(handle))
@@ -54,7 +82,7 @@ def archive_directory(path, name, parent_fd, expected):
         fd=os.open(name,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent_fd)
         try:
             if not os.path.samestat(expected,os.fstat(fd)):
-                raise ValueError('A folder changed while creating the ZIP. Retry.')
+                raise ValueError(changed)
             yield fd
         finally:os.close(fd)
 
@@ -75,8 +103,12 @@ def archive_entry(source, member):
             info=path.lstat() if parent is None else os.stat(name,dir_fd=parent,follow_symlinks=False)
         yield path,name,parent,info
 
+def archive_member_name(state, member):
+    return member.replace(':','：') if state.get('mac_names') else member
+
 def queue_member(db, state, member):
-    leaf=member.rsplit('/',1)[-1]
+    archive_name=archive_member_name(state,member)
+    leaf=archive_name.rsplit('/',1)[-1]
     if state.get('mac_names'):
         # Keep relative names safe for ZIP readers that treat backslashes as separators.
         if leaf in ('','.','..') or re.search(r'[:\\\x00-\x1f]',leaf):
@@ -84,7 +116,7 @@ def queue_member(db, state, member):
     elif re.search(WINDOWS_INVALID_LEAF,leaf):
         raise ValueError('A name in this folder cannot be safely extracted on Windows: '+member)
     state['entries']+=1
-    state['names']+=len(member.encode('utf8'))+1
+    state['names']+=len(archive_name.encode('utf8'))+1
     if state['entries']>ARCHIVE_MAX_ENTRIES or state['names']>ARCHIVE_MAX_NAME_BYTES:
         raise ValueError('This folder has too many entries or long paths for one ZIP. Download smaller subfolders.')
     db.execute('INSERT INTO members(name) VALUES (?)',(member,))
@@ -105,15 +137,16 @@ def write_member(db, state, output, member, work, deadline, byte_limit):
         directory=stat.S_ISDIR(info.st_mode)
         if (archive_link(info) or (not directory and not stat.S_ISREG(info.st_mode))
                 or (state['exclude'] and path==Path(state['exclude']))
-                or (path.parent==work.parent and re.fullmatch(r'\.herdr-archive-[a-f0-9]{32}',path.name))):
+                or (path.parent==work.parent and ARCHIVE_NAME.fullmatch(path.name))):
             if state.get('file') or path==source:
                 raise ValueError('The source changed while creating the ZIP. Retry.')
             return True
         if directory and state.get('file'):raise ValueError('A file changed while creating the ZIP. Retry.')
-        folded=(unicodedata.normalize('NFC',member) if state.get('mac_names') else member).casefold()
+        archive_name=archive_member_name(state,member)
+        folded=(unicodedata.normalize('NFC',archive_name) if state.get('mac_names') else archive_name).casefold()
         if db.execute('SELECT 1 FROM members WHERE folded=?',(folded,)).fetchone():
             raise ValueError('Names in this folder would collide on a case-insensitive filesystem: '+member)
-        item=zip_entry(member,directory,info.st_mtime)
+        item=zip_entry(archive_name,directory,info.st_mtime)
         start=output.tell()
         if directory:
             with archive_directory(path,name,parent,info) as fd:
@@ -132,6 +165,10 @@ def write_member(db, state, output, member, work, deadline, byte_limit):
                 identity=stage_identity(before)
                 zip64=before.st_size*1.05>zipfile.ZIP64_LIMIT
                 part=state.get('file')
+                if mac_client() or state.get('mac_names'):
+                    previous=state['done']-(part['read'] if part else 0)
+                    if previous+before.st_size>ARCHIVE_MAX_SOURCE_BYTES:
+                        raise ArchiveLimit(ARCHIVE_SIZE_ERROR)
                 if part:
                     if part['revision']!=identity:raise ValueError('A file changed while creating the ZIP. Retry.')
                     start=part['start']
@@ -167,33 +204,65 @@ def write_member(db, state, output, member, work, deadline, byte_limit):
                 del state['file']
         db.execute('UPDATE members SET header=?, size=?, packed=?, crc=?, directory=?, stamp=?, folded=? WHERE id=?',
                    (start,item.file_size,item.compress_size,item.CRC,directory,info.st_mtime,folded,state['next']))
+        if state.get('mac_names') and ':' in member.rsplit('/',1)[-1]:
+            state['renamed']=state.get('renamed',0)+1
     return True
 
-def finish_archive(db, output):
+def finish_archive(db, state, output):
     # The local headers and deflate streams are already complete. ZipFile writes the standard
     # central directory and ZIP64 end records at the current position of this open stream.
     with zipfile.ZipFile(output,'w') as bundle:
         for name,header,size,packed,crc,directory,stamp in db.execute(
                 'SELECT name,header,size,packed,crc,directory,stamp FROM members WHERE header IS NOT NULL ORDER BY id'):
-            item=zip_entry(name,directory,stamp)
+            item=zip_entry(archive_member_name(state,name),directory,stamp)
             item.header_offset,item.file_size,item.compress_size,item.CRC=header,size,packed,crc
             if size*1.05>zipfile.ZIP64_LIMIT:item.extract_version=item.create_version=45
             bundle.filelist.append(item)
+
+class ArchiveLimit(ValueError):
+    pass
+
+def archive_space(path):
+    # SQLite indexes and rollback pages need working space in addition to the ZIP itself.
+    _,_,free=shutil.disk_usage(path)
+    available=free-ARCHIVE_FREE_RESERVE-ARCHIVE_DATABASE_RESERVE
+    if available<=0:raise ArchiveLimit(ARCHIVE_SPACE_ERROR)
+    return available
+
+class ArchiveOutput:
+    def __init__(self, output, maximum, space):
+        self.output=output
+        self.maximum=maximum
+        self.space=space
+
+    def __getattr__(self, name):
+        return getattr(self.output,name)
+
+    def write(self, data):
+        end=self.output.tell()+len(data)
+        if end>self.maximum:raise ArchiveLimit(ARCHIVE_SIZE_ERROR)
+        if end>self.space:raise ArchiveLimit(ARCHIVE_SPACE_ERROR)
+        return self.output.write(data)
 
 def archive_next(db, state, work):
     path=work/'folder.zip'
     if not state.get('ready'):
         deadline=time.monotonic()+ARCHIVE_SLICE_SECONDS
         byte_limit=state['done']+ARCHIVE_SLICE_BYTES
-        with path.open('r+b') as output:
+        with path.open('r+b') as stream:
             # SQLite commits the input position, output offset and CRC together. Replay any
             # uncommitted suffix after an interrupted host call, including a partially written index.
-            output.seek(state['end'])
-            output.truncate()
+            stream.seek(state['end'])
+            stream.truncate()
+            output=stream
+            if mac_client() or state.get('mac_names'):
+                if state['done']>ARCHIVE_MAX_SOURCE_BYTES or state['end']>ARCHIVE_MAX_OUTPUT_BYTES:
+                    raise ArchiveLimit(ARCHIVE_SIZE_ERROR)
+                output=ArchiveOutput(stream,ARCHIVE_MAX_OUTPUT_BYTES,state['end']+archive_space(work))
             while True:
                 row=db.execute('SELECT name FROM members WHERE id=?',(state['next'],)).fetchone()
                 if row is None:
-                    finish_archive(db,output)
+                    finish_archive(db,state,output)
                     state['ready']=True
                     break
                 if write_member(db,state,output,row[0],work,deadline,byte_limit):state['next']+=1
@@ -201,11 +270,14 @@ def archive_next(db, state, work):
             state['end']=output.tell()
         db.execute('UPDATE job SET state=?',(json.dumps(state),))
     result={'done':state['done']}
+    if state.get('renamed'):result['renamed']=state['renamed']
     if state.get('ready'):result.update(ready=True,path=str(path))
     return result
 
-def clean_archive(work):
-    for name in ('queue-journal','queue','folder.zip','lease'):
+def clean_archive(work, mac_archive=False):
+    names=('queue-journal','queue','folder.zip','lease')
+    if mac_archive:names+=('queue-wal','queue-shm')
+    for name in names:
         with suppress(OSError):(work/name).unlink(missing_ok=True)
     with suppress(OSError):work.rmdir()
 
@@ -214,11 +286,78 @@ def archive_owned(work):
     return (stat.S_ISDIR(info.st_mode) and not archive_link(info)
             and (not hasattr(os,'geteuid') or (info.st_uid==os.geteuid() and not info.st_mode&0o077)))
 
+def sweep_archives(temp, mac_archive=False):
+    cutoff=time.time()-STALE_STAGE_SECONDS
+    for old in temp.glob('.herdr-archive-*'):
+        if mac_archive and not ARCHIVE_NAME.fullmatch(old.name):continue
+        with suppress(OSError):
+            if archive_owned(old):
+                lease=old/'lease'
+                if mac_archive:
+                    try:info=lease.lstat()
+                    except FileNotFoundError:info=old.lstat()
+                    if archive_link(info):continue
+                else:
+                    info=lease.stat() if lease.exists() else old.stat()
+                if info.st_mtime<cutoff:
+                    clean_archive(old,mac_archive)
+
+@contextmanager
+def archive_lock(marker, wait):
+    fd=os.open(marker,os.O_CREAT|os.O_RDWR|getattr(os,'O_NOFOLLOW',0),0o600)
+    try:
+        info=marker.lstat()
+        if archive_link(info) or not stat.S_ISREG(info.st_mode) or not os.path.samestat(info,os.fstat(fd)):
+            raise OSError('Unsafe ZIP maintenance file.')
+        if os.name=='nt':
+            import msvcrt
+            lock=lambda: msvcrt.locking(fd,msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK,1)
+        else:
+            import fcntl
+            lock=lambda: fcntl.flock(fd,fcntl.LOCK_EX|(0 if wait else fcntl.LOCK_NB))
+        try:
+            lock()
+        except OSError:
+            if wait:raise
+            yield None
+        else:
+            yield fd
+    finally:os.close(fd)
+
+def archive_sweep_due(info):
+    return not info.st_size or info.st_mtime<=time.time()-ARCHIVE_SWEEP_SECONDS
+
+def sweep_archives_when_due(temp, fd):
+    if archive_sweep_due(os.fstat(fd)):
+        sweep_archives(temp,mac_archive=True)
+        os.write(fd,b'1')
+
+def archive_maintenance():
+    # Keep stat and edit requests responsive while another process is packing a slice.
+    with suppress(OSError):
+        marker=private_state_directory()/'archive-maintenance'
+        if marker.exists() and not archive_sweep_due(marker.stat()):return
+        with archive_lock(marker,wait=False) as fd:
+            if fd is not None:sweep_archives_when_due(Path(tempfile.gettempdir()).resolve(),fd)
+
 def archive_request(q):
-    import sqlite3
-    token=q['token']
-    if not isinstance(token,str) or not re.fullmatch('[a-f0-9]{32}',token):raise ValueError('Invalid ZIP job.')
     temp=Path(tempfile.gettempdir()).resolve()
+    if not (mac_client() or q.get('mac_names') is True):
+        return archive_operation(q,temp)
+    marker=private_state_directory()/'archive-maintenance'
+    with archive_lock(marker,wait=True) as fd:
+        if q['action']=='archive-start':
+            sweep_archives_when_due(temp,fd)
+        return archive_operation(q,temp)
+
+def archive_operation(q, temp):
+    import sqlite3
+    def disk_full(error):
+        return (isinstance(error,OSError) and error.errno in (errno.ENOSPC,getattr(errno,'EDQUOT',errno.ENOSPC))
+                or isinstance(error,sqlite3.DatabaseError) and str(error)=='database or disk is full')
+    token=q['token']
+    mac_archive=mac_client() or q.get('mac_names') is True
+    if not isinstance(token,str) or not re.fullmatch('[a-f0-9]{32}',token):raise ValueError('Invalid ZIP job.')
     work=temp/('.herdr-archive-'+token)
     if q['action']=='archive-start' and not os.path.lexists(work):
         source=Path(q['path'])
@@ -226,12 +365,10 @@ def archive_request(q):
         source=source.parent.resolve()/source.name
         info=source.lstat()
         if archive_link(info) or not stat.S_ISDIR(info.st_mode):raise ValueError('Select a regular folder.')
-        for old in temp.glob('.herdr-archive-*'):
-            with suppress(OSError):
-                if archive_owned(old):
-                    lease=old/'lease'
-                    last_used=lease.stat().st_mtime if lease.exists() else old.stat().st_mtime
-                    if time.time()-last_used>STALE_STAGE_SECONDS:clean_archive(old)
+        if mac_archive:
+            archive_space(temp)
+        else:
+            sweep_archives(temp)
         work.mkdir(mode=0o700)
         try:
             (work/'lease').touch()
@@ -244,17 +381,32 @@ def archive_request(q):
                            'size INTEGER, packed INTEGER, crc INTEGER, directory INTEGER, stamp REAL, folded TEXT UNIQUE)')
                 queue_member(db,state,source.name or 'folder')
                 db.execute('INSERT INTO job VALUES (?)',(json.dumps(state),))
-        except BaseException:
-            clean_archive(work)
+        except BaseException as error:
+            clean_archive(work,mac_archive)
+            if mac_archive and disk_full(error):
+                raise ArchiveLimit(ARCHIVE_SPACE_ERROR) from error
             raise
         return {}
+    if mac_archive and q['action']=='archive-drop' and not os.path.lexists(work):return {}
     if not archive_owned(work):raise ValueError('ZIP temporary folder is no longer available.')
+    if mac_archive and q['action']=='archive-drop':
+        clean_archive(work,mac_archive=True)
+        return {}
     os.utime(work/'lease',None)
-    with closing(sqlite3.connect(work/'queue',timeout=30)) as db, db:
-        db.execute('BEGIN IMMEDIATE')
-        if q['action']=='archive-next':
-            state=json.loads(db.execute('SELECT state FROM job').fetchone()[0])
-            return archive_next(db,state,work)
+    state={}
+    try:
+        with closing(sqlite3.connect(work/'queue',timeout=30)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if q['action']=='archive-next':
+                state=json.loads(db.execute('SELECT state FROM job').fetchone()[0])
+                return archive_next(db,state,work)
+    except (ValueError,OSError,sqlite3.DatabaseError) as error:
+        full=disk_full(error)
+        if (mac_archive or state.get('mac_names')) and (full or isinstance(error,ValueError)):
+            clean_archive(work,mac_archive=True)
+            if full:
+                raise ArchiveLimit(ARCHIVE_SPACE_ERROR) from error
+        raise
     if q['action']=='archive-drop':clean_archive(work)
     return {}
 
@@ -330,6 +482,19 @@ def html_text(path):
         with io.TextIOWrapper(raw, encoding=encoding, errors='replace') as text:
             return text.read(400001)
 
+def preview_text(path):
+    try:
+        with path.open(encoding='utf-8-sig') as stream:
+            return stream.read(400001)
+    except UnicodeDecodeError:
+        if not mac_client():raise
+    try:
+        with path.open(encoding='cp949') as stream:
+            text=stream.read(400001)
+    except UnicodeDecodeError:
+        return None
+    return None if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',text) else text
+
 
 def digest(p):
     h=hashlib.sha256()
@@ -364,6 +529,8 @@ def protect_stage(path, fd, exclusive=False):
         fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
     except OSError as error:
         # A volume without advisory locks is also ineligible for the stale-file sweep.
+        if mac_client() and error.errno==errno.ENOLCK:
+            raise OSError(errno.ENOLCK,'The destination filesystem could not lock the temporary file. Retry or choose a different folder.') from error
         if exclusive or error.errno not in UNSUPPORTED_STAGE_LOCK:raise
     if not os.path.samestat(os.fstat(fd),path.lstat()):
         raise ValueError('Temporary file was replaced')
@@ -462,7 +629,11 @@ def prepare_publish(fd, target, overwrite):
                     raise ValueError('Cannot replace a file with set-user-ID or set-group-ID permissions.')
                 staged=os.fstat(fd)
                 if (staged.st_uid,staged.st_gid)!=(old.st_uid,old.st_gid):
-                    os.fchown(fd,old.st_uid,old.st_gid)
+                    try:
+                        os.fchown(fd,old.st_uid,old.st_gid)
+                    except PermissionError as error:
+                        if not mac_client():raise
+                        raise ValueError('Cannot preserve the original file owner or group. Choose a different name.') from error
                 os.fchmod(fd,stat.S_IMODE(old.st_mode) if mac else old.st_mode & 0o777)
                 if mac:
                     copy_mac_acl(original,fd)
@@ -481,23 +652,83 @@ def prepare_publish(fd, target, overwrite):
             return
     os.fchmod(fd,default_mode())
 
-def stage_registry():
-    # Keep ownership records outside the user's transfer destinations.
-    import sqlite3
+def legacy_records_directory():
     uid=str(os.geteuid()) if hasattr(os,'geteuid') else 'user'
-    directory=Path(tempfile.gettempdir())/('herdr-transfer-records-'+uid)
+    return Path(tempfile.gettempdir())/('herdr-transfer-records-'+uid)
+
+def legacy_records_database():
+    directory=legacy_records_directory()
+    previous=directory/'stages.sqlite3'
+    try:
+        if not archive_owned(directory):return
+        info=previous.lstat()
+        if (archive_link(info) or not stat.S_ISREG(info.st_mode)
+                or hasattr(os,'geteuid') and info.st_uid!=os.geteuid()):
+            return
+    except FileNotFoundError:
+        return
+    return previous,info
+
+def import_legacy_stages(db):
+    database=legacy_records_database()
+    if database is None:return
+    previous,info=database
+    db.execute('CREATE TABLE IF NOT EXISTS stage_imports (source TEXT PRIMARY KEY)')
+    source=json.dumps([str(previous),info.st_dev,info.st_ino])
+    if db.execute('SELECT 1 FROM stage_imports WHERE source=?',(source,)).fetchone():return
+    db.execute('ATTACH DATABASE ? AS previous_stage_db',(previous.absolute().as_uri()+'?mode=ro',))
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT 1 FROM stage_imports WHERE source=?',(source,)).fetchone():return
+            if db.execute("SELECT 1 FROM previous_stage_db.sqlite_master WHERE type='table' AND name='stages'").fetchone():
+                db.execute('INSERT OR IGNORE INTO stages SELECT * FROM previous_stage_db.stages')
+            if os.name!='nt' and db.execute("SELECT 1 FROM previous_stage_db.sqlite_master WHERE type='table' "
+                                            "AND name='upload_verifications'").fetchone():
+                db.execute('''INSERT OR IGNORE INTO upload_verifications
+                              SELECT previous.folder,previous.name,proof
+                              FROM previous_stage_db.upload_verifications
+                              JOIN previous_stage_db.stages AS previous USING(folder,name)
+                              JOIN stages AS current ON current.folder=previous.folder
+                                   AND current.name=previous.name AND current.identity=previous.identity''')
+            db.execute('INSERT INTO stage_imports VALUES (?)',(source,))
+    finally:
+        db.execute('DETACH DATABASE previous_stage_db')
+
+def legacy_upload_proof(key):
+    import sqlite3
+    with suppress(OSError,sqlite3.DatabaseError):
+        database=legacy_records_database()
+        if database is None:return
+        previous,_=database
+        with closing(sqlite3.connect(previous.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            return db.execute('''SELECT proof FROM upload_verifications JOIN stages USING(folder,name)
+                                 WHERE folder=? AND name=? AND identity=?''',key).fetchone()
+
+def stage_registry():
+    # Mac clients retain ownership records across a source host's reboot.
+    import sqlite3
+    persistent=mac_client()
+    directory=private_state_directory() if persistent else legacy_records_directory()
     directory.mkdir(mode=0o700,exist_ok=True)
-    info=directory.lstat()
-    if archive_link(info) or not stat.S_ISDIR(info.st_mode) or (os.name!='nt' and
-            (info.st_uid!=os.geteuid() or info.st_mode & 0o077)):
+    if not archive_owned(directory):
         raise OSError('Unsafe temporary records directory.')
-    db=sqlite3.connect(directory/'stages.sqlite3')
+    path=directory/'stages.sqlite3'
+    if persistent:
+        with suppress(FileNotFoundError):
+            info=path.lstat()
+            if archive_link(info) or not stat.S_ISREG(info.st_mode):
+                raise OSError('Unsafe transfer records database.')
+    db=sqlite3.connect(path,uri=persistent)
     try:
         db.execute('CREATE TABLE IF NOT EXISTS stages (folder TEXT, name TEXT, identity TEXT NOT NULL, PRIMARY KEY(folder,name))')
         if os.name!='nt':
             db.execute('CREATE TABLE IF NOT EXISTS upload_verifications (folder TEXT, name TEXT, proof TEXT NOT NULL, PRIMARY KEY(folder,name))')
             db.execute('''CREATE TRIGGER IF NOT EXISTS discard_upload_verification AFTER DELETE ON stages
                           BEGIN DELETE FROM upload_verifications WHERE folder=OLD.folder AND name=OLD.name; END''')
+        if persistent:
+            # A missing, busy or obsolete temporary database must not block new transfers.
+            with suppress(OSError,sqlite3.DatabaseError):import_legacy_stages(db)
     except BaseException:
         db.close()
         raise
@@ -516,18 +747,23 @@ def clear_upload_verification(part):
 
 def upload_verification(part,fd,info,target,q,save):
     identity=record_identity(info,fd)
-    proof=json.dumps([str(target),q['overwrite'],q.get('quarantine') is True,q['sha256'],
-                      info.st_size,info.st_mtime_ns,info.st_ctime_ns])
+    version=[info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+    proof=json.dumps([str(target),q['overwrite'],q.get('quarantine') is True,q['sha256'],*version])
     key=(str(part.parent.resolve()),part.name,identity)
     with closing(stage_registry()) as db, db:
+        if not save:
+            row=db.execute('''SELECT proof FROM upload_verifications JOIN stages USING(folder,name)
+                              WHERE folder=? AND name=? AND identity=?''',key).fetchone()
+            if row==(proof,):return
+            # A previous helper can verify after the one-time migration took its snapshot.
+            # An existing proof for the current contents still binds its own destination.
+            save=mac_client() and (row is None or json.loads(row[0])[-3:]!=version) and legacy_upload_proof(key)==(proof,)
+            if save:
+                db.execute('INSERT OR IGNORE INTO stages VALUES (?,?,?)',key)
         if save:
             result=db.execute('''INSERT OR REPLACE INTO upload_verifications
                                  SELECT folder,name,? FROM stages WHERE folder=? AND name=? AND identity=?''',(proof,*key))
             if result.rowcount==1:return
-        else:
-            row=db.execute('''SELECT proof FROM upload_verifications JOIN stages USING(folder,name)
-                              WHERE folder=? AND name=? AND identity=?''',key).fetchone()
-            if row==(proof,):return
     raise ValueError('The temporary upload must be verified before publication. Retry the upload.')
 
 def new_stage(folder,prefix):
@@ -610,11 +846,13 @@ def reap_stage(folder,name,identity,cutoff):
     if not folder.is_absolute() or '..' in folder.parts or not re.fullmatch(r'\.herdr-(upload|download|copy)-[a-zA-Z0-9_]+\.part',name):
         return True
     # Pin the whole directory chain and never follow a link at the recorded path.
-    root=Path(folder.anchor)
-    member='root/'+folder.relative_to(root).as_posix() if folder!=root else 'root'
-    with archive_entry(root,member) as (path,leaf,parent,expected), archive_directory(path,leaf,parent,expected) as directory:
+    with ExitStack() as dirs:
+        directory,parent_info=pin_folder(dirs,folder,allow_missing=mac_client())
+        if mac_client() and parent_info.st_dev!=json.loads(identity)[0]:
+            # An unmounted share may expose a directory on the containing filesystem.
+            return False
+        if directory is None:return True
         owner=os.geteuid()
-        parent_info=os.fstat(directory)
         if parent_info.st_uid not in (0,owner) or parent_info.st_mode & 0o022 and not parent_info.st_mode & stat.S_ISVTX:
             return False
         try:
@@ -641,15 +879,20 @@ def stage_path(p):
     if not p.name.startswith('.herdr-upload-') or not p.name.endswith('.part'):
         raise ValueError('Invalid temporary upload')
     return p
-def rename_no_replace(source, target):
+class ExclusiveRenameUnavailable(ValueError):
+    pass
+
+
+def rename_no_replace(source, target, source_fd=None, target_fd=None):
     try:
         if os.name=='nt':
             os.rename(source,target)
         elif sys.platform=='darwin':
-            rename=ctypes.CDLL(None,use_errno=True).renamex_np
-            rename.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint]
+            rename=ctypes.CDLL(None,use_errno=True).renameatx_np
+            rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
             rename.restype=ctypes.c_int
-            if rename(os.fsencode(source),os.fsencode(target),4)!=0:  # RENAME_EXCL
+            if rename(-2 if source_fd is None else source_fd,os.fsencode(source),
+                      -2 if target_fd is None else target_fd,os.fsencode(target),4)!=0:  # RENAME_EXCL
                 code=ctypes.get_errno()
                 raise OSError(code,os.strerror(code))
         elif sys.platform.startswith('linux'):
@@ -658,7 +901,8 @@ def rename_no_replace(source, target):
             if rename is None:
                 raise ValueError('This server does not support moving files without overwriting')
             rename.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
-            if rename(-100,os.fsencode(source),-100,os.fsencode(target),1)!=0:
+            if rename(-100 if source_fd is None else source_fd,os.fsencode(source),
+                      -100 if target_fd is None else target_fd,os.fsencode(target),1)!=0:
                 code=ctypes.get_errno()
                 raise OSError(code,os.strerror(code))
         else:
@@ -667,13 +911,28 @@ def rename_no_replace(source, target):
         if error.errno==errno.EXDEV:
             raise ValueError('The destination is on a different filesystem') from error
         if error.errno in (errno.ENOSYS,errno.ENOTSUP,errno.EOPNOTSUPP):
-            raise ValueError('This filesystem does not support moving files without overwriting') from error
+            raise ExclusiveRenameUnavailable('This filesystem does not support moving files without overwriting') from error
         raise
 def publish_new_file(part, target):
     if os.name=='nt':
         os.rename(part,target)
     elif sys.platform=='darwin':
-        rename_no_replace(part,target)
+        try:
+            rename_no_replace(part,target)
+        except ExclusiveRenameUnavailable:
+            if not mac_client():
+                raise
+            try:
+                # A new hard link publishes the complete staged inode in one step.
+                os.link(part,target,follow_symlinks=False)
+            except OSError as error:
+                if error.errno not in (errno.ENOTSUP,errno.EOPNOTSUPP,errno.ENOSYS,errno.EPERM):
+                    raise
+                if os.path.lexists(target):
+                    raise FileExistsError(errno.EEXIST,os.strerror(errno.EEXIST),target) from error
+                raise ValueError('Herdr cannot safely save a new file here. Save to a local Mac folder '
+                                 'such as Downloads, then copy the file to this volume in Finder.') from error
+            part.unlink()
     else:
         os.link(part,target)
         part.unlink()
@@ -850,6 +1109,108 @@ def create_item(directory, name, action):
             pass
     return dict(path=str(target))
 
+FOLDER_CHANGED = 'A folder changed during the operation. Refresh and try again.'
+
+def workspace_member(path, root, root_allowed=False):
+    if not path.is_absolute() or not root.is_absolute() or '..' in path.parts or '..' in root.parts:
+        raise ValueError('Choose a folder inside the workspace.')
+    try:
+        relative=path.relative_to(root)
+    except ValueError as error:
+        raise ValueError('Choose a folder inside the workspace.') from error
+    if not relative.parts and not root_allowed:
+        raise ValueError('The workspace root is protected.')
+    if os.name=='nt' and any(re.search(WINDOWS_INVALID_LEAF,part) for part in relative.parts):
+        raise ValueError('Choose a regular Windows folder.')
+    return root.resolve(strict=True)/relative
+
+def folder_info(path, parent):
+    return path.lstat() if parent is None else os.stat(path.name,dir_fd=parent,follow_symlinks=False)
+
+def pin_folder(dirs, path, forbidden=None, allow_missing=False):
+    current=Path(path.anchor)
+    parent=None
+    info=None
+    for leaf in ('',*path.parts[1:]):
+        current=current/leaf
+        try:
+            info=folder_info(current,parent)
+        except FileNotFoundError:
+            if allow_missing and info is not None:return None,info
+            raise
+        if archive_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError('Choose a regular folder without symbolic links or junctions in its path.')
+        if forbidden is not None and os.path.samestat(info,forbidden):
+            raise ValueError('Choose a destination outside the selected folder.')
+        parent=dirs.enter_context(archive_directory(current,current if parent is None else leaf,
+                                                   parent,info,FOLDER_CHANGED))
+    return parent,info
+
+def remove_folder(path, parent, expected):
+    # Each directory is opened without following links and remains pinned while its children
+    # are removed. Windows directory reparse points are removed with rmdir itself.
+    name=path if parent is None else path.name
+    with archive_directory(path,name,parent,expected,FOLDER_CHANGED) as fd:
+        with os.scandir(path if fd is None else fd) as children:
+            for entry in children:
+                child=path/entry.name
+                info=folder_info(child,fd)
+                child_name=child if fd is None else entry.name
+                if archive_link(info):
+                    if os.name=='nt' and info.st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                        os.rmdir(child_name)
+                    else:
+                        os.unlink(child_name,dir_fd=fd)
+                elif stat.S_ISDIR(info.st_mode):
+                    if info.st_dev!=expected.st_dev:
+                        raise ValueError('Cannot permanently delete a folder containing a mounted filesystem.')
+                    remove_folder(child,fd,info)
+                else:
+                    os.unlink(child_name,dir_fd=fd)
+    if not os.path.samestat(folder_info(path,parent),expected):
+        raise ValueError(FOLDER_CHANGED)
+    os.rmdir(name,dir_fd=parent)
+
+def edit_folder(q, selected):
+    action=q['action']
+    if action not in ('rename','move','delete'):
+        raise ValueError('Choose a supported folder operation.')
+    if action=='delete' and q.get('confirmed') is not True:
+        raise ValueError('Confirm permanent deletion first.')
+    root=Path(q['source_root'])
+    source=workspace_member(selected,root)
+    with ExitStack() as dirs:
+        parent,parent_info=pin_folder(dirs,source.parent)
+        expected=folder_info(source,parent)
+        if archive_link(expected) or not stat.S_ISDIR(expected.st_mode):
+            raise ValueError('Select a regular folder.')
+        if os.path.samestat(expected,root.stat()):
+            raise ValueError('The workspace root is protected.')
+        if action=='delete':
+            if expected.st_dev!=parent_info.st_dev:
+                raise ValueError('Cannot permanently delete a mounted filesystem.')
+            remove_folder(source,parent,expected)
+            return dict(path=str(selected))
+        if action=='rename':
+            name=checked_name(q['name'])
+            if name==source.name:return dict(path=str(selected))
+            target=source.with_name(name)
+            destination=parent
+            requested=selected.with_name(name)
+        else:
+            directory=Path(q['directory'])
+            folder=workspace_member(directory,Path(q.get('destination_root',root)),root_allowed=True)
+            destination,destination_info=pin_folder(dirs,folder,forbidden=expected)
+            if os.path.samestat(destination_info,parent_info):
+                return dict(path=str(selected))
+            target=folder/source.name
+            requested=directory/source.name
+        if not os.path.samestat(folder_info(source,parent),expected):
+            raise ValueError(FOLDER_CHANGED)
+        rename_no_replace(source if parent is None else source.name,
+                          target if destination is None else target.name,parent,destination)
+        return dict(path=str(requested))
+
 def edit_file(q, source):
     if not source.is_absolute() or not stat.S_ISREG(source.lstat().st_mode):
         raise ValueError('Select an individual regular file')
@@ -916,11 +1277,13 @@ def finish_upload(q,target):
 def go(q):
     if q['action'] in ('archive-start','archive-next','archive-drop'):return archive_request(q)
     a=q['action']
+    if mac_client() and a in ARCHIVE_MAINTENANCE_ACTIONS:archive_maintenance()
     if a in ('begin','finish','verify-upload','publish-upload') and 'directory' in q:p=Path(q['directory'])/checked_name(q['name'])
     else:p=Path(q['path'])
     if a in ('new-file','new-folder'):
         return create_item(p,q['name'],a)
     if a in ('copy','move','rename','delete'):
+        if q.get('is_directory') is True:return edit_folder(q,p)
         return edit_file(q,p)
     if a=='html-resource':return html_resource(p,q.get('member'),document=q.get('document') is True)
     if a=='html-resources':return html_resources(p,q['members'],q['budget'])
@@ -930,10 +1293,9 @@ def go(q):
         if p.suffix.lower() in ('.htm', '.html'):
             text = html_text(p)
         else:
-            with p.open(encoding='utf-8-sig') as stream:
-                text=stream.read(400001)
+            text=preview_text(p)
         if before!=revision(p):raise ValueError('The file changed while opening. Retry.')
-        return dict(text=None if '\0' in text else text,revision=before)
+        return dict(text=None if text is None or '\0' in text else text,revision=before)
     if a=='revision':
         if not p.is_file():raise ValueError('File is not available')
         return dict(revision=revision(p))
@@ -1004,6 +1366,7 @@ def go(q):
     raise ValueError('Unknown file operation')
 
 def reply(request):
+    platform=MAC_CLIENT.set(request['mac_client'] is True if 'mac_client' in request else None)
     try:
         return dict(ok=True,**go(request))
     except FileExistsError:
@@ -1011,6 +1374,8 @@ def reply(request):
         return dict(ok=False,code='exists',error=message)
     except Exception as e:
         return dict(ok=False,code='transfer',error=str(e)[:300])
+    finally:
+        MAC_CLIENT.reset(platform)
 
 if __name__=='__main__':
     print(json.dumps(reply(json.load(sys.stdin))))

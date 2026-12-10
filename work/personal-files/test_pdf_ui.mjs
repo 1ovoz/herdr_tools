@@ -21,6 +21,22 @@ assert.equal(selectionRects(chars,0,3).length,2);
 const source = readFileSync(process.argv[2] || new URL('./document-view.js', import.meta.url), 'utf8')
   .replace(/^import .*;\r?\n/gm, '').replace(/export (?:default )?class DocumentView/, 'class DocumentView');
 const appZoom = 1.25;
+{
+  let currentWindow, timer;
+  const activity = [];
+  const Type = vm.runInNewContext(source+'\nDocumentView', {
+    View:class {}, appWindow:()=>currentWindow,
+    DocumentPlay:class { open() {} tick(visible) { activity.push(Boolean(visible)); } }
+  });
+  const view = new Type();
+  view.isShown = () => true;
+  view.htmlViewport = () => ({width:400,height:300});
+  view.togglePlay({timer:{every:(_ms,fn)=>{ timer=fn; }},notify() {}});
+  for (currentWindow of [{platform:'macos',active:true}, {platform:'macos',active:true,visible:false},
+      {platform:'macos',active:false,visible:true}, null, {platform:'windows',active:true},
+      {platform:'macos',active:true,visible:true}]) timer({});
+  assert.deepEqual(activity,[true,false,false,false,false,true]);
+}
 const blocks=vm.runInNewContext(source+'\nmarkdownBlocks',{View:class{}});
 assert.deepEqual([...blocks('# title\n\n![alt](pic.png)\n<img src=x>')],['# title\n\n&#33;[alt](pic.png)\n&lt;img src=x>']);
 assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<img>";\n~~~']);

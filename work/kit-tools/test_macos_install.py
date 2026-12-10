@@ -10,6 +10,34 @@ import kit
 
 
 class MacInstaller(unittest.TestCase):
+    def test_package_inventory_allows_only_regular_finder_metadata_on_mac(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = root / 'common'
+            common.mkdir()
+            payload = common / 'bridge.py'
+            payload.write_text('payload')
+            expected = {'bridge.py': kit.hash_file(payload)}
+            (common / '.DS_Store').touch()
+            (common / '._bridge.py').touch()
+            with patch.object(kit, 'PACKAGE_TARGET', 'windows-x64'), self.assertRaises(kit.KitError):
+                kit.inspect_tree(root, 'common', expected)
+            with patch.object(kit, 'PACKAGE_TARGET', 'macos-arm64'):
+                kit.inspect_tree(root, 'common', expected)
+                extra = common / 'extra.py'
+                extra.touch()
+                with self.assertRaisesRegex(kit.KitError, 'unexpected_file'):
+                    kit.inspect_tree(root, 'common', expected)
+                extra.unlink()
+                link = common / '._link'
+                link.symlink_to(payload)
+                with self.assertRaisesRegex(kit.KitError, 'linked_install_path'):
+                    kit.inspect_tree(root, 'common', expected)
+                link.unlink()
+                payload.write_text('modified')
+                with self.assertRaisesRegex(kit.KitError, 'file_changed_or_missing'):
+                    kit.inspect_tree(root, 'common', expected)
+
     def test_invalid_worker_signature_stops_before_renderer_runs(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(kit, 'PACKAGE_TARGET', 'macos-arm64'):
             helpers = Path(tmp)
@@ -59,6 +87,23 @@ class MacStagedKit(unittest.TestCase):
             spec.loader.exec_module(mac)
             records = mac.payload_records()
             mac.check_package(records)
+            cache_path = Path('data/herdr-mod-kit/files')
+            for index in range(1, len(cache_path.parts)+1):
+                with self.subTest(preview_path=cache_path.parts[index-1]):
+                    alias_profile = root/f'alias-profile-{index}'
+                    outside = root/f'outside-{index}'
+                    outside.mkdir()
+                    entry = alias_profile.joinpath(*cache_path.parts[:index])
+                    entry.parent.mkdir(parents=True)
+                    entry.symlink_to(outside, target_is_directory=True)
+                    request = json.dumps(dict(action='image', source=str(root/'missing.png'), job='f'*32))
+                    response = subprocess.run([sys.executable, '-B', str(installer/'common'/'bridge.py'),
+                                               '--home', str(alias_profile), '--hc', 'unused', '--request', request],
+                                              check=True, capture_output=True)
+                    self.assertEqual(json.loads(response.stdout)['code'], 'cache')
+                    self.assertEqual(list(outside.iterdir()), [])
+            (installer / 'common/.DS_Store').touch()
+            (installer / 'mods/._icons').touch()
             self.assertFalse(any(key.endswith(('.dll', '.cs')) or '/vendor/' in key for key in records))
             profile = root / 'profile'
             (profile / 'layouts').mkdir(parents=True)
@@ -86,6 +131,11 @@ class MacStagedKit(unittest.TestCase):
                 self.assertEqual(keys.read_bytes(), key_bytes)
                 self.assertEqual(layout.read_bytes(), original)
                 state_path = profile / 'data/herdr-mod-kit/install.json'
+                (profile / 'mods/herdr-kit-files/.DS_Store').touch()
+                cache = profile / mac.HELPERS / '__pycache__'
+                cache.mkdir(exist_ok=True)
+                (cache / '.DS_Store').touch()
+                (cache / '._bridge.pyc').touch()
                 state = mac.read_json(state_path)
                 state.pop('usage_machine')
                 state_path.write_text(json.dumps(state))

@@ -240,3 +240,126 @@ class FolderDownload(unittest.TestCase):
                     self.assertIsNone(bundle.testzip())
             finally:
                 request('archive-drop')
+
+
+class MacClientArchiveLimits(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.source = self.root / 'source'
+        self.source.mkdir()
+        self.temporary = self.root / 'temporary'
+        self.temporary.mkdir()
+        self.work = self.temporary / ('.herdr-archive-' + 'd'*32)
+        for change in (patch.object(tempfile, 'tempdir', str(self.temporary)),
+                       patch.dict(os.environ, {'XDG_STATE_HOME': str(self.root / 'state'),
+                                               'LOCALAPPDATA': str(self.root / 'state')})):
+            change.start()
+            self.addCleanup(change.stop)
+
+    def request(self, action, token='d'*32, mac_client=True, **fields):
+        return file_host.reply(dict(action=action, token=token, mac_client=mac_client, **fields))
+
+    def start(self, **fields):
+        return self.request('archive-start', path=str(self.source), **fields)
+
+    def test_admission_leaves_no_workspace_when_temporary_volume_is_full(self):
+        with patch.object(file_host.shutil, 'disk_usage', return_value=(100, 100, 0)), \
+                patch.object(file_host, 'ARCHIVE_FREE_RESERVE', 10, create=True):
+            result = self.start()
+        self.assertFalse(result['ok'], result)
+        self.assertIn('space', result['error'])
+        self.assertFalse(self.work.exists())
+
+    def test_limit_removes_only_the_oversized_job(self):
+        with patch.object(file_host, 'ARCHIVE_MAX_SOURCE_BYTES', 512, create=True):
+            (self.source / 'first').write_bytes(b'x' * 300)
+            (self.source / 'second').write_bytes(b'x' * 300)
+            self.assertTrue(self.start()['ok'])
+            self.assertTrue(self.start(token='e'*32)['ok'])
+            result = self.request('archive-next')
+        self.assertFalse(result['ok'], result)
+        self.assertIn('smaller subfolders', result['error'])
+        self.assertFalse(self.work.exists())
+        self.assertTrue((self.temporary / ('.herdr-archive-' + 'e'*32)).is_dir())
+
+    def test_packed_size_includes_zip_headers_and_central_directory(self):
+        with patch.object(file_host, 'ARCHIVE_MAX_OUTPUT_BYTES', 100, create=True):
+            self.assertTrue(self.start()['ok'])
+            result = self.request('archive-next')
+        self.assertFalse(result['ok'], result)
+        self.assertIn('smaller subfolders', result['error'])
+        self.assertFalse(self.work.exists())
+
+    def test_can_resume_until_source_volume_loses_required_space(self):
+        (self.source / 'data').write_bytes(os.urandom(512))
+        with patch.object(file_host, 'ARCHIVE_SLICE_BYTES', 128):
+            self.assertTrue(self.start()['ok'])
+            first = self.request('archive-next')
+            self.assertEqual(first['done'], 128)
+            with patch.object(file_host.shutil, 'disk_usage', return_value=(100, 100, 0)):
+                result = self.request('archive-next')
+        self.assertFalse(result['ok'], result)
+        self.assertIn('space', result['error'])
+        self.assertFalse(self.work.exists())
+
+    def test_ordinary_host_request_reaps_an_expired_zip_only(self):
+        self.assertTrue(self.start()['ok'])
+        self.assertTrue(self.start(token='e'*32)['ok'])
+        past = time.time() - file_host.STALE_STAGE_SECONDS - 1
+        os.utime(self.work / 'lease', (past,past))
+        with patch.object(file_host, 'ARCHIVE_SWEEP_SECONDS', 0, create=True):
+            result = self.request('new-folder', path=str(self.root), name='new folder')
+        self.assertTrue(result['ok'], result)
+        self.assertFalse(self.work.exists())
+        self.assertTrue((self.temporary / ('.herdr-archive-' + 'e'*32)).is_dir())
+
+    def test_can_discard_a_job_interrupted_before_the_lease_exists(self):
+        self.work.mkdir(mode=0o700)
+        self.assertTrue(self.request('archive-drop')['ok'])
+        self.assertFalse(self.work.exists())
+
+    @unittest.skipIf(os.name=='nt', 'Windows folders cannot contain ASCII colons')
+    def test_mac_zip_escapes_colons_in_parent_and_child_names(self):
+        folder = self.source / 'hour:minute'
+        folder.mkdir()
+        (folder / '12:34.log').write_bytes(b'timestamp')
+        self.assertTrue(self.start(mac_names=True)['ok'])
+        result = self.request('archive-next')
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(result['renamed'], 2)
+        with zipfile.ZipFile(result['path']) as archive:
+            self.assertEqual(archive.read('source/hour：minute/12：34.log'), b'timestamp')
+            self.assertTrue(archive.getinfo('source/hour：minute/').is_dir())
+
+    @unittest.skipIf(os.name=='nt', 'Windows folders cannot contain ASCII colons')
+    def test_mapped_mac_zip_name_cannot_replace_a_distinct_member(self):
+        (self.source / '12:34').write_bytes(b'first')
+        (self.source / '12：34').write_bytes(b'second')
+        self.assertTrue(self.start(mac_names=True)['ok'])
+        result = self.request('archive-next')
+        self.assertFalse(result['ok'], result)
+        self.assertIn('would collide', result['error'])
+        self.assertFalse(self.work.exists())
+
+    def test_windows_client_does_not_use_mac_archive_limits(self):
+        with patch.object(file_host.shutil, 'disk_usage', side_effect=AssertionError('queried space')):
+            self.assertTrue(self.start(mac_client=False)['ok'])
+            self.assertTrue(self.request('archive-next', mac_client=False)['ready'])
+
+    def test_discarding_a_missing_job_retains_the_windows_client_error(self):
+        self.assertFalse(self.request('archive-drop',mac_client=False)['ok'])
+        self.assertTrue(self.request('archive-drop')['ok'])
+
+    def test_windows_client_start_still_reaps_legacy_workspace_names(self):
+        legacy = self.temporary / '.herdr-archive-legacy'
+        legacy.mkdir(mode=0o700)
+        lease = legacy / 'lease'
+        lease.touch()
+        past = time.time() - file_host.STALE_STAGE_SECONDS - 1
+        os.utime(lease,(past,past))
+        self.assertTrue(self.start()['ok'])
+        self.assertTrue(legacy.is_dir())
+        self.assertTrue(self.start(mac_client=False,token='e'*32)['ok'])
+        self.assertFalse(legacy.exists())

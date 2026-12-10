@@ -179,7 +179,7 @@ def codex_cli_week(response):
 def mac_codex_quota(home):
     # Ask the signed-in CLI for quota when it manages credentials in Keychain.
     exe = mac_cli(home, 'codex')
-    unavailable = {'code': 'codex_cli_unavailable', 'error': 'Check the signed-in Codex CLI on this Mac'}
+    unavailable = {'code': 'codex_cli_unavailable', 'error': 'Check the signed-in Codex CLI on this Mac', 'via': 'cli'}
     if exe is None:
         return unavailable
     try:
@@ -219,7 +219,8 @@ def mac_codex_quota(home):
             request({'id': 1, 'method': 'initialize', 'params': {
                 'clientInfo': {'name': 'herdr-mod-kit', 'version': '1'}}})
             request({'method': 'initialized'})
-            return codex_cli_week(request({'id': 2, 'method': 'account/rateLimits/read', 'params': {}}))
+            response = request({'id': 2, 'method': 'account/rateLimits/read', 'params': {}})
+            return {**codex_cli_week(response), 'via': 'cli'}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return unavailable
         finally:

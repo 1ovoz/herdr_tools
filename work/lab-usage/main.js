@@ -52,13 +52,18 @@ function cached(provider, host) {
   return oldHost === host && old?.[provider] ? {item:{...old[provider], at:old.at}} : {};
 }
 
+function usesMacCli(provider, item) {
+  return window()?.platform === "macos" && (provider === "antigravity" || item?.via === "cli");
+}
+
 function reading(provider, incoming, previous, now) {
   if (incoming.status === 429) {
     const retries = (previous?.retries || 0) + 1;
     const delay = Math.max(Math.min(3600, 600 * 2 ** Math.min(retries - 1, 3)), incoming.retry_after || 0);
     return {...previous, ...incoming, next:now + delay, retries};
   }
-  const next = provider === "claude" ? now + 300 : 0;
+  let next = provider === "claude" ? now + 300 : 0;
+  if (usesMacCli(provider, incoming)) next = now + (incoming.code === "agy_missing" ? 600 : 300);
   if (incoming.code === "collector_unreachable") return {...previous, ...incoming, next, status:null, retries:0};
   return {...incoming, at:Number.isFinite(incoming.at) ? incoming.at : now, next, retries:0};
 }
@@ -181,14 +186,15 @@ export default class LabUsage extends View {
     });
   }
 
-  refresh(cx, providers) {
+  refresh(cx, providers, manual = false) {
     const now = Date.now() / 1000;
     const id = String(now) + "-" + Math.random();
     const groups = new Map();
     for (const provider of providers) {
       const host = sourceHost(provider, this.config);
       const last = cached(provider, host);
-      if (last.item?.next > now || last.flight?.until > now) continue;
+      const retryCli = manual && usesMacCli(provider, last.item) && last.item?.status !== 429;
+      if ((!retryCli && last.item?.next > now) || last.flight?.until > now) continue;
       setShared(cacheKey(provider, host), {...last, flight:{id, until:now + 35}});
       if (!groups.has(host)) groups.set(host, []);
       groups.get(host).push(provider);
@@ -303,6 +309,7 @@ export default class LabUsage extends View {
     const canRefresh = this.panel && !checking() && window()?.active;
     if (canRefresh && this.request !== request) {
       this.request = request;
+      this.manualRefresh = true;
       this.loadConfig(cx);
     }
     if (this.config) {
@@ -319,7 +326,10 @@ export default class LabUsage extends View {
         this.hosts = hosts;
         this.pollRequested = false;
         // The status bar owns collection so closing a popup cannot cancel the user's request.
-        if (changed.length) this.refresh(cx, changed);
+        if (changed.length) {
+          this.refresh(cx, changed, this.manualRefresh);
+          this.manualRefresh = false;
+        }
       }
     }
     const loading = this.configError ? "Check usage configuration" : "Loading…";

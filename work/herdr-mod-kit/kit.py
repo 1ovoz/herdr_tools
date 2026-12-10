@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9.6'
+VERSION = '1.9.7'
 # The macOS staging step sets the target in its isolated copy.
 PACKAGE_TARGET = 'windows-x64'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
@@ -54,7 +54,7 @@ MOD_FILES = {
     MODS['pdf']: ('mod.json','main.js','pdf-geometry.js','document-annotations.js','document-play.js'),
     TABS_MOD: ('mod.json','main.js'), MODS['tabs']: ('mod.json','main.js'), LINKS_MOD: ('mod.json','link.js'),
 }
-COMMON_FILES = (*DOCUMENT_MODULES, 'bridge.py','file_host.py','html_preview.py','pdf_sandbox.py','pdf_worker.cs',
+COMMON_FILES = (*DOCUMENT_MODULES, 'git-program.js', 'bridge.py','file_host.py','html_preview.py','pdf_sandbox.py','pdf_worker.cs',
                 'kit_log.py','default-windows-keys.json')
 # Load only this logger's verified source. No package directory or cached bytecode enters sys.path.
 _log_path = ROOT/'common'/'kit_log.py'
@@ -146,6 +146,11 @@ def payload_records():
     return records
 
 
+def finder_metadata(item):
+    return (PACKAGE_TARGET == 'macos-arm64' and
+            (item.name == '.DS_Store' or item.name.startswith('._')) and item.is_file())
+
+
 def inspect_tree(base, relative, expected, *, require=True, dev_cache=False, required_names=None,
                  optional_root_files=()):
     """Check inventory and links. Optional unmanaged files are regular files at the tree root."""
@@ -169,7 +174,7 @@ def inspect_tree(base, relative, expected, *, require=True, dev_cache=False, req
                 continue
             entry=key.as_posix()
             if entry not in expected:
-                if entry in optional_root_files and item.is_file():
+                if finder_metadata(item) or entry in optional_root_files and item.is_file():
                     continue
                 raise KitError(f'unexpected_file: {relative}/{entry}')
             digest=expected[entry]
@@ -187,6 +192,8 @@ def module_sources(records,mod):
     shared=DOCUMENT_MODULES if mod in (MODS['transfer'],MODS['pdf']) else (
         ('actions.js','document-drag.js') if mod in (TABS_MOD,LINKS_MOD) else ())
     files.update({name:'common/'+name for name in shared})
+    if mod in (MODS['transfer'], SPACES_MOD) and 'common/git-program.js' in records:
+        files['git-program.js']='common/git-program.js'
     return files
 
 
@@ -218,6 +225,8 @@ def previous_caches(home, records):
             cached=Path(parent)/'__pycache__'
             for item in cached.iterdir():
                 check_target(home,item)
+                if finder_metadata(item):
+                    continue
                 match=re.fullmatch(r'(.+)\.cpython-\d+(?:\.opt-[12])?\.pyc',item.name)
                 if not match or not item.is_file() or not (cached.parent/(match[1]+'.py')).is_file():
                     raise KitError(f'unexpected_file: {item.relative_to(home)}')
@@ -740,7 +749,8 @@ def install_locked(options, home, app, core):
     layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
     previous_version=state.get('version')
     compatible_layout_upgrade=(previous_version, VERSION) in {
-        ('1.9.4', '1.9.5'), ('1.9.4', '1.9.6'), ('1.9.5', '1.9.6')
+        ('1.9.4', '1.9.5'), ('1.9.4', '1.9.6'), ('1.9.5', '1.9.6'),
+        ('1.9.4', '1.9.7'), ('1.9.5', '1.9.7'), ('1.9.6', '1.9.7'),
     }
     migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)
                     and features==tuple(state.get('features',())))
@@ -748,10 +758,11 @@ def install_locked(options, home, app, core):
         try:
             installed_layout=read_json(layout_path)
             layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
-            if features and previous_version==VERSION and align_installed_sheet_status(installed_layout,features):
-                layout_changed=True
-            if compatible_layout_upgrade and VERSION=='1.9.6' and 'usage' in features:
+            if previous_version in ('1.9.4','1.9.5') and VERSION in ('1.9.6','1.9.7') and 'usage' in features:
                 if update_usage_dimensions(installed_layout):
+                    layout_changed=True
+            if features and (previous_version==VERSION or VERSION=='1.9.7'):
+                if align_installed_sheet_status(installed_layout,features):
                     layout_changed=True
             if features and compatible_layout_upgrade:
                 for node in nodes(installed_layout):

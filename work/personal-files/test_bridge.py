@@ -15,6 +15,7 @@ import struct
 import zlib
 import unittest
 from unittest.mock import patch
+import zipfile
 import bridge
 
 class LocalRemote:
@@ -89,6 +90,24 @@ class Transfers(unittest.TestCase):
         bridge.mark_used(paths[1])
         bridge.prune_cache(self.local,r'\d+\.png',10,paths[2])
         self.assertEqual([p.exists() for p in paths],[False,True,True,True])
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS cache path policy')
+    def test_mac_preview_rejects_any_alias_below_the_profile_home(self):
+        cache_path=Path('data/personal-files')
+        for index in range(1,len(cache_path.parts)+1):
+            with self.subTest(part=cache_path.parts[index-1]):
+                home=self.root/f'home-{index}'
+                outside=self.root/f'outside-{index}'
+                outside.mkdir()
+                entry=home.joinpath(*cache_path.parts[:index])
+                entry.parent.mkdir(parents=True)
+                entry.symlink_to(outside,target_is_directory=True)
+                request={'action':'image','source':str(self.local/'missing.png'),'job':'f'*32}
+                command=[sys.executable,'-B',bridge.__file__,'--home',str(home),'--hc','unused',
+                         '--request',json.dumps(request)]
+                completed=subprocess.run(command,check=True,capture_output=True)
+                self.assertEqual(json.loads(completed.stdout)['code'],'cache')
+                self.assertEqual(list(outside.iterdir()),[])
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
@@ -620,6 +639,104 @@ subprocess.run(sys.argv[-4:],input=request,check=True)
         self.assertEqual(caught.exception.code,'cancelled')
         self.assertEqual(list(self.remote.iterdir()),[])
 
+    @unittest.skipIf(os.name=='nt','POSIX command fixture')
+    def test_remote_host_receives_the_desktop_platform_policy(self):
+        cli=self.root/'hc'
+        cli.write_text(f'#!{sys.executable}\n'
+                       'import json, sys\n'
+                       'print(json.dumps(dict(ok=True, mac_client=json.load(sys.stdin).get("mac_client"))))\n')
+        cli.chmod(0o700)
+        client=bridge.RemoteClient('fixture',str(cli))
+        for platform,expected in (('darwin',True),('win32',False)):
+            with self.subTest(platform=platform), patch.object(sys,'platform',platform):
+                self.assertIs(client.request('revision',path='/fixture')['mac_client'],expected)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS remote download cancellation')
+    def test_cancel_resumed_remote_download_interrupts_running_reads(self):
+        source=self.remote/'resume.bin'
+        source.write_bytes(b'a'*(4*1024)+b'b'*(4*1024)+b'c'*(4*1024))
+        target=self.downloads/source.name
+        target.write_bytes(b'existing destination')
+        marker=self.root/'cancel'
+        (self.root/'reads').mkdir()
+        cli=self.root/'hc'
+        cli.write_text(f'''#!{sys.executable}
+import json, os, sys, time
+from pathlib import Path
+payload=sys.stdin.buffer.read()
+request=json.loads(payload)
+if request['action']=='read':
+    Path({str(self.root/'reads')!r},str(os.getpid())).touch()
+    time.sleep(3)
+sys.exit(__import__('subprocess').run(sys.argv[-4:],input=payload,check=True).returncode)
+''')
+        cli.chmod(0o700)
+        class OneSlice(bridge.Control):
+            complete=False
+            def due(self):return self.complete
+        first=OneSlice()
+        def pause(done,total):first.complete=True
+        with patch.object(bridge,'CHUNK_STEPS',((4096,1),)):
+            checkpoint=bridge.download(self.client,str(source),self.downloads,overwrite=True,
+                                       progress=pause,control=first)['resume']
+        self.assertEqual(checkpoint['offset'],4096)
+        with patch.object(bridge,'CHUNK_STEPS',((4096,2),)), ThreadPoolExecutor(max_workers=1) as pool:
+            client=bridge.RemoteClient('fixture',str(cli))
+            result=pool.submit(bridge.download,client,str(source),self.downloads,overwrite=True,
+                               control=bridge.Control(marker),resume=checkpoint)
+            deadline=time.monotonic()+5
+            while len(list((self.root/'reads').iterdir()))<2 and time.monotonic()<deadline:time.sleep(0.02)
+            calls=list((self.root/'reads').iterdir())
+            self.assertEqual(len(calls),2,'Both resumed reads must be running before cancellation')
+            marker.touch()
+            with self.assertRaises(bridge.Failure) as caught:result.result(timeout=1.5)
+        self.assertEqual(caught.exception.code,'cancelled')
+        self.assertIsNone(caught.exception.resume)
+        self.assertEqual(target.read_bytes(),b'existing destination')
+        self.assertEqual(list(self.downloads.iterdir()),[target])
+        for call in calls:
+            with self.assertRaises(ProcessLookupError):os.kill(int(call.name),0)
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS remote archive cancellation')
+    def test_cancel_remote_zip_interrupts_delayed_start_and_next(self):
+        source=self.remote/'archive'
+        source.mkdir()
+        (source/'payload').write_text('new contents')
+        target=self.downloads/'archive.zip'
+        target.write_text('existing destination')
+        for delayed_action in ('archive-start','archive-next'):
+            with self.subTest(action=delayed_action):
+                job=self.root/delayed_action
+                job.mkdir()
+                started=job/'started'
+                cancel=job/'cancel'
+                cli=job/'hc'
+                cli.write_text(f'''#!{sys.executable}
+import json, os, subprocess, sys, time
+from pathlib import Path
+payload=sys.stdin.buffer.read()
+if json.loads(payload)['action']=={delayed_action!r}:
+    Path({str(started)!r}).write_text(str(os.getpid()))
+    time.sleep(3)
+subprocess.run(sys.argv[-4:],input=payload,check=True)
+''')
+                cli.chmod(0o700)
+                client=bridge.RemoteClient('fixture',str(cli))
+                resume=dict(kind='zip',filename=target.name,directory=str(target.parent))
+                with patch.dict(os.environ,{'TMPDIR':str(job),'XDG_STATE_HOME':str(job/'state')}), \
+                        ThreadPoolExecutor(max_workers=1) as pool:
+                    result=pool.submit(bridge.download_zip,client,str(source),lambda *args:None,
+                                       bridge.Control(cancel),resume,overwrite=True)
+                    deadline=time.monotonic()+5
+                    while not started.exists() and time.monotonic()<deadline:time.sleep(0.02)
+                    self.assertTrue(started.exists())
+                    cancel.touch()
+                    with self.assertRaises(bridge.Failure) as caught:result.result(timeout=1.5)
+                self.assertEqual(caught.exception.code,'cancelled')
+                self.assertEqual(target.read_text(),'existing destination')
+                self.assertEqual(list(job.glob('.herdr-archive-*')),[])
+                with self.assertRaises(ProcessLookupError):os.kill(int(started.read_text()),0)
+
     @unittest.skipIf(os.name == 'nt', 'POSIX remote finalization')
     def test_cancel_during_remote_verification_leaves_the_existing_destination(self):
         source=self.local/'replace.txt';source.write_text('new data')
@@ -1004,6 +1121,51 @@ subprocess.run(sys.argv[-4:],input=request,check=True)
                 bridge.open_download({'path':str(path),'zone_marked':index!=3})
             launch.assert_called_once()
             self.assertEqual(launch.call_args.args[0],['/usr/bin/open','--',str(paths[0])])
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS filename conversion')
+    def test_mac_download_displays_numbered_name_after_colon_collision(self):
+        source=self.remote/'12:30.txt'
+        source.write_text('new content')
+        marker=self.root/'cancel'
+        request=dict(source=str(source),directory=str(self.downloads))
+        target=self.downloads/'12：30.txt'
+        target.write_text('original')
+        # Run the remote protocol locally so the broker gets the remote filename and quarantine.
+        client=bridge.RemoteClient('fixture','unused')
+        with patch.object(client,'request',side_effect=lambda action,**fields:self.client.request(
+                action,**{key:value for key,value in fields.items() if not key.startswith('_')})):
+            with self.assertRaises(bridge.Failure) as caught:
+                bridge.download_file(client,request,lambda *args:None,bridge.Control(marker),None)
+            self.assertEqual(caught.exception.code,'exists')
+            result=bridge.download_file(client,{**request,'keep_both':True},lambda *args:None,
+                                        bridge.Control(marker),caught.exception.resume)
+        numbered=self.downloads/'12：30 (1).txt'
+        with patch.object(bridge,'open_local_path') as launch:
+            bridge.open_download(result)
+            launch.assert_called_once_with(numbered)
+        self.assertIn(numbered.name,result['message'])
+        self.assertEqual(Path(result['path']),numbered)
+        self.assertEqual(numbered.read_text(),'new content')
+        self.assertEqual(target.read_text(),'original')
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS ZIP filename conversion')
+    def test_mac_zip_reports_adjusted_names_and_keeps_the_directory_structure(self):
+        source=self.remote/'daily:logs'
+        nested=source/'server:1'
+        nested.mkdir(parents=True)
+        (nested/'12:30.txt').write_text('log entry')
+        (nested/'other.txt').write_text('separate ordinary file')
+        client=bridge.RemoteClient(None,'unused')
+        with patch.object(bridge,'choose_download_path',side_effect=lambda name,**options:self.downloads/name):
+            result=bridge.download_zip(client,str(source),lambda *args:None,bridge.Control())
+        target=self.downloads/'daily：logs.zip'
+        self.assertEqual(Path(result['path']),target)
+        self.assertIn(target.name,result['message'])
+        self.assertIn('3',result['message'])
+        with zipfile.ZipFile(target) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertEqual(archive.read('daily：logs/server：1/12：30.txt'),b'log entry')
+            self.assertEqual(archive.read('daily：logs/server：1/other.txt'),b'separate ordinary file')
 
     @unittest.skipUnless(os.name=='nt','Windows PNG export')
     def test_annotation_image_export_contains_only_selected_pixels(self):

@@ -1,6 +1,8 @@
 """Native decoder coverage with trusted local fixtures, including hosts denying nested Seatbelt."""
 from pathlib import Path
+import os
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -158,6 +160,64 @@ int main(int argc, char **argv) {
         jpeg.write_bytes(data[:2]+b'\xff\xe1'+struct.pack('>H',len(exif)+2)+exif+data[2:])
         oriented=bridge.render_image(jpeg,self.root/'cache')
         self.assertEqual((oriented['width'],oriented['height']),(2,8))
+
+    def test_preview_caches_create_and_repair_private_permissions(self):
+        self.trusted_fixture_worker()
+        from io import BytesIO
+        document=self.root/'read.pdf'
+        document.write_bytes(make_pdf(0))
+        picture=self.root/'read.png'
+        with picture.open('wb') as stream:
+            bridge.write_pdf_png(BytesIO(b'\xff\0\0\xff'),1,1,stream)
+        requests=(('pages',lambda folder:bridge.render_pdf(document,0,400,folder)),
+                  ('images',lambda folder:bridge.render_image(picture,folder)))
+        previous=os.umask(0o022)
+        self.addCleanup(os.umask,previous)
+        for name,render in requests:
+            with self.subTest(name=name):
+                folder=self.root/name
+                path=Path(render(folder)['image'])
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode),0o700)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+                before=path.read_bytes()
+                folder.chmod(0o755)
+                path.chmod(0o644)
+                self.assertEqual(Path(render(folder)['image']),path)
+                self.assertEqual(stat.S_IMODE(folder.stat().st_mode),0o700)
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode),0o600)
+                self.assertEqual(path.read_bytes(),before)
+
+    def test_image_preview_rejects_an_existing_aliased_cache(self):
+        self.trusted_fixture_worker()
+        from io import BytesIO
+        source=self.root/'read.png'
+        with source.open('wb') as stream:
+            bridge.write_pdf_png(BytesIO(b'\xff\0\0\xff'),1,1,stream)
+        outside=self.root/'outside'
+        outside.mkdir()
+        outside.chmod(0o755)
+        cache=self.root/'images'
+        cache.symlink_to(outside,target_is_directory=True)
+        with self.assertRaises(bridge.Failure) as caught:
+            bridge.render_image(source,cache)
+        self.assertEqual(caught.exception.code,'cache')
+        self.assertEqual(stat.S_IMODE(outside.stat().st_mode),0o755)
+        self.assertEqual(list(outside.iterdir()),[])
+        cache.unlink()
+        result=Path(bridge.render_image(source,cache)['image'])
+        result.unlink()
+        reference=outside/'private.png'
+        reference.write_bytes(source.read_bytes())
+        reference.chmod(0o644)
+        for link in (result.symlink_to,lambda path:os.link(path,result)):
+            with self.subTest(link=link):
+                link(reference)
+                with self.assertRaises(bridge.Failure) as caught:
+                    bridge.render_image(source,cache)
+                self.assertEqual(caught.exception.code,'cache')
+                self.assertEqual(stat.S_IMODE(reference.stat().st_mode),0o644)
+                self.assertEqual(reference.read_bytes(),source.read_bytes())
+                result.unlink()
 
     def test_private_sibling_and_loopback_denied_inside_production_profile(self):
         check=subprocess.run(['/usr/bin/sandbox-exec','-p','(version 1)(allow default)','/usr/bin/true'],

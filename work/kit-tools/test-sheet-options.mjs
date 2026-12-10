@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import vm from "node:vm";
 
@@ -8,6 +8,11 @@ const stagedRoot = staged && process.argv[process.argv.indexOf("--staged") + 1];
 const work = new URL("../", import.meta.url);
 const sourcePath = (name, source) => stagedRoot ? resolve(stagedRoot, `mods/herdr-kit-${name}/main.js`)
   : new URL(staged ? `herdr-mod-kit/mods/herdr-kit-${name}/main.js` : `${source}/main.js`, work);
+const gitModule = stagedRoot && [
+  resolve(stagedRoot,"mods/herdr-kit-spaces/git-program.js"), resolve(stagedRoot,"common/git-program.js"),
+].find(existsSync);
+const gitSource = readFileSync(gitModule || new URL("personal-files/git-program.js",work),"utf8")
+  .replace(/^import .*;\r?\n/gm,"").replace(/^export /gm,"");
 const ids = new Map();
 const calls = [];
 const sharedValues = new Map();
@@ -18,10 +23,11 @@ let agentRows = [];
 let terminalRows = [];
 let rooms = [];
 let active = true;
+let platform = "windows";
 let windowPresent = true;
 let now = 1800000000000;
 class Clock extends Date { static now() { return now; } }
-let machineCommand;
+let machineCommand, execCommand;
 const sidebar = { id: "sidebar", size: { px: 268 } };
 const leftMargin = { id: "sheet-left-margin", hidden: true };
 const layout = { children: [sidebar, leftMargin] };
@@ -53,8 +59,9 @@ function loadView(name, source) {
   const context = {
     View: class {}, div: element, h_flex: element, v_flex: element, svg: element, image: element,
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
-    Date: Clock, layout: () => layout, window: () => windowPresent ? { platform: "windows", active } : null, props: () => props,
+    Date: Clock, layout: () => layout, window: () => windowPresent ? { platform, active } : null, props: () => props,
     hc: args => machineCommand([...args]),
+    exec: (program,args,options) => execCommand(program,args,options),
     theme: () => ({}), shared: key => sharedValues.get(key), setShared: (key, value) => sharedValues.set(key, value),
     run: (command, args) => calls.push([command, { ...args }]),
     localStorage: {
@@ -66,7 +73,7 @@ function loadView(name, source) {
     spaces: () => rooms, panes: () => [], machines: () => [], agents: () => agentRows, terminals: () => terminalRows,
     focused: () => null, setAgentOrder() {},
   };
-  const Type = vm.runInNewContext(code + "\nTestView", context);
+  const Type = vm.runInNewContext((name === "spaces" ? gitSource + "\n" : "") + code + "\nTestView", context);
   return new Type();
 }
 
@@ -106,6 +113,56 @@ assert.deepEqual(calls.splice(0), [
 ]);
 
 const spaces = loadView("spaces", "kit-spaces");
+platform = "macos";
+for (const candidate of ["", "/opt/homebrew/bin/git"]) {
+  const gitView = loadView("spaces","kit-spaces");
+  gitView.refreshMachines = () => {};
+  gitView.watch = () => {};
+  gitView.init({},cx);
+  const programs = [];
+  let resolveProbe;
+  execCommand = (program,args,{on,timeout}) => {
+    programs.push({program,on});
+    if (program === "/bin/sh") {
+      assert.ok(timeout > 0);
+      return new Promise(resolve => { resolveProbe = resolve; });
+    }
+    const output = {
+      "--show-toplevel":"/workspace/project\n",
+      "--git-common-dir":"/workspace/project/.git\n",
+      "HEAD":"refs/heads/main\n",
+      "HEAD...@{upstream}":"0 0\n",
+    };
+    return Promise.resolve({code:0,stdout:output[args.at(-1)],stderr:""});
+  };
+  const local = JSON.stringify([null,"/workspace/project"]);
+  const second = JSON.stringify([null,"/workspace/second"]);
+  const bothLocal = [gitView.check(local,cx),gitView.check(second,cx)];
+  assert.deepEqual(programs,[{program:"/bin/sh",on:undefined}],
+    "Concurrent Spaces checks start one preflight and avoid the Apple Git shim");
+  resolveProbe({code:0,stdout:candidate ? candidate + "\n" : ""});
+  await Promise.all(bothLocal);
+  await gitView.check(local,cx);
+  assert.deepEqual(new Set(programs.map(call=>call.program)),new Set(["/bin/sh",...(candidate ? [candidate] : [])]));
+  assert.equal(gitView.git[local]?.branch,candidate ? "main" : undefined,"Homebrew Git still supplies local branch information");
+  assert.equal(gitView.unsure.has(local),false,"An unavailable local tool does not retry as a disconnected machine");
+  const remote = JSON.stringify(["lab","/workspace/project"]);
+  await gitView.check(remote,cx);
+  assert.equal(gitView.git[remote].branch,"main");
+  assert.deepEqual(programs.slice(-4),Array(4).fill({program:"git",on:"lab"}));
+}
+platform = "windows";
+if (!staged || stagedRoot) {
+  platform = "macos";
+  const idle = loadView("spaces", "kit-spaces");
+  idle.refreshMachines = () => {};
+  let next, delay;
+  const timerCx = {timer:{after:(ms,fn)=>{ delay=ms; next=fn; }}, notify() {}};
+  idle.init({}, timerCx);
+  next(timerCx);
+  assert.equal(delay,1000,"An idle Mac Spaces view checks once per second");
+  platform = "windows";
+}
 const room = { id: "local/a", active: true, name: "Project", tabs: [] };
 rooms = [room];
 spaces.refreshMachines = () => {};
