@@ -55,6 +55,33 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+const RECONNECT_KEY = "machines.reconnecting";
+const BACKUP_NAME = /^herdr-reconnect-[0-9a-z]{8,24}$/;
+
+const safeValue = value => typeof value === "string" && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value);
+const safeName = name => safeValue(name) && !name.startsWith("-");
+
+function connection(machine) {
+  const target = typeof machine?.via === "string" ? machine.via : machine?.target;
+  if (!safeValue(target) || (!machine.via && /\s|(^|@)-/.test(target))
+    || (machine.session && !safeValue(machine.session))) return null;
+  return {target, via:Boolean(machine.via), session:machine.session || undefined, temporary:machine.temporary === true};
+}
+
+const reconnectIdentity = machine => JSON.stringify([machine?.name, connection(machine), machine?.why]);
+
+async function machineList() {
+  const result = await hc(["machine", "ls", "--json"]);
+  if (result.code !== 0) throw new Error("Could not read machine registrations");
+  const list = JSON.parse(result.stdout).machines;
+  if (!Array.isArray(list)) throw new Error("Invalid machine list");
+  return list;
+}
+
+async function machineChange(action, ...args) {
+  const result = await hc(["machine", action, "--json", ...args]);
+  if (result.code !== 0) throw new Error("Could not change machine registration");
+}
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -113,18 +140,30 @@ export default class Spaces extends View {
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
     this.machines = [];
+    this.machineRevision = 0;
+    this.reconnecting = Object.create(null);
     try {
-      this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
-      if (!this.reconnecting || typeof this.reconnecting !== "object" || Array.isArray(this.reconnecting)) this.reconnecting = {};
-      for (const state of Object.values(this.reconnecting)) state.busy = false;
-    } catch { this.reconnecting = {}; }
+      const saved = JSON.parse(localStorage.getItem(RECONNECT_KEY) ?? "{}");
+      for (const [name, repair] of Object.entries(saved ?? {})) {
+        if (!safeName(name) || !repair) continue;
+        if (typeof repair.backup === "string" && BACKUP_NAME.test(repair.backup) && repair.backup !== name) {
+          this.reconnecting[name] = {backup:repair.backup};
+        } else {
+          // A previous release may already have removed the only Core registration.
+          const orphan = connection(repair.orphan ?? (repair.removed === true ? repair.machine : null));
+          if (orphan) this.reconnecting[name] = {orphan};
+        }
+      }
+    } catch {}
+    try { this.saveReconnects(); } catch {}
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
     const poll = cx => {
-      this.checkNew(cx);
-      cx.timer.after(window().active ? 250 : 3000, poll);
+      const active = window()?.active;
+      this.refreshMachines(cx);
+      if (active) this.checkNew(cx);
+      cx.timer.after(active ? 250 : 3000, poll);
     };
     cx.timer.after(250, poll);
   }
@@ -172,7 +211,7 @@ export default class Spaces extends View {
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (window().active) {
+    if (window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
         if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
@@ -188,9 +227,37 @@ export default class Spaces extends View {
   }
 
   refreshMachines(cx) {
-    cx.spawn(async cx => {
-      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
+    if (!window()?.active) { this.machineRefreshAt = 0; return; }
+    if (this.machineDrawPending) {
+      this.machineDrawPending = false;
       cx.notify();
+    }
+    if (this.refreshingMachines || Date.now() < (this.machineRefreshAt ?? 0)) return;
+    this.refreshingMachines = true;
+    this.machineRefreshAt = Date.now() + 15000;
+    const revision = this.machineRevision;
+    cx.spawn(async cx => {
+      try {
+        const list = await machineList();
+        if (revision !== this.machineRevision) return;
+        const names = new Set(list.map(machine => machine.name));
+        let changed = false;
+        for (const [name, repair] of Object.entries(this.reconnecting)) {
+          if (repair.busy || !(repair.backup || repair.orphan) || !names.has(name) || names.has(repair.backup)) continue;
+          delete this.reconnecting[name];
+          try { this.saveReconnects(name); } catch {}
+          changed = true;
+        }
+        const visible = list.filter(machine => !machine.temporary);
+        if (JSON.stringify(visible) !== JSON.stringify(this.machines)) {
+          this.machines = visible;
+          changed = true;
+        }
+        if (changed) {
+          if (window()?.active) cx.notify();
+          else this.machineDrawPending = true;
+        }
+      } catch {} finally { this.refreshingMachines = false; }
     });
   }
 
@@ -198,53 +265,122 @@ export default class Spaces extends View {
     return machine?.state === "unreachable" && /^a different core answers there \("[^"]+"\)$/.test(machine.why ?? "");
   }
 
+  saveReconnects(name) {
+    const saved = Object.create(null);
+    if (name !== undefined) {
+      try { Object.assign(saved, JSON.parse(localStorage.getItem(RECONNECT_KEY))); } catch {}
+    }
+    for (const key of name === undefined ? Object.keys(this.reconnecting) : [name]) {
+      const state = this.reconnecting[key];
+      if (state?.backup) saved[key] = {backup:state.backup};
+      else if (state?.orphan) saved[key] = {orphan:state.orphan};
+      else delete saved[key];
+    }
+    const previous = localStorage.getItem(RECONNECT_KEY);
+    if (Object.keys(saved).length) {
+      const updated = JSON.stringify(saved);
+      if (updated !== previous) localStorage.setItem(RECONNECT_KEY, updated);
+    } else if (previous != null) localStorage.removeItem(RECONNECT_KEY);
+  }
+
   reconnect(machine, cx) {
     const name = machine.name;
-    if (this.reconnecting[name]?.busy) return;
-    const identity = JSON.stringify([name, machine.target, machine.why, machine.via]);
+    const spec = connection(machine);
+    if (!safeName(name) || !spec || this.reconnecting[name]?.busy) return;
+    const identity = reconnectIdentity(machine);
     if (this.confirmReconnect !== identity) {
       this.confirmReconnect = identity;
       cx.notify();
       return;
     }
     this.confirmReconnect = null;
-    const state = this.reconnecting[name] ??= { machine, removed: false };
+    this.confirmDiscard = null;
+    const state = this.reconnecting[name] ??= {};
     state.busy = true;
+    this.machineRevision++;
     state.error = null;
-    localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+    cx.notify();
+    cx.spawn(async cx => {
+      let adding = false;
+      try {
+        const list = await machineList();
+        const original = list.find(entry => entry.name === name);
+        const backup = state.backup && list.find(entry => entry.name === state.backup);
+        const live = original ?? (backup && {...backup, name});
+        if (original && backup) throw new Error("Two registrations need review");
+        if (live) {
+          if (!this.rebuilt(live) || reconnectIdentity(live) !== identity) throw new Error("Registration changed");
+        } else if (!state.orphan || JSON.stringify(state.orphan) !== JSON.stringify(spec)) {
+          throw new Error("Registration missing");
+        }
+        if (original) {
+          // Keep the prior Core registration until its replacement succeeds. A
+          // restart can recover its connection settings from the saved alias.
+          const alias = `herdr-reconnect-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+          if (list.some(entry => entry.name === alias)) throw new Error("Backup name already in use");
+          state.backup = alias;
+          this.saveReconnects(name);
+          await localStorage.flush?.();
+          await machineChange("rename", "--", name, alias);
+        }
+        const args = [`--name=${name}`];
+        if (spec.session) args.push(`--session=${spec.session}`);
+        if (spec.temporary) args.push("--temp");
+        if (spec.via) args.push(`--via=${spec.target}`);
+        else args.push("--", spec.target);
+        adding = true;
+        await machineChange("add", ...args);
+        adding = false;
+        if (state.backup) await machineChange("rm", "--", state.backup);
+        delete this.reconnecting[name];
+      } catch {
+        state.error = "Could not reconnect. Check Machines in Settings.";
+        if (adding && state.backup) {
+          try {
+            const list = await machineList();
+            if (!list.some(entry => entry.name === name) && list.some(entry =>
+              entry.name === state.backup && JSON.stringify(connection(entry)) === JSON.stringify(spec))) {
+              await machineChange("rename", "--", state.backup, name);
+              delete state.backup;
+            }
+          } catch {}
+        }
+      } finally {
+        state.busy = false;
+        this.machineRevision++;
+        this.machineRefreshAt = 0;
+        this.refreshMachines(cx);
+        cx.notify();
+        try { this.saveReconnects(name); } catch {}
+      }
+    });
+  }
+
+  restoreRegistration(name, cx) {
+    const state = this.reconnecting[name];
+    if (!state?.backup || state.busy) return;
+    state.busy = true;
+    this.machineRevision++;
+    this.confirmReconnect = null;
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const ask = async args => {
-          const r = await hc([...args, "--json"]);
-          if (r.code !== 0) {
-            let error;
-            try { error = JSON.parse(r.stdout || r.stderr).error?.message; } catch {}
-            throw new Error(error || r.stderr || r.stdout || "Couldn't connect.");
-          }
-        };
-        if (!state.removed) {
-          await ask(["machine", "rm", name]);
-          state.removed = true;
-          localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+        const list = await machineList();
+        if (list.some(entry => entry.name === name) || !list.some(entry => entry.name === state.backup)) {
+          throw new Error("Registration changed");
         }
-        const args = ["machine", "add"];
-        if (machine.via) args.push("--via", machine.target);
-        else args.push(machine.target);
-        args.push("--name", name);
-        if (machine.session) args.push("--session", machine.session);
-        if (machine.temporary) args.push("--temp");
-        await ask(args);
-        this.folded.delete(name);
-        localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
+        await machineChange("rename", "--", state.backup, name);
         delete this.reconnecting[name];
-      } catch (e) {
-        state.error = String(e.message ?? e);
+        this.saveReconnects(name);
+      } catch {
+        state.error = "Could not restore registration. Check Machines in Settings.";
+      } finally {
         state.busy = false;
+        this.machineRevision++;
+        this.machineRefreshAt = 0;
+        this.refreshMachines(cx);
+        cx.notify();
       }
-      localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
-      this.refreshMachines(cx);
-      cx.notify();
     });
   }
 
@@ -386,7 +522,9 @@ export default class Spaces extends View {
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
     let before = 0;
-    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
+    const backups = new Set(Object.values(this.reconnecting).map(repair => repair.backup).filter(Boolean));
+    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])]
+      .filter(name => !backups.has(name)).sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
@@ -402,9 +540,12 @@ export default class Spaces extends View {
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
-      const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
+      const registered = this.machines.find(k => k.name === m);
+      const backup = repair?.backup && this.machines.find(k => k.name === repair.backup);
+      const machine = registered ?? (backup || repair?.orphan ? {...(backup ?? repair.orphan), name:m} : null);
       const connected = !m || machine?.state === "connected";
       const rebuilt = this.rebuilt(machine) || !!repair;
+      const canReconnect = safeName(m) && connection(machine) && !(registered && backup) && (this.rebuilt(machine) || repair?.orphan);
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
       const icon = svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
@@ -429,9 +570,30 @@ export default class Spaces extends View {
             .child(div().max_w(140).truncate().tooltip(machine?.why || "").child(repair?.error || machine?.why || "rebuilt ·"))
             .child(div().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted)
               .hover(s => s.text_color(t.foreground))
-              .tooltip(repair?.error || [machine.name, machine.target, machine.why, "Click twice to replace this registration."].filter(Boolean).join("\n"))
-              .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
-              .child(repair?.busy ? "Connecting…" : this.confirmReconnect === JSON.stringify([m,machine.target,machine.why,machine.via]) ? "Confirm replacement" : "Connect"))))
+              .tooltip(repair?.error || [machine?.name, canReconnect ? machine.target : null, machine?.why,
+                canReconnect ? "Click twice to replace this registration." : "Review this registration in Settings."].filter(Boolean).join("\n"))
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                if (canReconnect) this.reconnect(machine, cx);
+                else if (!repair?.busy) run("app.settings", {section:"machines"});
+              })
+              .child(repair?.busy ? "Connecting…" : !canReconnect ? "Settings"
+                : this.confirmReconnect === reconnectIdentity(machine) ? "Confirm replacement" : repair?.error ? "Retry" : "Connect"))
+            .when(backup && !registered && !repair?.busy, row => row.child(div().id(`machine-restore-${m}`).cursor_pointer()
+              .tooltip("Restore the prior registration under its original name.")
+              .on_click((_e, cx) => { cx.stop_propagation(); this.restoreRegistration(m, cx); }).child("Restore")))
+            .when(repair?.orphan && !registered && !repair.busy, row => row.child(div().id(`machine-discard-${m}`).cursor_pointer()
+              .tooltip("Discard the saved settings for this already removed registration.")
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.confirmReconnect = null;
+                if (this.confirmDiscard === m) {
+                  delete this.reconnecting[m];
+                  this.saveReconnects(m);
+                  this.confirmDiscard = null;
+                } else this.confirmDiscard = m;
+                cx.notify();
+              }).child(this.confirmDiscard === m ? "Confirm discard" : "Discard")))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
@@ -443,7 +605,7 @@ export default class Spaces extends View {
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
         .when(!collapsed, el => el.child(svg("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
-      if (!collapsed && rebuilt) { before += 1; return [head]; }
+      if (!collapsed && !connected && rebuilt) { before += 1; return [head]; }
       const cell = collapsed ? railCell : (el) => el;
       const guidance = !collapsed && login ? [v_flex().px(8).pb(6).gap(3).flex_none()
         .child(div().text_size(11).text_color(t.blocked).child("needs a login: run"))
