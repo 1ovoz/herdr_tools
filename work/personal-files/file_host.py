@@ -1,6 +1,7 @@
 import base64,ctypes,errno,hashlib,json,os,re,shutil,sys,tempfile,stat,time
 import zipfile
 import zlib
+import unicodedata
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 # Windows also reserves device names with extensions, spaces, and superscript digits.
@@ -12,6 +13,8 @@ WINDOWS_INVALID_LEAF = (
 # One call carries one chunk. herdr-core accepts at most 8 MB piped in or out, base64 included.
 CHUNK = 4 * 1024 * 1024
 STALE_STAGE_SECONDS = 24 * 3600
+STAGE_SWEEP_BATCH = 16
+UNSUPPORTED_STAGE_LOCK = (errno.ENOTSUP,errno.EOPNOTSUPP,errno.ENOSYS)
 # ZipFile keeps an in-memory central directory. Bound both the member count and long path names.
 ARCHIVE_SLICE_BYTES = 32 * 1024**2
 ARCHIVE_SLICE_SECONDS = 1.5
@@ -73,7 +76,12 @@ def archive_entry(source, member):
         yield path,name,parent,info
 
 def queue_member(db, state, member):
-    if re.search(WINDOWS_INVALID_LEAF,member.rsplit('/',1)[-1]):
+    leaf=member.rsplit('/',1)[-1]
+    if state.get('mac_names'):
+        # Keep relative names safe for ZIP readers that treat backslashes as separators.
+        if leaf in ('','.','..') or re.search(r'[:\\\x00-\x1f]',leaf):
+            raise ValueError('A name in this folder cannot be safely extracted: '+member)
+    elif re.search(WINDOWS_INVALID_LEAF,leaf):
         raise ValueError('A name in this folder cannot be safely extracted on Windows: '+member)
     state['entries']+=1
     state['names']+=len(member.encode('utf8'))+1
@@ -102,9 +110,9 @@ def write_member(db, state, output, member, work, deadline, byte_limit):
                 raise ValueError('The source changed while creating the ZIP. Retry.')
             return True
         if directory and state.get('file'):raise ValueError('A file changed while creating the ZIP. Retry.')
-        folded=member.casefold()
+        folded=(unicodedata.normalize('NFC',member) if state.get('mac_names') else member).casefold()
         if db.execute('SELECT 1 FROM members WHERE folded=?',(folded,)).fetchone():
-            raise ValueError('Names in this folder would collide when extracted on Windows: '+member)
+            raise ValueError('Names in this folder would collide on a case-insensitive filesystem: '+member)
         item=zip_entry(member,directory,info.st_mtime)
         start=output.tell()
         if directory:
@@ -228,7 +236,8 @@ def archive_request(q):
         try:
             (work/'lease').touch()
             (work/'folder.zip').touch()
-            state=dict(source=str(source),exclude=q.get('exclude',''),next=1,done=0,end=0,entries=0,names=0)
+            state=dict(source=str(source),exclude=q.get('exclude',''),next=1,done=0,end=0,entries=0,names=0,
+                       mac_names=q.get('mac_names') is True)
             with closing(sqlite3.connect(work/'queue')) as db, db:
                 db.execute('CREATE TABLE job (state TEXT)')
                 db.execute('CREATE TABLE members (id INTEGER PRIMARY KEY, name TEXT, header INTEGER, '
@@ -252,14 +261,19 @@ def archive_request(q):
 def revision(p):
     s=p.stat()
     return [s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev]
-def html_resource(source, member):
+def html_resource(source, member, *, document=False):
     # member is relative to the selected HTML file's folder, on the source machine.
     if source.suffix.lower() not in ('.htm', '.html'):
         raise ValueError('Select an HTML file.')
-    parts = member.split('/')
-    if (len(member) > 2048 or len(parts) > 32 or
-            any(re.search(WINDOWS_INVALID_LEAF, part) for part in parts)):
-        raise ValueError('Invalid HTML resource path.')
+    if document:
+        member = source.name  # Interpret the selected path on its own host.
+    if not document or os.name == 'nt':
+        if not isinstance(member, str):
+            raise ValueError('Invalid HTML resource path.')
+        parts = member.split('/')
+        if (len(member) > 2048 or len(parts) > 32 or
+                any(re.search(WINDOWS_INVALID_LEAF, part) for part in parts)):
+            raise ValueError('Invalid HTML resource path.')
     with archive_entry(source.parent, 'root/' + member) as (_, name, parent_fd, info):
         if not stat.S_ISREG(info.st_mode) or archive_link(info):
             raise ValueError('HTML resources must be regular files.')
@@ -326,6 +340,7 @@ def creation_time(info,path=None):
     birth=getattr(info,'st_birthtime_ns',0)
     if birth:return birth
     if os.name=='nt':return info.st_ctime_ns  # Before Python 3.12, Windows exposed creation through st_ctime.
+    if sys.platform=='darwin':return round(getattr(info,'st_birthtime',0)*10**9)
     if path is None or not sys.platform.startswith('linux'):return 0
     # Python on Linux omits btime even on filesystems that return it through statx(2).
     # The Linux statx ABI reserves 256 bytes; stx_btime is at offset 80.
@@ -341,22 +356,86 @@ def creation_time(info,path=None):
     return sec*10**9+nsec
 
 def stage_identity(s,path=None):return [s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,creation_time(s,path)]
-def open_stage(p,expected,flags,birth=0):
+
+def protect_stage(path, fd, exclusive=False):
+    if os.name=='nt':return
+    import fcntl
+    try:
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB if exclusive else fcntl.LOCK_SH)
+    except OSError as error:
+        # A volume without advisory locks is also ineligible for the stale-file sweep.
+        if exclusive or error.errno not in UNSUPPORTED_STAGE_LOCK:raise
+    if not os.path.samestat(os.fstat(fd),path.lstat()):
+        raise ValueError('Temporary file was replaced')
+
+def pin_stage(path):
+    if os.name=='nt':return None   # Keep Windows sharing and replacement semantics.
+    fd=os.open(path,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        protect_stage(path,fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+def open_stage(p,expected,flags,birth=0,exclusive=False):
     # `expected` is a whole identity, or only its device and inode when chunks arrive out of order.
     if p.is_symlink():raise ValueError('Temporary file was replaced')
-    fd=os.open(p,flags|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0))
-    s=os.fstat(fd)
-    mine=not hasattr(os,'geteuid') or s.st_uid==os.geteuid()
-    seen=stage_identity(s,fd)
-    previous=list(expected)
-    if len(previous)==5 and previous[-1]==0:previous.pop()  # Old Linux resume data had no creation time.
-    if (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or not mine or len(previous)<2 or
-            seen[:len(previous)]!=previous or (birth and birth!=seen[-1])):
-        os.close(fd);raise ValueError('Temporary file was replaced')
+    if os.name!='nt' and flags&os.O_WRONLY:flags=(flags&~os.O_WRONLY)|os.O_RDWR
+    fd=os.open(p,flags|getattr(os,'O_NOFOLLOW',0)|getattr(os,'O_BINARY',0)|getattr(os,'O_NONBLOCK',0))
+    try:
+        protect_stage(p,fd,exclusive)
+        s=os.fstat(fd)
+        mine=not hasattr(os,'geteuid') or s.st_uid==os.geteuid()
+        seen=stage_identity(s,fd)
+        previous=list(expected)
+        if len(previous)==5 and previous[-1]==0:previous.pop()  # Old Linux resume data had no creation time.
+        if (not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or not mine or len(previous)<2 or
+                seen[:len(previous)]!=previous or (birth and birth!=seen[-1])):
+            raise ValueError('Temporary file was replaced')
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 def default_mode():
     mask=os.umask(0);os.umask(mask)
     return 0o666&~mask
+
+def copy_mac_acl(source_fd, target_fd):
+    # Clear any ACL inherited by the new inode when the original has no extended ACL.
+    extended_acl=0x100
+    unsupported=(errno.ENOTSUP,errno.EOPNOTSUPP)
+    libc=ctypes.CDLL(None,use_errno=True)
+    get=libc.acl_get_fd_np
+    get.argtypes=[ctypes.c_int,ctypes.c_int];get.restype=ctypes.c_void_p
+    set_acl=libc.acl_set_fd_np
+    set_acl.argtypes=[ctypes.c_int,ctypes.c_void_p,ctypes.c_int];set_acl.restype=ctypes.c_int
+    init=libc.acl_init
+    init.argtypes=[ctypes.c_int];init.restype=ctypes.c_void_p
+    free=libc.acl_free
+    free.argtypes=[ctypes.c_void_p]
+    acl=get(source_fd,extended_acl) if source_fd is not None else None
+    has_acl=bool(acl)
+    if not has_acl:
+        if source_fd is not None:
+            code=ctypes.get_errno()
+            if code not in (errno.ENOENT,*unsupported):
+                raise OSError(code,'Cannot read the original ACL.')
+        acl=init(0)
+        if not acl:raise OSError(ctypes.get_errno(),'Cannot initialize an empty ACL.')
+    try:
+        if set_acl(target_fd,acl,extended_acl)!=0:
+            code=ctypes.get_errno()
+            if has_acl or code not in unsupported:
+                raise OSError(code,'Cannot preserve the file ACL.')
+    finally:
+        free(acl)
+
+def check_destination(target, expected, directory=None):
+    current=target.lstat() if directory is None else os.stat(target.name,dir_fd=directory,follow_symlinks=False)
+    if expected.st_ctime_ns!=current.st_ctime_ns or not os.path.samestat(expected,current):
+        raise ValueError('Destination changed; retry.')
+
 def prepare_publish(fd, target, overwrite):
     """Apply access metadata to the new inode before it becomes visible."""
     if os.name=='nt':
@@ -369,19 +448,26 @@ def prepare_publish(fd, target, overwrite):
         if old is not None:
             if not stat.S_ISREG(old.st_mode):
                 raise ValueError('Only a regular file can be replaced.')
-            if not sys.platform.startswith('linux') or not hasattr(os,'listxattr'):
+            mac=sys.platform=='darwin'
+            if not mac and (not sys.platform.startswith('linux') or not hasattr(os,'listxattr')):
                 raise ValueError('Cannot verify the existing access controls on this host.')
             with os.fdopen(os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as current:
                 original=current.fileno()
                 if not os.path.samestat(old,os.fstat(original)):
                     raise ValueError('Destination changed; retry.')
-                existing=os.listxattr(original)
+                existing=[] if mac else os.listxattr(original)
                 if 'security.capability' in existing:
                     raise ValueError('Cannot replace a file with Linux capabilities.')
+                if mac and old.st_mode&(stat.S_ISUID|stat.S_ISGID):
+                    raise ValueError('Cannot replace a file with set-user-ID or set-group-ID permissions.')
                 staged=os.fstat(fd)
                 if (staged.st_uid,staged.st_gid)!=(old.st_uid,old.st_gid):
                     os.fchown(fd,old.st_uid,old.st_gid)
-                os.fchmod(fd,old.st_mode & 0o777)
+                os.fchmod(fd,stat.S_IMODE(old.st_mode) if mac else old.st_mode & 0o777)
+                if mac:
+                    copy_mac_acl(original,fd)
+                    check_destination(target,old)
+                    return old
                 attrs=set(existing)|set(os.listxattr(fd))
                 for name in attrs:
                     if name=='security.selinux' or ('acl' in name.lower() and name.startswith(('system.','security.','trusted.'))):
@@ -391,8 +477,7 @@ def prepare_publish(fd, target, overwrite):
                                 os.setxattr(fd,name,value)
                         else:
                             os.removexattr(fd,name)
-                if old.st_ctime_ns!=target.lstat().st_ctime_ns or not os.path.samestat(old,target.lstat()):
-                    raise ValueError('Destination changed; retry.')
+                check_destination(target,old)
             return
     os.fchmod(fd,default_mode())
 
@@ -409,6 +494,10 @@ def stage_registry():
     db=sqlite3.connect(directory/'stages.sqlite3')
     try:
         db.execute('CREATE TABLE IF NOT EXISTS stages (folder TEXT, name TEXT, identity TEXT NOT NULL, PRIMARY KEY(folder,name))')
+        if os.name!='nt':
+            db.execute('CREATE TABLE IF NOT EXISTS upload_verifications (folder TEXT, name TEXT, proof TEXT NOT NULL, PRIMARY KEY(folder,name))')
+            db.execute('''CREATE TRIGGER IF NOT EXISTS discard_upload_verification AFTER DELETE ON stages
+                          BEGIN DELETE FROM upload_verifications WHERE folder=OLD.folder AND name=OLD.name; END''')
     except BaseException:
         db.close()
         raise
@@ -417,10 +506,35 @@ def stage_registry():
 def record_identity(info,path):
     return json.dumps([info.st_dev,info.st_ino,creation_time(info,path),info.st_uid])
 
+def clear_upload_verification(part):
+    if os.name=='nt':return
+    key=(str(part.parent.resolve()),part.name)
+    with closing(stage_registry()) as db, db:
+        # The chunk holds a shared file lock. A verifier needs the exclusive lock to record a proof.
+        if db.execute('SELECT 1 FROM upload_verifications WHERE folder=? AND name=?',key).fetchone():
+            db.execute('DELETE FROM upload_verifications WHERE folder=? AND name=?',key)
+
+def upload_verification(part,fd,info,target,q,save):
+    identity=record_identity(info,fd)
+    proof=json.dumps([str(target),q['overwrite'],q.get('quarantine') is True,q['sha256'],
+                      info.st_size,info.st_mtime_ns,info.st_ctime_ns])
+    key=(str(part.parent.resolve()),part.name,identity)
+    with closing(stage_registry()) as db, db:
+        if save:
+            result=db.execute('''INSERT OR REPLACE INTO upload_verifications
+                                 SELECT folder,name,? FROM stages WHERE folder=? AND name=? AND identity=?''',(proof,*key))
+            if result.rowcount==1:return
+        else:
+            row=db.execute('''SELECT proof FROM upload_verifications JOIN stages USING(folder,name)
+                              WHERE folder=? AND name=? AND identity=?''',key).fetchone()
+            if row==(proof,):return
+    raise ValueError('The temporary upload must be verified before publication. Retry the upload.')
+
 def new_stage(folder,prefix):
     sweep_stale(folder)
     fd,name=tempfile.mkstemp(prefix=prefix,suffix='.part',dir=folder)
     try:
+        protect_stage(Path(name),fd)
         with closing(stage_registry()) as db, db:
             db.execute('INSERT OR REPLACE INTO stages VALUES (?,?,?)',
                        (str(folder.resolve()),Path(name).name,record_identity(os.fstat(fd),fd)))
@@ -446,6 +560,9 @@ def finish_stage(path, remove=False):
         db.execute('DELETE FROM stages WHERE folder=? AND name=?',(folder,path.name))
 
 def sweep_stale(folder):
+    if os.name!='nt':
+        sweep_registered_stages()
+        return
     directory=str(folder.resolve())
     cutoff=time.time()-STALE_STAGE_SECONDS
     with closing(stage_registry()) as db, db:
@@ -465,6 +582,61 @@ def sweep_stale(folder):
             except OSError:continue
             db.execute('DELETE FROM stages WHERE folder=? AND name=?',(directory,name))
 
+def sweep_registered_stages():
+    # A rotating rowid cursor bounds each pass and lets it advance past busy or unavailable folders.
+    with closing(stage_registry()) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS sweep_cursor (id INTEGER PRIMARY KEY, last_row INTEGER NOT NULL)')
+        row=db.execute('SELECT last_row FROM sweep_cursor WHERE id=1').fetchone()
+        cursor=row[0] if row else 0
+        query='SELECT rowid,folder,name,identity FROM stages WHERE rowid>? ORDER BY rowid LIMIT ?'
+        batch=db.execute(query,(cursor,STAGE_SWEEP_BATCH)).fetchall()
+        if not batch and cursor:batch=db.execute(query,(0,STAGE_SWEEP_BATCH)).fetchall()
+        cursor=batch[-1][0] if len(batch)==STAGE_SWEEP_BATCH else 0
+        db.execute('INSERT OR REPLACE INTO sweep_cursor VALUES (1,?)',(cursor,))
+    cutoff=time.time()-STALE_STAGE_SECONDS
+    reaped=[]
+    for _,folder,name,identity in batch:
+        try:
+            if reap_stage(Path(folder),name,identity,cutoff):reaped.append((folder,name,identity))
+        except (OSError,ValueError):
+            continue  # The directory may be disconnected, changing or temporarily inaccessible.
+    if reaped:
+        with closing(stage_registry()) as db, db:
+            db.executemany('DELETE FROM stages WHERE folder=? AND name=? AND identity=?',reaped)
+
+def reap_stage(folder,name,identity,cutoff):
+    import fcntl
+    if not folder.is_absolute() or '..' in folder.parts or not re.fullmatch(r'\.herdr-(upload|download|copy)-[a-zA-Z0-9_]+\.part',name):
+        return True
+    # Pin the whole directory chain and never follow a link at the recorded path.
+    root=Path(folder.anchor)
+    member='root/'+folder.relative_to(root).as_posix() if folder!=root else 'root'
+    with archive_entry(root,member) as (path,leaf,parent,expected), archive_directory(path,leaf,parent,expected) as directory:
+        owner=os.geteuid()
+        parent_info=os.fstat(directory)
+        if parent_info.st_uid not in (0,owner) or parent_info.st_mode & 0o022 and not parent_info.st_mode & stat.S_ISVTX:
+            return False
+        try:
+            info=os.stat(name,dir_fd=directory,follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=owner:
+            return True
+        if info.st_nlink!=1 or info.st_mtime>=cutoff or not info.st_ino:
+            return False
+        fd=os.open(name,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+        try:
+            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            current=os.stat(name,dir_fd=directory,follow_symlinks=False)
+            if not os.path.samestat(current,os.fstat(fd)) or current.st_nlink!=1 or current.st_mtime>=cutoff:
+                return False
+            if not creation_time(current,fd):return False
+            if record_identity(current,fd)==identity:
+                os.unlink(name,dir_fd=directory)
+            return True
+        finally:os.close(fd)
+
 def stage_path(p):
     if not p.name.startswith('.herdr-upload-') or not p.name.endswith('.part'):
         raise ValueError('Invalid temporary upload')
@@ -473,6 +645,13 @@ def rename_no_replace(source, target):
     try:
         if os.name=='nt':
             os.rename(source,target)
+        elif sys.platform=='darwin':
+            rename=ctypes.CDLL(None,use_errno=True).renamex_np
+            rename.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_uint]
+            rename.restype=ctypes.c_int
+            if rename(os.fsencode(source),os.fsencode(target),4)!=0:  # RENAME_EXCL
+                code=ctypes.get_errno()
+                raise OSError(code,os.strerror(code))
         elif sys.platform.startswith('linux'):
             # renameat2 with RENAME_NOREPLACE makes the move atomic without clobbering.
             rename=getattr(ctypes.CDLL(None,use_errno=True),'renameat2',None)
@@ -483,19 +662,74 @@ def rename_no_replace(source, target):
                 code=ctypes.get_errno()
                 raise OSError(code,os.strerror(code))
         else:
-            raise ValueError('Moving files is supported on Windows and Linux hosts')
+            raise ValueError('Moving files is supported on Windows, macOS and Linux hosts')
     except OSError as error:
         if error.errno==errno.EXDEV:
             raise ValueError('The destination is on a different filesystem') from error
-        if error.errno in (errno.ENOSYS,errno.EOPNOTSUPP):
+        if error.errno in (errno.ENOSYS,errno.ENOTSUP,errno.EOPNOTSUPP):
             raise ValueError('This filesystem does not support moving files without overwriting') from error
         raise
 def publish_new_file(part, target):
     if os.name=='nt':
         os.rename(part,target)
+    elif sys.platform=='darwin':
+        rename_no_replace(part,target)
     else:
         os.link(part,target)
         part.unlink()
+
+def publish_file(part, target, overwrite, previous=None, staged=None):
+    if sys.platform=='darwin' and overwrite:
+        if previous is None:
+            publish_new_file(part,target)
+            return
+        # Darwin's O_SEARCH is O_EXEC | O_DIRECTORY. Publishing only requires directory search access.
+        directory=os.open(target.parent,getattr(os,'O_SEARCH',0x40000000|os.O_DIRECTORY))
+        try:
+            if part.parent!=target.parent and not os.path.samestat(os.fstat(directory),part.parent.stat()):
+                raise ValueError('Destination folder changed; retry.')
+            if staged is not None:
+                current=os.stat(part.name,dir_fd=directory,follow_symlinks=False)
+                if not os.path.samestat(staged,current) or staged.st_ctime_ns!=current.st_ctime_ns or current.st_nlink!=1:
+                    raise ValueError('Temporary file was replaced')
+            check_destination(target,previous,directory)
+            os.replace(part.name,target.name,src_dir_fd=directory,dst_dir_fd=directory)
+        finally:
+            os.close(directory)
+        return
+    if overwrite:os.replace(part,target)
+    else:publish_new_file(part,target)
+
+MAC_QUARANTINE=b'com.apple.quarantine'
+
+def mac_quarantine(file):
+    libc=ctypes.CDLL(None,use_errno=True)
+    descriptor=isinstance(file,int)
+    get=libc.fgetxattr if descriptor else libc.getxattr
+    get.argtypes=[ctypes.c_int if descriptor else ctypes.c_char_p,ctypes.c_char_p,ctypes.c_void_p,
+                  ctypes.c_size_t,ctypes.c_uint32,ctypes.c_int]
+    get.restype=ctypes.c_ssize_t
+    value=ctypes.create_string_buffer(65536)
+    size=get(file if descriptor else os.fsencode(file),MAC_QUARANTINE,value,len(value),0,0)
+    if size>=0:return value.raw[:size]
+    code=ctypes.get_errno()
+    if code in (errno.ENOATTR,errno.ENOTSUP):return None
+    raise OSError(code,os.strerror(code),file)
+
+def set_mac_quarantine(file, value=None):
+    if value is None:value=f'0081;{int(time.time()):x};Herdr;'.encode('ascii')
+    libc=ctypes.CDLL(None,use_errno=True)
+    descriptor=isinstance(file,int)
+    set_attr=libc.fsetxattr if descriptor else libc.setxattr
+    set_attr.argtypes=[ctypes.c_int if descriptor else ctypes.c_char_p,ctypes.c_char_p,ctypes.c_char_p,
+                       ctypes.c_size_t,ctypes.c_uint32,ctypes.c_int]
+    set_attr.restype=ctypes.c_int
+    if set_attr(file if descriptor else os.fsencode(file),MAC_QUARANTINE,value,len(value),0,0 if descriptor else 1)!=0:
+        code=ctypes.get_errno()
+        raise OSError(code,os.strerror(code),file)
+    if mac_quarantine(file)!=value:
+        raise OSError('Could not verify macOS quarantine metadata.')
+
 def preserve_zone(source, part):
     if os.name!='nt':return True
     try:
@@ -513,15 +747,71 @@ def preserve_zone(source, part):
     except OSError:
         return False
 
+def copy_mac_forks(source_fd, target_fd, include_data=False):
+    """Copy Finder metadata and the resource fork, optionally with the data fork."""
+    quarantine=mac_quarantine(source_fd)
+    copy=ctypes.CDLL(None,use_errno=True).fcopyfile
+    copy.argtypes=[ctypes.c_int,ctypes.c_int,ctypes.c_void_p,ctypes.c_uint32]
+    copy.restype=ctypes.c_int
+    flags=4 | (8 if include_data else 0)  # COPYFILE_XATTR | COPYFILE_DATA
+    if copy(source_fd,target_fd,None,flags)!=0:
+        code=ctypes.get_errno()
+        raise OSError(code,'Cannot copy macOS file metadata: '+os.strerror(code))
+    if quarantine is not None and mac_quarantine(target_fd)!=quarantine:
+        set_mac_quarantine(target_fd,quarantine)
+
+def check_mac_copy_source(source, source_fd, expected, follow_symlinks=True):
+    for current in (os.fstat(source_fd),source.stat() if follow_symlinks else source.lstat()):
+        if current.st_ctime_ns!=expected.st_ctime_ns or stage_identity(current)!=stage_identity(expected):
+            raise ValueError('Source changed during copy; retry')
+
+def copy_mac_file(source, target):
+    flags=os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK
+    with os.fdopen(os.open(source,flags),'rb') as original:
+        source_fd=original.fileno()
+        before=os.fstat(source_fd)
+        if not stat.S_ISREG(before.st_mode):raise ValueError('Select an individual regular file')
+        target_fd,name=new_stage(target.parent,'.herdr-copy-')
+        part=Path(name)
+        try:
+            copy_mac_forks(source_fd,target_fd,include_data=True)
+            os.fchmod(target_fd,stat.S_IMODE(before.st_mode)&~(stat.S_ISUID|stat.S_ISGID))
+            os.utime(target_fd,ns=(before.st_atime_ns,before.st_mtime_ns))
+            copy_mac_acl(source_fd,target_fd)
+            check_mac_copy_source(source,source_fd,before,follow_symlinks=False)
+            staged=part.lstat()
+            if staged.st_nlink!=1 or staged.st_size!=before.st_size or not os.path.samestat(staged,os.fstat(target_fd)):
+                raise ValueError('Temporary file was replaced')
+            publish_new_file(part,target)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                if os.path.samestat(part.lstat(),os.fstat(target_fd)):
+                    try:
+                        part.unlink()
+                    except PermissionError:
+                        # The copied ACL may prevent removal after a failed publication.
+                        copy_mac_acl(None,target_fd)
+                        part.unlink()
+            raise
+        finally:
+            os.close(target_fd)
+            with suppress(OSError):finish_stage(part)
+
 def copy_file(source, target):
     if os.path.lexists(target):
         raise FileExistsError(str(target))
+    if sys.platform=='darwin':
+        copy_mac_file(source,target)
+        return
     before=revision(source)
     fd,part_name=new_stage(target.parent,'.herdr-copy-')
     part=Path(part_name)
     try:
-        with os.fdopen(fd,'wb') as output, source.open('rb') as original:
+        with os.fdopen(fd,'wb',closefd=False) as output, source.open('rb') as original:
             shutil.copyfileobj(original,output,1024*1024)
+        if os.name=='nt':
+            os.close(fd)
+            fd=None
         if not preserve_zone(source,part):
             raise OSError('Cannot preserve the Windows security zone on the copy.')
         shutil.copystat(source,part)
@@ -529,6 +819,7 @@ def copy_file(source, target):
             raise ValueError('Source changed during copy; retry')
         publish_new_file(part,target)
     finally:
+        if fd is not None:os.close(fd)
         try:
             part.unlink(missing_ok=True)
         except PermissionError:
@@ -542,6 +833,8 @@ def checked_name(name):
         raise ValueError('Enter a single name')
     if os.name=='nt' and re.search(WINDOWS_INVALID_LEAF,name):
         raise ValueError('Enter a valid Windows name')
+    if sys.platform=='darwin' and re.search(r'[:\x00-\x1f]',name):
+        raise ValueError('Enter a valid macOS name')
     return name
 
 def create_item(directory, name, action):
@@ -583,14 +876,53 @@ def edit_file(q, source):
     else:
         rename_no_replace(source,target)
     return dict(path=str(target))
+def finish_upload(q,target):
+    action=q['action']
+    split=action!='finish'
+    if split and os.name=='nt':raise ValueError('Separate upload verification is unavailable on this host')
+    part=stage_path(Path(q['part']))
+    if part.is_symlink() or part.parent!=target.parent:raise ValueError('Invalid upload temporary file')
+    fd=open_stage(part,q['identity'],os.O_RDWR if split else os.O_RDONLY,q.get('birth',0),exclusive=split)
+    try:
+        before=os.fstat(fd)
+        if before.st_size!=q['size']:raise ValueError('Upload verification failed')
+        if action!='publish-upload':
+            with os.fdopen(fd,'rb',closefd=False) as original:
+                digest=hashlib.sha256()
+                for block in iter(lambda:original.read(1048576),b''):digest.update(block)
+            current=os.fstat(fd)
+            if (digest.hexdigest()!=q['sha256'] or current.st_ctime_ns!=before.st_ctime_ns
+                    or stage_identity(current)!=stage_identity(before)):
+                raise ValueError('Upload verification failed')
+        if action=='verify-upload':
+            upload_verification(part,fd,before,target,q,save=True)
+            return {}
+        if split:upload_verification(part,fd,before,target,q,save=False)
+        if sys.platform=='darwin' and q.get('quarantine') is True:set_mac_quarantine(fd)
+        previous=prepare_publish(fd,target,q['overwrite'])
+        staged=os.fstat(fd)
+        if os.name=='nt':
+            os.close(fd)
+            fd=None
+        current=part.lstat()
+        if stage_identity(current)!=stage_identity(before) or current.st_ctime_ns!=staged.st_ctime_ns or current.st_nlink!=1:
+            raise ValueError('Temporary file was replaced')
+        publish_file(part,target,q['overwrite'],previous,staged)
+    finally:
+        if fd is not None:os.close(fd)
+    with suppress(OSError):finish_stage(part)
+    return dict(path=str(target),size=before.st_size,sha256=q['sha256'])
+
 def go(q):
     if q['action'] in ('archive-start','archive-next','archive-drop'):return archive_request(q)
-    a=q['action'];p=Path(q['path'])
+    a=q['action']
+    if a in ('begin','finish','verify-upload','publish-upload') and 'directory' in q:p=Path(q['directory'])/checked_name(q['name'])
+    else:p=Path(q['path'])
     if a in ('new-file','new-folder'):
         return create_item(p,q['name'],a)
     if a in ('copy','move','rename','delete'):
         return edit_file(q,p)
-    if a=='html-resource':return html_resource(p,q['member'])
+    if a=='html-resource':return html_resource(p,q.get('member'),document=q.get('document') is True)
     if a=='html-resources':return html_resources(p,q['members'],q['budget'])
     if a=='text':
         before=revision(p)
@@ -627,8 +959,21 @@ def go(q):
     if a=='begin':
         if not p.parent.is_dir():raise ValueError('Upload folder no longer exists')
         if os.path.lexists(p) and not q['overwrite']:raise FileExistsError(str(p))
-        fd,part=new_stage(p.parent,'.herdr-upload-');os.close(fd)
-        return dict(part=part,identity=stage_identity(os.stat(part),part))
+        fd,name=new_stage(p.parent,'.herdr-upload-')
+        part=Path(name)
+        split_finish=False
+        try:
+            if os.name!='nt':
+                try:
+                    protect_stage(part,fd,exclusive=True)
+                    split_finish=True
+                except OSError as error:
+                    if error.errno not in UNSUPPORTED_STAGE_LOCK:raise
+            return dict(part=name,identity=stage_identity(os.fstat(fd),fd),split_finish=split_finish)
+        except BaseException:
+            with suppress(OSError):finish_stage(part,remove=True)
+            raise
+        finally:os.close(fd)
     if a=='write_at':
         # Chunks sent side by side land at their own offsets; `finish` verifies the whole file.
         p=stage_path(p)
@@ -636,6 +981,7 @@ def go(q):
         if len(b)>CHUNK or q['offset']<0:raise ValueError('Upload chunk too large')
         fd=open_stage(p,q['identity'][:2],os.O_WRONLY,q['identity'][4] if len(q['identity'])>4 else 0)
         try:
+            clear_upload_verification(p)
             os.lseek(fd,q['offset'],os.SEEK_SET)
             view=memoryview(b)
             while view:view=view[os.write(fd,view):]
@@ -648,24 +994,11 @@ def go(q):
         fd=open_stage(p,q['identity'],os.O_WRONLY|os.O_APPEND)
         with os.fdopen(fd,'ab') as f:
             if os.fstat(f.fileno()).st_size!=q['offset']:raise ValueError('Upload position mismatch')
+            clear_upload_verification(p)
             f.write(b);f.flush()
         identity=stage_identity(p.stat(),p)
         return dict(size=identity[2],identity=identity)
-    if a=='finish':
-        part=stage_path(Path(q['part']))
-        if part.is_symlink() or part.parent!=p.parent:raise ValueError('Invalid upload temporary file')
-        fd=open_stage(part,q['identity'],os.O_RDONLY,q.get('birth',0))
-        with os.fdopen(fd,'rb') as f:
-            seen=stage_identity(os.fstat(f.fileno()))
-            h=hashlib.sha256()
-            for block in iter(lambda:f.read(1048576),b''):h.update(block)
-            if seen[2]!=q['size'] or h.hexdigest()!=q['sha256']:raise ValueError('Upload verification failed')
-            prepare_publish(f.fileno(),p,q['overwrite'])
-        if stage_identity(part.stat())!=seen:raise ValueError('Temporary file was replaced')
-        if q['overwrite']:os.replace(part,p)
-        else:publish_new_file(part,p)
-        with suppress(OSError):finish_stage(part)
-        return dict(path=str(p),size=p.stat().st_size,sha256=q['sha256'])
+    if a in ('finish','verify-upload','publish-upload'):return finish_upload(q,p)
     if a=='abort':
         finish_stage(stage_path(p),remove=True);return {}
     raise ValueError('Unknown file operation')

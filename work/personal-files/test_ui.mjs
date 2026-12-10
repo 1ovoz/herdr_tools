@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 
 const ids = new Map(), overlays = [], closed = [], jobs = [], shared = new Map(), bindings = [];
@@ -558,6 +561,25 @@ await finish();
 assert.deepEqual(jobs.slice(sent).map(q => q.action),['upload','discard'],'Without the cancel file, the staged part is removed between runs');
 assert.deepEqual(jobs.at(-1).resume,{offset:3});
 assert.equal(long.result.cancelled,true);
+{
+  const batchProps = {...longProps,requests:[
+    {action:'upload',source:'one.bin',directory:'/project',on:'lab',job:'one'},
+    {action:'upload',source:'two.bin',directory:'/project',on:'lab',job:'two'}
+  ]};
+  let completeFirst;
+  bridgeReplies.push(new Promise(resolve => { completeFirst = resolve; }));
+  const worker = view(batchProps);
+  const before = jobs.length;
+  worker.work(cx);
+  const running = finish();
+  render(worker,batchProps);
+  click('cancel-job');
+  completeFirst({ok:true,path:'/project/one.bin'});
+  await running;
+  assert.deepEqual(jobs.slice(before).map(q=>q.source),['one.bin'],'Cancel does not start the next upload');
+  assert.equal(worker.result.path,'/project/one.bin','The completed transfer keeps its success result');
+  assert.match(dialogText(render(worker,batchProps)),/1 of 2 operations completed/);
+}
 long = longJob({ok:false,code:'connection',error:'Link dropped',resume:{offset:5}});
 await reportProgress(long,{done:5,total:10});
 checkMeter(render(long,longProps),50,'5 B / 10 B');
@@ -772,5 +794,53 @@ if (staged) {
   const readOnly=panel('/project','lab',{pdf:true});
   render(readOnly.file,readOnly.props);
   assert.ok(!ids.has('files-new-file') && !ids.has('files-new-folder') && ids.has('files-refresh'));
+}
+context.window = () => ({platform:'macos', active:true});
+bindings.length = 0;
+const macPanel = panel('/project', null);
+assert.ok(bindings.some(binding => binding.keystroke === 'cmd-c'));
+assert.ok(bindings.some(binding => binding.keystroke === 'cmd-v'));
+const macMenu = menuAt(macPanel, 'file-a.pdf');
+assert.match(dialogText(ids.get('copy')), /⌘C/);
+runKey(macMenu.el, 'cmd-c');
+if (process.platform !== 'win32') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'herdr-folder-list-'));
+  const run = context.exec;
+  let timeout;
+  context.exec = async (program,args,options) => {
+    if (program === 'git') return {code:1};
+    timeout = options.timeout;
+    const result = spawnSync(program,args,{encoding:'utf8',timeout:15000});
+    if (result.error) throw result.error;
+    return {code:result.status,stdout:result.stdout,stderr:result.stderr};
+  };
+  try {
+    for (let n = 0; n < 510; n++) fs.writeFileSync(path.join(root, `entry-${n}.txt`), '');
+    fs.mkdirSync(path.join(root, 'zz-folder'));
+    fs.writeFileSync(path.join(root, 'zz-folder', 'child.txt'), '');
+    fs.symlinkSync('zz-folder', path.join(root, 'zz-link'));
+    fs.mkdirSync(path.join(root, '.git'));
+    const hidden = '.한글\\name\n.txt';
+    fs.writeFileSync(path.join(root, hidden), '');
+
+    const large = panel(root, 'lab');
+    large.file.folders.clear();
+    large.file.refresh(cx);
+    await finish();
+    assert.equal(large.file.error, null);
+    assert.equal(large.file.entryAt('zz-folder')?.dir, true, 'Subfolders survive a full list of files');
+    assert.equal(large.file.entryAt(hidden)?.name, hidden, 'Hidden names survive truncation and retain their spelling');
+    assert.equal(large.file.entryAt('.git'), undefined);
+    assert.equal(large.file.entries.get('').length, 500);
+    assert.ok(large.file.limited);
+    assert.ok(Number.isFinite(timeout) && timeout > 0);
+    assert.ok(large.file.entryAt('zz-link')?.link, 'Linked folders are identified as such');
+    large.file.toggle('zz-link',cx);
+    await finish();
+    assert.equal(large.file.entryAt('zz-link/child.txt')?.name, 'child.txt');
+  } finally {
+    context.exec = run;
+    fs.rmSync(root,{recursive:true,force:true});
+  }
 }
 console.log('Files UI checks passed', staged ? '(staged)' : '(source)');

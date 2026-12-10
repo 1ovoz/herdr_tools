@@ -113,10 +113,27 @@ class FolderDownload(unittest.TestCase):
     @unittest.skipIf(os.name=='nt', 'Needs a case-sensitive source folder')
     def test_case_colliding_siblings_return_an_error_before_publication(self):
         (self.source / 'Art').mkdir()
+        if (self.source / 'ART').exists():self.skipTest('The source volume is case-insensitive')
         (self.source / 'ART').write_bytes(b'keep')
-        with self.assertRaisesRegex(bridge.Failure, 'Windows'):
+        with self.assertRaisesRegex(bridge.Failure, 'would collide'):
             self.run_job(self.target)
         self.assertFalse(self.target.exists())
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS ZIP destinations')
+    def test_zip_preserves_mac_names_and_marks_the_remote_archive(self):
+        self.source=self.home/'CON 프로젝트?'
+        self.source.mkdir()
+        name='AUX 일정|.txt'
+        (self.source/name).write_text('fixture')
+        for remote in (False,True):
+            with self.subTest(remote=remote):
+                self.run_job(self.target,remote=remote)
+                with zipfile.ZipFile(self.target) as bundle:
+                    self.assertEqual(bundle.read(f'{self.source.name}/{name}'),b'fixture')
+                if remote:
+                    marker=subprocess.check_output(['/usr/bin/xattr','-p','com.apple.quarantine',str(self.target)])
+                    self.assertRegex(marker,rb'^0081;[a-f0-9]+;Herdr;')
+                self.target.unlink()
 
     def test_cancel_job_preserves_an_existing_destination(self):
         self.target.write_bytes(b'original')

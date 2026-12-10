@@ -1,6 +1,7 @@
 import base64
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import closing, redirect_stdout
+import errno
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import struct
 import zlib
 import unittest
@@ -18,7 +20,7 @@ import bridge
 class LocalRemote:
     on=None
     def request(self, action, **args):
-        result = subprocess.run([sys.executable, '-c', bridge.REMOTE], input=json.dumps({'action': action, **args}).encode(), capture_output=True, check=True)
+        result = subprocess.run([sys.executable, '-I', '-c', bridge.REMOTE], input=json.dumps({'action': action, **args}).encode(), capture_output=True, check=True)
         value = json.loads(result.stdout)
         if not value['ok']:
             raise bridge.Failure(value['code'], value['error'])
@@ -44,7 +46,7 @@ class Transfers(unittest.TestCase):
         self.assertEqual((self.downloads/source.name).read_bytes(),payload)
         self.assertFalse(list(self.remote.glob('*.part')))
     def test_download_and_open_saves_programs_for_manual_review(self):
-        with patch.object(os,'startfile',create=True) as launch:
+        with patch.object(sys,'platform','win32'), patch.object(os,'startfile',create=True) as launch:
             program={'path':'report.exe'}
             bridge.open_download(program)
             bridge.open_download({'path':'report.pdf','zone_marked':False})
@@ -337,9 +339,14 @@ class Transfers(unittest.TestCase):
         with self.assertRaises(bridge.Failure): bridge.upload(self.client, str(self.local), str(self.remote))
     def test_remote_backslash_is_not_a_path_separator(self):
         self.client.on='lab'
-        with self.assertRaises(bridge.Failure) as caught:
-            bridge.download(self.client,'/remote/draft\\report.pdf',str(self.downloads))
-        self.assertEqual(caught.exception.code,'name')
+        if sys.platform=='darwin':
+            source=self.remote/'draft\\report.pdf';source.write_bytes(b'report')
+            result=bridge.download(self.client,str(source),self.downloads)
+            self.assertEqual(Path(result['path']),self.downloads/source.name)
+        else:
+            with self.assertRaises(bridge.Failure) as caught:
+                bridge.download(self.client,'/remote/draft\\report.pdf',str(self.downloads))
+            self.assertEqual(caught.exception.code,'name')
     def test_bound_stat_rejects_changed_pdf(self):
         source=self.remote/'fixture.pdf';source.write_bytes(b'version A')
         stat=self.client.request('stat',path=str(source))
@@ -583,6 +590,146 @@ class Transfers(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in self.remote.iterdir()),['stop-down.bin'])
             self.assertEqual(list(self.downloads.iterdir()),[])
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX command fixture')
+    def test_cancel_remote_upload_interrupts_blocked_chunk_and_removes_stage(self):
+        source=self.local/'stop.bin';source.write_bytes(b'chunk')
+        started=self.root/'chunk-started'
+        marker=self.root/'cancel'
+        cli=self.root/'hc'
+        cli.write_text(f'''#!/usr/bin/env python3
+import json, subprocess, sys, time
+from pathlib import Path
+request=sys.stdin.buffer.read()
+if json.loads(request)['action'] in ('write', 'write_at'):
+    Path({str(started)!r}).touch()
+    time.sleep(4)
+subprocess.run(sys.argv[-4:],input=request,check=True)
+''')
+        cli.chmod(0o700)
+        client=bridge.RemoteClient('fixture',str(cli))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result=pool.submit(bridge.upload,client,source,str(self.remote),control=bridge.Control(marker))
+            deadline=time.monotonic()+5
+            while not started.exists() and time.monotonic()<deadline:time.sleep(0.02)
+            self.assertTrue(started.exists(),'Upload did not reach the fixture chunk')
+            marker.touch()
+            try:
+                with self.assertRaises(bridge.Failure) as caught:result.result(timeout=2)
+            except TimeoutError:
+                self.fail('Cancellation waited for the blocked chunk to return')
+        self.assertEqual(caught.exception.code,'cancelled')
+        self.assertEqual(list(self.remote.iterdir()),[])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX remote finalization')
+    def test_cancel_during_remote_verification_leaves_the_existing_destination(self):
+        source=self.local/'replace.txt';source.write_text('new data')
+        target=self.remote/source.name;target.write_text('existing data')
+        started=self.root/'hash-started'
+        finished=self.root/'hash-finished'
+        marker=self.root/'cancel'
+        cli=self.root/'hc'
+        hook=f'''import hashlib, time
+from pathlib import Path
+original = hashlib.sha256
+def slow_hash(*args, **kwargs):
+    Path({str(started)!r}).touch()
+    time.sleep(3)
+    return original(*args, **kwargs)
+hashlib.sha256 = slow_hash
+try:
+    exec(REMOTE_PROGRAM)
+finally:
+    Path({str(finished)!r}).touch()
+'''
+        cli.write_text(f'''#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+request=sys.stdin.buffer.read()
+command=sys.argv[-4:]
+if json.loads(request)['action'] in ('finish','verify-upload'):
+    command[-1]='REMOTE_PROGRAM = '+repr(command[-1])+'\\n'+{hook!r}
+    request_file=Path(__file__).with_suffix('.request')
+    response_file=Path(__file__).with_suffix('.response')
+    request_file.write_bytes(request)
+    with request_file.open('rb') as inp, response_file.open('wb') as out:
+        subprocess.run(command,stdin=inp,stdout=out,check=True)
+    sys.stdout.buffer.write(response_file.read_bytes())
+else:
+    subprocess.run(command,input=request,check=True)
+''')
+        cli.chmod(0o700)
+        client=bridge.RemoteClient('fixture',str(cli))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result=pool.submit(bridge.upload,client,source,str(self.remote),overwrite=True,control=bridge.Control(marker))
+            deadline=time.monotonic()+5
+            while not started.exists() and time.monotonic()<deadline:time.sleep(0.02)
+            self.assertTrue(started.exists(),'Upload verification did not start')
+            marker.touch()
+            try:
+                with self.assertRaises(bridge.Failure) as caught:result.result(timeout=2)
+            except TimeoutError:
+                self.fail('Cancellation waited for remote verification')
+        self.assertEqual(caught.exception.code,'cancelled')
+        deadline=time.monotonic()+5
+        while not finished.exists() and time.monotonic()<deadline:time.sleep(0.02)
+        self.assertTrue(finished.exists(),'The independent host verification did not finish')
+        self.assertEqual(target.read_text(),'existing data')
+        self.assertEqual(list(self.remote.iterdir()),[target])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX remote finalization')
+    def test_split_upload_publishes_only_the_requested_verified_bytes(self):
+        host=bridge.file_host
+        target=self.remote/'target.bin';target.write_bytes(b'old')
+        with patch.object(host.tempfile,'gettempdir',return_value=str(self.root)):
+            client=bridge.RemoteClient(None,'unused')
+            started=client.request('begin',path=str(target),overwrite=True)
+            chunk=dict(path=started['part'],identity=started['identity'],offset=0,data=base64.b64encode(b'new').decode())
+            client.request('write_at',**chunk)
+            request=dict(path=str(target),part=started['part'],identity=started['identity'][:2],overwrite=True,
+                         size=3,sha256=hashlib.sha256(b'new').hexdigest())
+            with self.assertRaises(bridge.Failure):client.request('publish-upload',**request)
+            with self.assertRaises(bridge.Failure):client.request('verify-upload',**{**request,'sha256':'0'*64})
+            client.request('verify-upload',**request)
+            client.request('write_at',**{**chunk,'data':base64.b64encode(b'bad').decode()})
+            with self.assertRaises(bridge.Failure):client.request('publish-upload',**request)
+            self.assertEqual(target.read_bytes(),b'old')
+            client.request('write_at',**chunk)
+            client.request('verify-upload',**request)
+            Path(started['part']).write_bytes(b'bad')
+            with self.assertRaises(bridge.Failure):client.request('publish-upload',**request)
+            self.assertEqual(target.read_bytes(),b'old')
+            client.request('write_at',**chunk)
+            client.request('verify-upload',**request)
+            self.assertEqual(client.request('publish-upload',**request)['sha256'],request['sha256'])
+            self.assertEqual(target.read_bytes(),b'new')
+            self.assertEqual(list(self.remote.iterdir()),[target])
+            with closing(host.stage_registry()) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM upload_verifications').fetchone(),(0,))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX remote finalization')
+    def test_remote_upload_verifies_and_publishes_across_hosts(self):
+        class EndOfSlice(bridge.Control):
+            def fresh(self):return False
+
+        source=self.local/'upload.bin';source.write_bytes(b'final contents')
+        actions=self.root/'actions'
+        cli=self.root/'hc'
+        cli.write_text(f'''#!/usr/bin/env python3
+import json, subprocess, sys
+request=sys.stdin.buffer.read()
+with open({str(actions)!r},'a') as calls:
+    calls.write(json.loads(request)['action']+'\\n')
+subprocess.run(sys.argv[-4:],input=request,check=True)
+''')
+        cli.chmod(0o700)
+        client=bridge.RemoteClient('fixture',str(cli))
+        first=bridge.upload(client,source,str(self.remote),control=EndOfSlice())
+        self.assertTrue(first['partial'])
+        self.assertFalse((self.remote/source.name).exists())
+        result=bridge.upload(client,source,str(self.remote),resume=first['resume'])
+        self.assertEqual(Path(result['path']).read_bytes(),b'final contents')
+        self.assertEqual(actions.read_text().splitlines(),['begin','write_at','verify-upload','publish-upload'])
+
     def test_discard_removes_only_staging_files(self):
         source=self.local/'drop.bin';source.write_bytes(os.urandom(64*1024*4))
         with self.small_chunks():
@@ -625,18 +772,89 @@ class Transfers(unittest.TestCase):
 
     def test_stale_staging_files_are_removed_and_fresh_ones_kept(self):
         fd,path=bridge.file_host.new_stage(self.remote,'.herdr-upload-');os.close(fd)
-        old=Path(path);old.write_bytes(b'left behind');os.utime(old,(1,1))
+        old=Path(path);old.write_bytes(b'left behind')
         unrelated=self.remote/'.herdr-upload-old.part';unrelated.touch();os.utime(unrelated,(1,1))
         fresh=self.remote/'.herdr-upload-new.part';fresh.write_bytes(b'in progress')
         mine=self.remote/'notes.part';mine.write_bytes(b'user file');os.utime(mine,(1,1))
         source=self.local/'next.bin';source.write_bytes(b'next')
-        bridge.upload(self.client,str(source),str(self.remote))
+        # Advance the clock. Darwin can also backdate creation time when mtime is moved into the past.
+        later=old.stat().st_mtime+bridge.file_host.STALE_STAGE_SECONDS+1
+        with patch.object(bridge.file_host.time,'time',return_value=later):
+            bridge.upload(bridge.RemoteClient(None,'unused'),str(source),str(self.remote))
         self.assertEqual(sorted(p.name for p in self.remote.iterdir()),['.herdr-upload-new.part','.herdr-upload-old.part','next.bin','notes.part'])
         cache=self.root/'cache';cache.mkdir()
         dead=cache/'page.png.0123.part';dead.write_bytes(b'x');os.utime(dead,(1,1))
         live=cache/'page.png.4567.part';live.write_bytes(b'x')
         bridge.prune_cache(cache,r'\d+\.png',10,cache/'none.png')
         self.assertEqual([p.name for p in cache.glob('*.part')],[live.name])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX staging path and ownership checks')
+    def test_transfer_reaps_stale_registered_files_in_another_folder(self):
+        host=bridge.file_host
+        with patch.object(host.tempfile,'gettempdir',return_value=str(self.root)):
+            fd,path=host.new_stage(self.remote,'.herdr-upload-');os.close(fd)
+            old=Path(path)
+            foreign=self.remote/'.herdr-upload-unregistered.part'
+            foreign.write_bytes(b'leave alone')
+            fd,path=host.new_stage(self.remote,'.herdr-upload-');os.close(fd)
+            replacement=Path(path)
+            replaced=self.remote/'actual-user-file'
+            replaced.write_bytes(b'keep this inode')
+            os.replace(replaced,replacement)
+            later=replacement.stat().st_mtime+host.STALE_STAGE_SECONDS+1
+            with patch.object(host.time,'time',return_value=later):
+                fd,current=host.new_stage(self.downloads,'.herdr-download-');os.close(fd)
+            self.assertFalse(old.exists())
+            self.assertTrue(Path(current).is_file())
+            self.assertEqual(foreign.read_bytes(),b'leave alone')
+            self.assertEqual(replacement.read_bytes(),b'keep this inode')
+            with closing(host.stage_registry()) as db:
+                self.assertEqual(db.execute('SELECT name FROM stages').fetchall(),[(Path(current).name,)])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX staging locks')
+    def test_staging_sweep_skips_open_transfer_and_advances_in_batches(self):
+        host=bridge.file_host
+        with patch.object(host.tempfile,'gettempdir',return_value=str(self.root)):
+            active_fd,active=host.new_stage(self.remote,'.herdr-upload-')
+            try:
+                fd,first=host.new_stage(self.remote,'.herdr-download-');os.close(fd)
+                fd,last=host.new_stage(self.downloads,'.herdr-upload-');os.close(fd)
+                later=Path(last).stat().st_mtime+host.STALE_STAGE_SECONDS+1
+                with patch.object(host.time,'time',return_value=later), patch.object(host,'STAGE_SWEEP_BATCH',1):
+                    host.sweep_stale(self.local)
+                    self.assertTrue(all(Path(path).exists() for path in (active,first,last)))
+                    host.sweep_stale(self.local)
+                    self.assertTrue(Path(active).exists())
+                    self.assertFalse(Path(first).exists())
+                    self.assertTrue(Path(last).exists())
+                    host.sweep_stale(self.local)
+                    self.assertFalse(Path(last).exists())
+            finally:
+                os.close(active_fd)
+            with patch.object(host.time,'time',return_value=later):
+                host.sweep_stale(self.local)
+            self.assertFalse(Path(active).exists())
+
+    def test_mac_acl_unsupported_target_accepts_only_absent_acl(self):
+        host=bridge.file_host
+        with patch.object(host.ctypes,'CDLL') as load:
+            native=load.return_value
+            native.acl_init.return_value=2
+            def set_unsupported(*args):
+                host.ctypes.set_errno(errno.ENOTSUP)
+                return -1
+            native.acl_set_fd_np.side_effect=set_unsupported
+            def no_acl(*args):
+                host.ctypes.set_errno(errno.EOPNOTSUPP)
+                return None
+            native.acl_get_fd_np.side_effect=no_acl
+            host.copy_mac_acl(10,11)
+            host.copy_mac_acl(None,11)
+            native.acl_get_fd_np.side_effect=None
+            native.acl_get_fd_np.return_value=3
+            with self.assertRaises(OSError) as caught:
+                host.copy_mac_acl(10,11)
+            self.assertEqual(caught.exception.errno,errno.ENOTSUP)
 
     @unittest.skipUnless(os.name=='nt','Windows NTFS and image export')
     def test_zone_preserved_on_local_download_and_files_copy(self):
@@ -650,6 +868,142 @@ class Transfers(unittest.TestCase):
         bridge.file_host.copy_file(source,copied)
         for path in [saved['path'],copied]:
             self.assertEqual(Path(str(path)+':Zone.Identifier').read_bytes(),marker)
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS quarantine metadata')
+    def test_mac_transfer_marks_remote_content_and_preserves_local_quarantine(self):
+        source=self.local/'CON 보고서?.txt';source.write_text('fixture')
+        marker=b'0081;12345678;Fixture;'
+        attr='com.apple.quarantine'
+        subprocess.run(['/usr/bin/xattr','-w',attr,marker.decode(),str(source)],check=True)
+        local=bridge.local_download(source,self.downloads)
+        copy=self.remote/source.name
+        bridge.file_host.copy_file(source,copy)
+        for path in (local['path'],copy):
+            got=subprocess.check_output(['/usr/bin/xattr','-p',attr,str(path)]).rstrip(b'\n')
+            self.assertEqual(got,marker)
+        self.client.on='isolated-host'
+        remote=bridge.download(self.client,str(copy),self.downloads,filename='AUX?.txt')
+        uploaded=bridge.upload(self.client,source,str(self.root))
+        for result in (remote,uploaded):
+            path=Path(result['path'])
+            self.assertEqual(path.read_text(),'fixture')
+            self.assertRegex(subprocess.check_output(['/usr/bin/xattr','-p',attr,str(path)]),
+                             rb'^0081;[a-f0-9]+;Herdr;')
+        self.assertTrue(remote['zone_marked'])
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS extended ACLs')
+    def test_mac_overwrite_preserves_mode_and_acl_locally_and_through_host(self):
+        source=self.local/'acl.txt';source.write_text('new')
+        target=self.remote/source.name;target.write_text('old')
+        target.chmod(0o640)
+        subprocess.run(['/bin/chmod','+a','everyone allow read',str(target)],check=True)
+        before=target.stat()
+        acl=lambda:subprocess.check_output(['/bin/ls','-le',str(target)]).splitlines()[1:]
+        original_acl=acl()
+        for send in (lambda:bridge.local_upload(source,self.remote,overwrite=True),
+                     lambda:bridge.upload(self.client,source,str(self.remote),overwrite=True)):
+            send()
+            current=target.stat()
+            self.assertEqual((current.st_mode,current.st_uid,current.st_gid),
+                             (before.st_mode,before.st_uid,before.st_gid))
+            self.assertEqual(acl(),original_acl)
+            self.assertEqual(target.read_text(),'new')
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS resource forks and Finder metadata')
+    def test_mac_copy_and_local_transfers_preserve_forks_and_extended_attributes(self):
+        source=self.local/'metadata.txt';source.write_bytes(b'file data')
+        source.chmod(0o640)
+        subprocess.run(['/bin/chmod','+a','everyone allow read',str(source)],check=True)
+        attrs={
+            'com.apple.ResourceFork': b'fixture resource fork\0',
+            'com.apple.FinderInfo': b'TEXTttxt'+bytes(24),
+            'com.apple.quarantine': b'0081;12345678;Fixture;',
+            'org.herdr.fixture': b'additional metadata',
+        }
+        for key,value in attrs.items():
+            subprocess.run(['/usr/bin/xattr','-wx',key,value.hex(),str(source)],check=True)
+
+        copied=self.remote/source.name
+        downloaded=self.downloads/source.name
+        uploaded=self.root/source.name
+        for path,copy in ((copied,lambda:bridge.file_host.copy_file(source,copied)),
+                          (downloaded,lambda:bridge.local_download(source,self.downloads)),
+                          (uploaded,lambda:bridge.local_upload(source,self.root))):
+            with self.subTest(path=path):
+                copy()
+                self.assertEqual(path.read_bytes(),source.read_bytes())
+                for key,value in attrs.items():
+                    output=subprocess.check_output(['/usr/bin/xattr','-px',key,str(path)])
+                    self.assertEqual(bytes.fromhex(output.decode()),value,key)
+        self.assertEqual(copied.stat().st_mode,source.stat().st_mode)
+        acl=lambda path:subprocess.check_output(['/bin/ls','-le',str(path)]).splitlines()[1:]
+        self.assertEqual(acl(copied),acl(source))
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS exclusive publication')
+    def test_mac_overwrite_does_not_clobber_a_file_created_after_metadata_check(self):
+        source=self.local/'race.txt';source.write_text('download')
+        target=self.downloads/source.name
+        prepare=bridge.file_host.prepare_publish
+        def race(fd, destination, overwrite):
+            previous=prepare(fd,destination,overwrite)
+            target.write_text('winner')
+            return previous
+        with patch.object(bridge.file_host,'prepare_publish',race):
+            with self.assertRaises(bridge.Failure) as caught:
+                bridge.local_download(source,self.downloads,overwrite=True)
+        self.assertEqual(caught.exception.code,'exists')
+        self.assertEqual(target.read_text(),'winner')
+        self.assertEqual(list(self.downloads.iterdir()),[target])
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS destination metadata check')
+    def test_mac_overwrite_leaves_an_existing_destination_that_changes_before_publication(self):
+        source=self.local/'race.txt';source.write_text('download')
+        target=self.downloads/source.name;target.write_text('existing file')
+        prepare=bridge.file_host.prepare_publish
+        def update(fd, destination, overwrite):
+            previous=prepare(fd,destination,overwrite)
+            target.write_text('updated separately')
+            return previous
+        with patch.object(bridge.file_host,'prepare_publish',update):
+            with self.assertRaisesRegex(ValueError,'Destination changed'):
+                bridge.local_download(source,self.downloads,overwrite=True)
+        self.assertEqual(target.read_text(),'updated separately')
+        self.assertEqual(list(self.downloads.iterdir()),[target])
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS native save picker')
+    def test_mac_picker_uses_json_and_kills_only_its_process_on_cancel(self):
+        name='장표 "안내"?.pdf'
+        echo='function run(args) {let input=JSON.parse(args[0]); return JSON.stringify({directory:input.directory,name:input.name});}'
+        with patch.object(bridge,'MAC_SAVE_PICKER',echo,create=True), patch.object(bridge,'downloads_folder',return_value=str(self.downloads)):
+            self.assertEqual(bridge.choose_download_path(name),self.downloads/name)
+        marker=self.root/'picker.cancel'
+        class CancelDuringPicker(bridge.Control):
+            checks=0
+            def check(inner):
+                inner.checks+=1
+                if inner.checks==3:marker.touch()
+                return super().check()
+        sleeper='function run() {delay(60);}'
+        with subprocess.Popen(['/bin/sleep','60']) as unrelated:
+            try:
+                with patch.object(bridge,'MAC_SAVE_PICKER',sleeper,create=True):
+                    with self.assertRaises(bridge.Failure) as caught:
+                        bridge.choose_download_path(name,control=CancelDuringPicker(marker))
+                self.assertEqual(caught.exception.code,'cancelled')
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.terminate()
+
+    @unittest.skipUnless(sys.platform=='darwin','macOS Launch Services dispatch')
+    def test_mac_open_download_only_dispatches_marked_non_executable_documents(self):
+        paths=[self.downloads/name for name in ('-note.txt','app.command','script.txt','unmarked.txt')]
+        for path in paths:path.write_text('fixture')
+        paths[2].chmod(0o755)
+        with patch.object(subprocess,'run') as launch:
+            for index,path in enumerate(paths):
+                bridge.open_download({'path':str(path),'zone_marked':index!=3})
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0],['/usr/bin/open','--',str(paths[0])])
 
     @unittest.skipUnless(os.name=='nt','Windows PNG export')
     def test_annotation_image_export_contains_only_selected_pixels(self):
@@ -706,7 +1060,7 @@ class Transfers(unittest.TestCase):
         return json.loads(out.getvalue())
 
     def test_open_folder_accepts_only_folders(self):
-        with patch.object(os,'startfile',create=True) as launch:
+        with patch.object(bridge,'open_local_path') as launch:
             program=self.local/'tool.exe';program.write_bytes(b'MZ')
             with self.assertRaises(bridge.Failure) as caught:
                 self.in_process(action='folder',directory=str(program),job='d'*32)
@@ -751,7 +1105,8 @@ class Transfers(unittest.TestCase):
         self.assertEqual(Path(done['path']).read_bytes(),payload)
         self.assertFalse(progress.exists())
     def test_unsafe_windows_leaf_rejected(self):
-        for name in ['CON.pdf','..','a:b.pdf','x\\y.pdf','trailing.']:
-            with self.assertRaises(bridge.Failure): bridge.safe_leaf(name)
+        with patch.object(sys,'platform','win32'):
+            for name in ['CON.pdf','..','a:b.pdf','x\\y.pdf','trailing.']:
+                with self.assertRaises(bridge.Failure): bridge.safe_leaf(name)
 
 if __name__ == '__main__': unittest.main()

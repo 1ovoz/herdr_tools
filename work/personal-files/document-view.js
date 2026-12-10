@@ -631,7 +631,7 @@ export class DocumentView extends View {
 
   wheel(event,cx) {
     cx.stop_propagation();
-    if (event.modifiers?.control) {
+    if (event.modifiers?.control || (event.modifiers?.platform && appWindow()?.platform === 'macos')) {
       const dy = (event.delta_lines ?? event.delta).y;
       if (dy) this.changeZoom(this.zoom + Math.sign(dy)*ZOOM_STEP,cx,event.local_position);
       return;
@@ -700,7 +700,7 @@ export class DocumentView extends View {
 
   keyDocument(event,cx) {
     const key=event.key?.toLowerCase();
-    if(event.modifiers?.control && key==='c') { this.copyDocumentText(cx);cx.stop_propagation();return; }
+    if(key==='c' && (event.modifiers?.control || (event.modifiers?.platform && appWindow()?.platform === 'macos'))) { this.copyDocumentText(cx);cx.stop_propagation();return; }
     const g=this.flow();
     const delta={pagedown:g.viewportHeight*.85,pageup:-g.viewportHeight*.85,down:45,up:-45}[key];
     if(delta || key==='home' || key==='end') {
@@ -819,7 +819,7 @@ export class DocumentView extends View {
           .when(g.maxY>0,view=>view.child(div().absolute().right(2).top(2+this.scroll.y/g.maxY*Math.max(0,g.viewportHeight-50)).w(5).h(46).rounded(3).bg(t.muted))))
         .when(this.annotating,el=>el.child(this.noteFooter(compact,t)))
         .when(!this.annotating,el=>el.child(div().h(24).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
-          .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text · Ctrl+C to copy":"No text layer on this page")))));
+          .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text and copy":"No text layer on this page")))));
   }
 }
 

@@ -1,5 +1,7 @@
 from pathlib import Path
 import os
+import shutil
+import sys
 import struct
 import subprocess
 import tempfile
@@ -8,7 +10,35 @@ import unittest.mock
 import zlib
 import bridge
 
+@unittest.skipUnless(os.name=='nt' or sys.platform=='darwin','Platform PDF decoder')
 class Pdf(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.bridge_script=bridge.__file__
+        if sys.platform!='darwin':return
+        import macos_decoder
+        folder=tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        root=Path(folder.name)
+        worker=root/'macos_decoder'
+        macos_decoder.build_worker(worker)
+        for filename in ('bridge.py','macos_decoder.py','pdf_sandbox.py','file_host.py'):
+            shutil.copyfile(Path(__file__).with_name(filename),root/filename)
+        cls.bridge_script=str(root/'bridge.py')
+        bundled=unittest.mock.patch.object(macos_decoder,'worker_path',return_value=worker)
+        bundled.start()
+        cls.addClassCleanup(bundled.stop)
+        check=subprocess.run(['/usr/bin/sandbox-exec','-p','(version 1)(allow default)','/usr/bin/true'],
+                             capture_output=True)
+        cls.nested_denied=check.returncode!=0 and b'Operation not permitted' in check.stderr
+        if cls.nested_denied:
+            # Exercise the decoder with checked-in PDFs. Production confinement and
+            # refusal to decode without it are covered separately in test_macos_decoder.
+            fixture_worker=unittest.mock.patch.object(macos_decoder,'sandbox_command',
+                                                       side_effect=lambda executable,source:[str(executable)])
+            fixture_worker.start()
+            cls.addClassCleanup(fixture_worker.stop)
+
     @unittest.skipUnless(os.name=='nt','Windows image codecs')
     def test_png_transparency_and_rotated_jpeg(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -141,10 +171,12 @@ class Probe {
 
     def test_helper_answers_a_request_for_several_pages(self):
         import json, sys
+        if sys.platform=='darwin' and self.nested_denied:
+            self.skipTest('Host denies nested Seatbelt required for the production bridge subprocess')
         with tempfile.TemporaryDirectory() as home:
             fixture=Path(__file__).with_name('fixture.pdf')
             request=dict(action='preview',source=str(fixture),pages=[1,0],width=700,chars=[True,False],sizes=True,job='f'*32)
-            output=subprocess.run([sys.executable,'-X','utf8',bridge.__file__,'--hc','unused','--home',home,'--request',json.dumps(request)],
+            output=subprocess.run([sys.executable,'-X','utf8',self.bridge_script,'--hc','unused','--home',home,'--request',json.dumps(request)],
                                   capture_output=True,check=True,encoding='utf8').stdout
             reply=json.loads(output)
             self.assertTrue(reply['ok'],reply)
@@ -155,10 +187,11 @@ class Probe {
                 self.assertTrue((Path(home)/page['image']).is_file(),'Bitmaps are named from the app folder')
             self.assertTrue(reply['rendered'][0]['chars'] and reply['rendered'][1]['chars']==[])
             single=dict(action='preview',source=str(fixture),page=0,width=700,job='f'*32)
-            output=subprocess.run([sys.executable,'-X','utf8',bridge.__file__,'--hc','unused','--home',home,'--request',json.dumps(single)],
+            output=subprocess.run([sys.executable,'-X','utf8',self.bridge_script,'--hc','unused','--home',home,'--request',json.dumps(single)],
                                   capture_output=True,check=True,encoding='utf8').stdout
             self.assertEqual(json.loads(output)['image'],reply['rendered'][1]['image'])
 
+    @unittest.skipUnless(os.name=='nt','Windows PDFium geometry reference; Apple geometry has pixel-based coverage')
     def test_text_boxes_follow_page_rotation(self):
         import ctypes
         with tempfile.TemporaryDirectory() as cache:

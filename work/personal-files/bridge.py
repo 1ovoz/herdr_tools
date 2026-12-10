@@ -33,11 +33,14 @@ from itertools import count
 from html import escape
 from html.parser import HTMLParser
 import math
+import ntpath
 from pathlib import Path
 import re
+import stat
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 import zlib
@@ -56,6 +59,7 @@ HASH_LIMIT = 64 * 1024**2
 SLICE_SECONDS = 180
 FINISH_WITHIN_SECONDS = 60
 SLOW_CALL_SECONDS = 300
+ABORT_SECONDS = 2
 MAX_BATCH_CHARS = 120000
 
 class HtmlPreview(HTMLParser):
@@ -146,17 +150,24 @@ REMOTE = file_host.host_program(Path(file_host.__file__).read_text(encoding='utf
 
 class RemoteClient:
     def __init__(self, on, hc): self.on, self.hc = on, hc
-    def request(self, action, **args):
+    def request(self, action, *, _control=None, _stop=None, **args):
         request={'action':action,**args}
         if self.on:
             # Whole-file hashes can take longer than a chunk.
-            seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish') else 60
-            if action in ('html-resource','html-resources'):seconds=10
+            seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish','verify-upload') else 60
+            if action in ('html-resource','html-resources','publish-upload'):seconds=10
+            bounded_abort=action=='abort' and os.name!='nt'
+            if bounded_abort:seconds=ABORT_SECONDS
             # -I: the host's home folder is the working directory there, and must not supply modules.
             command=[self.hc,'exec','--timeout',str(seconds),'--on',self.on,'-i','python3','-I','-c',REMOTE]
+            payload=json.dumps(request).encode()
+            timeout=seconds if bounded_abort else seconds+15
+            flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
             try:
-                result=subprocess.run(command,input=json.dumps(request).encode(),capture_output=True,timeout=seconds+15,
-                                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                if _control is not None and os.name!='nt':
+                    result=run_transfer_call(command,payload,timeout,_control,_stop)
+                else:
+                    result=subprocess.run(command,input=payload,capture_output=True,timeout=timeout,creationflags=flags)
             except subprocess.TimeoutExpired:
                 raise Failure('connection','The file host did not answer in time. Check its Herdr connection.')
             if result.returncode:
@@ -168,15 +179,53 @@ class RemoteClient:
         if not value.get('ok'): raise Failure(value.get('code','transfer'), value.get('error','Transfer failed'))
         return value
 
+def run_transfer_call(command,payload,timeout,control,stop):
+    def check():
+        control.check()
+        if stop is not None and stop.is_set():raise Failure('connection','Transfer request stopped.')
+    check()
+    deadline=time.monotonic()+timeout
+    with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
+        try:
+            while True:
+                check()
+                remaining=deadline-time.monotonic()
+                if remaining<=0:raise subprocess.TimeoutExpired(command,timeout)
+                try:
+                    output,errors=process.communicate(payload,timeout=min(remaining,0.2))
+                    return subprocess.CompletedProcess(command,process.returncode,output,errors)
+                except subprocess.TimeoutExpired:
+                    payload=None   # communicate retains the input between attempts.
+        finally:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):process.kill()
+
+def transfer_request(client,control,action,*,stop=None,**args):
+    if isinstance(client,RemoteClient) and client.on:
+        return client.request(action,_control=control,_stop=stop,**args)
+    return client.request(action,**args)
+
 def safe_leaf(name):
+    if sys.platform=='darwin':
+        try:return file_host.checked_name(name)
+        except ValueError as error:raise Failure('name',str(error)) from error
     if not isinstance(name,str) or re.search(WINDOWS_INVALID_LEAF,name):
         raise Failure('name', 'This filename cannot be saved on Windows. Rename it on the server first.')
     return name
+
+def remote_leaf(path):
+    if path.startswith('\\\\') or re.match(r'^[a-zA-Z]:[\\/]',path):
+        return ntpath.basename(path.rstrip('/\\'))
+    return path.rstrip('/').rsplit('/',1)[-1]
 
 def file_revision(path):
     s=path.stat();return (s.st_size,s.st_mtime_ns,s.st_ino)
 
 def mark_download(path):
+    if sys.platform=='darwin':
+        try:file_host.set_mac_quarantine(path)
+        except OSError as error:raise Failure('quarantine','Could not mark this download with macOS quarantine metadata.') from error
+        return True
     try:
         with open(str(path)+':Zone.Identifier','w',encoding='ascii') as zone:
             zone.write('[ZoneTransfer]\nZoneId=3\n')
@@ -184,12 +233,28 @@ def mark_download(path):
     except OSError:
         return False  # Some destination filesystems do not support Windows security zones.
 
+def open_local_path(path):
+    if sys.platform=='darwin':
+        try:
+            subprocess.run(['/usr/bin/open','--',str(Path(path).absolute())],check=True,capture_output=True,timeout=10)
+        except (OSError,subprocess.SubprocessError) as error:
+            raise Failure('open','macOS could not open this path.') from error
+    elif sys.platform=='win32':os.startfile(str(path))
+    else:raise Failure('open','Opening files from Herdr requires the Windows or macOS desktop.')
+
 def open_download(result):
     path=Path(result['path'])
     if path.suffix.lower() in {'.pdf','.txt','.log','.png','.jpg','.jpeg','.gif','.bmp'} and result.get('zone_marked') is True:
-        os.startfile(str(path))
-    else:
-        result['message']='Saved. Open this file manually from its destination.'
+        if sys.platform=='darwin':
+            with suppress(OSError,Failure):
+                mode=path.lstat().st_mode
+                if stat.S_ISREG(mode) and not mode&0o111:
+                    open_local_path(path)
+                    return
+        else:
+            open_local_path(path)
+            return
+    result['message']='Saved. Open this file manually from its destination.'
 
 def discard(client, state):
     """Remove the staging file of a transfer that will not continue."""
@@ -210,8 +275,8 @@ def upload(client, source, target_dir, overwrite=False, progress=None, control=N
     control=control or Control()
     source=Path(source)
     if not source.is_file(): raise Failure('folder','Drop individual files, not folders.')
-    name=safe_leaf(source.name)
-    target=target_dir.rstrip('/\\')+'/'+name
+    # The host validates the leaf using its own filesystem rules.
+    destination={'directory':target_dir,'name':source.name}
     before=file_revision(source)
     if resume and tuple(resume.get('revision',()))!=before:
         discard(client,resume)
@@ -219,25 +284,34 @@ def upload(client, source, target_dir, overwrite=False, progress=None, control=N
     step=resume['step'] if resume else 0
     while True:
         try:
-            return upload_stage(client,source,target,overwrite,progress,control,before,step,resume)
+            return upload_stage(client,source,destination,overwrite,progress,control,before,step,resume)
         except Failure as error:
             if error.code!='large_chunk':raise
         step+=1;resume=None
 
-def upload_stage(client, source, target, overwrite, progress, control, before, step, state):
+def upload_stage(client, source, destination, overwrite, progress, control, before, step, state):
     size,workers=CHUNK_STEPS[step]
     # Several chunks in flight are written at their offsets. One at a time keeps the earlier append protocol.
     positional=workers>1
     if state:
         part,identity,offset=state['part'],state['identity'],state['offset']
+        support_split=state.get('split_finish') is True
     else:
-        started=client.request('begin',path=target,overwrite=overwrite)
+        control.check()
+        started=client.request('begin',overwrite=overwrite,**destination)
         part,identity,offset=started['part'],started['identity'],0
+        support_split=started.get('split_finish') is True
+    split_finish=support_split and isinstance(client,RemoteClient) and bool(client.on) and os.name!='nt'
     first=offset
     total=before[0]
     digest=None if offset else hashlib.sha256()
     position=offset
     flights=[]
+    stopped=threading.Event()
+    publication_started=False
+    def checkpoint():
+        return {'kind':'upload','part':part,'identity':identity,'offset':offset,'step':step,
+                'revision':list(before),'split_finish':split_finish}
     def settle(limit):
         nonlocal offset,identity
         while len(flights)>limit:
@@ -257,24 +331,37 @@ def upload_stage(client, source, target, overwrite, progress, control, before, s
                     if digest:digest.update(data)
                     fields=dict(path=part,offset=position,data=base64.b64encode(data).decode(),identity=identity)
                     position+=len(data)
-                    flights.append((pool.submit(client.request,'write_at' if positional else 'write',**fields),position))
+                    call=pool.submit(transfer_request,client,control,'write_at' if positional else 'write',stop=stopped,**fields)
+                    flights.append((call,position))
                     settle(workers-1)
                 settle(0)
             finally:
+                stopped.set()
                 for future,_ in flights:future.cancel()
+        control.check()
         if (position<total and control.due()) or not control.fresh():
-            return {'partial':True,'resume':{'kind':'upload','part':part,'identity':identity,'offset':offset,
-                                             'step':step,'revision':list(before)}}
+            return {'partial':True,'resume':checkpoint()}
         if before!=file_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
-        sha=digest.hexdigest() if digest else file_digest(source)
+        sha=digest.hexdigest() if digest else file_digest(source,control)
         if before!=file_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
-        return client.request('finish',path=target,part=part,overwrite=overwrite,size=position,sha256=sha,
-                              identity=identity[:2] if positional else identity,birth=identity[4] if len(identity)>4 else 0)
+        control.check()
+        fields=dict(part=part,overwrite=overwrite,size=position,sha256=sha,identity=identity[:2] if positional else identity,
+                    birth=identity[4] if len(identity)>4 else 0,quarantine=bool(client.on),**destination)
+        if split_finish:
+            transfer_request(client,control,'verify-upload',**fields)
+            if before!=file_revision(source):raise Failure('changed','The local source changed. Retry the upload.')
+            control.check()
+            # Once publication starts, collect the actual result even if Cancel is requested.
+            publication_started=True
+            return client.request('publish-upload',**fields)
+        return client.request('finish',**fields)
     except Failure as error:
+        if publication_started and error.code=='connection':
+            raise Failure('connection','The connection dropped during publication. Check the destination before retrying.',
+                          checkpoint()) from error
         if error.code=='connection' and positional and offset:
             # The link has carried chunks of this size, so this is an interruption: a retry continues from here.
-            raise Failure('connection',str(error),{'kind':'upload','part':part,'identity':identity,'offset':offset,
-                                                   'step':step,'revision':list(before)}) from error
+            raise Failure('connection',str(error),checkpoint()) from error
         with suppress(Exception):client.request('abort',path=part)
         if error.code=='connection' and offset==first and step+1<len(CHUNK_STEPS):
             # Nothing of this size arrived: the transport may not carry it.
@@ -292,9 +379,12 @@ def resumed_part(directory, state, prefix):
     return part,offset
 
 def publish_download(part, target, overwrite, private=False, keep_both=False):
+    previous=None
+    staged_info=None
     if os.name!='nt' and not private:
         with Path(part).open('rb') as staged:
-            file_host.prepare_publish(staged.fileno(),target,overwrite and not keep_both)
+            previous=file_host.prepare_publish(staged.fileno(),target,overwrite and not keep_both)
+            if previous is not None:staged_info=os.fstat(staged.fileno())
     if keep_both:
         for number in count(1):
             candidate = target.with_name(f'{target.stem} ({number}){target.suffix}')
@@ -305,16 +395,14 @@ def publish_download(part, target, overwrite, private=False, keep_both=False):
                 return candidate
             except FileExistsError:
                 continue  # Another download claimed this name after the check.
-    if overwrite:os.replace(part,target)
-    else:
-        try:file_host.publish_new_file(Path(part),target)
-        except FileExistsError:raise Failure('exists','A file with this name already exists. Replace it?')
+    try:file_host.publish_file(Path(part),target,overwrite,previous,staged_info)
+    except FileExistsError:raise Failure('exists','A file with this name already exists. Replace it?')
     return target
 
 def download(client, source, target_dir, overwrite=False, progress=None, filename=None, info=None, control=None, resume=None, private=False, keep_both=False):
     control=control or Control()
     remote=bool(getattr(client,'on',None))
-    leaf=source.rsplit('/',1)[-1] if remote else Path(source).name
+    leaf=remote_leaf(source) if remote else Path(source).name
     name=safe_leaf(filename or leaf)
     directory=Path(target_dir);directory.mkdir(parents=True,exist_ok=True)
     target=directory/name
@@ -338,8 +426,11 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
         if len(block)!=length:raise Failure('transfer','Incomplete download; retry.')
         return block
     keep=False
+    pinned=None
     try:
-        with part.open('r+b') as stream, ThreadPoolExecutor(max(workers for _,workers in CHUNK_STEPS)) as pool:
+        pinned=file_host.pin_stage(part)
+        output=part.open('r+b') if pinned is None else os.fdopen(pinned,'r+b',closefd=False)
+        with output as stream, ThreadPoolExecutor(max(workers for _,workers in CHUNK_STEPS)) as pool:
             stream.truncate(offset);stream.seek(offset)
             flights=[];position=offset;received=False
             try:
@@ -375,18 +466,20 @@ def download(client, source, target_dir, overwrite=False, progress=None, filenam
         expected=info.get('sha256') or client.request('digest',path=source,revision=info['revision'])['sha256']
         actual=digest.hexdigest() if digest else file_digest(part)
         if actual!=expected:raise Failure('hash','Download verification failed; retry.')
-        marked=mark_download(part) if os.name=='nt' and remote else True
+        marked=mark_download(part) if remote and sys.platform in ('darwin','win32') else True
         control.check()
         target=publish_download(part,target,overwrite,private,keep_both)
         return {'path':str(target),'size':offset,'sha256':actual,'zone_marked':marked}
     finally:
+        if pinned is not None:os.close(pinned)
         if not keep:
             with suppress(OSError):file_host.finish_stage(part,remove=True)
 
 def local_copy(source, target, overwrite, prefix, progress, control, resume, keep_both=False):
     """Copy between folders of this computer in one pass, without the chunk protocol used for other machines."""
     control=control or Control()
-    before=file_revision(source)
+    source_info=source.stat()
+    before=(source_info.st_size,source_info.st_mtime_ns,source_info.st_ino)
     if resume:
         if tuple(resume.get('revision',()))!=before:
             discard(None,resume)
@@ -397,8 +490,11 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
         part,offset=Path(name),0
     digest=None if offset else hashlib.sha256()
     keep=False
+    pinned=None
     try:
-        with source.open('rb') as original, part.open('r+b') as stream:
+        pinned=file_host.pin_stage(part)
+        output=part.open('r+b') if pinned is None else os.fdopen(pinned,'r+b',closefd=False)
+        with output as stream, source.open('rb') as original:
             original.seek(offset);stream.truncate(offset);stream.seek(offset)
             while not control.due():
                 control.check()
@@ -407,7 +503,13 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
                 stream.write(block);offset+=len(block)
                 if digest:digest.update(block)
                 if progress:progress(offset,before[0])
-        if (offset<before[0] and control.due()) or (digest is None and not control.fresh()):
+            partial=(offset<before[0] and control.due()) or (digest is None and not control.fresh())
+            if sys.platform=='darwin' and not partial and offset==before[0]:
+                control.check()
+                stream.flush()
+                file_host.copy_mac_forks(original.fileno(),stream.fileno())
+                file_host.check_mac_copy_source(source,original.fileno(),source_info)
+        if partial:
             keep=True
             return {'partial':True,'resume':{'kind':'copy','part':str(part),'offset':offset,'revision':list(before),
                                              'directory':str(target.parent),'filename':target.name}}
@@ -418,6 +520,7 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
         target=publish_download(part,target,overwrite,keep_both=keep_both)
         return {'path':str(target),'size':offset,'sha256':sha,'zone_marked':marked}
     finally:
+        if pinned is not None:os.close(pinned)
         if not keep:
             with suppress(OSError):file_host.finish_stage(part,remove=True)
 
@@ -445,13 +548,85 @@ def downloads_folder():
             return os.path.expandvars(winreg.QueryValueEx(key,'{374DE290-123F-4565-9164-39C4925E467B}')[0])
     return str(Path.home()/'Downloads')
 
+MAC_SAVE_PICKER=r'''
+ObjC.import('AppKit');
+
+function run(args) {
+    const options = JSON.parse(args[0]);
+    const app = $.NSApplication.sharedApplication;
+    app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+    // Use the directory panel so Herdr can handle existing names in its transfer dialog.
+    const panel = $.NSOpenPanel.openPanel;
+    panel.title = 'Download as';
+    panel.prompt = 'Save';
+    panel.message = 'Choose a folder and enter a filename.';
+    panel.canChooseFiles = false;
+    panel.canChooseDirectories = true;
+    panel.canCreateDirectories = true;
+    panel.directoryURL = $.NSURL.fileURLWithPath(options.directory);
+
+    const accessory = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, 420, 42));
+    const label = $.NSTextField.labelWithString('Save As:');
+    label.frame = $.NSMakeRect(12, 13, 70, 18);
+    const name = $.NSTextField.alloc.initWithFrame($.NSMakeRect(82, 10, 326, 24));
+    name.stringValue = options.name;
+    name.accessibilityLabel = 'Save As';
+    accessory.addSubview(label);
+    accessory.addSubview(name);
+    panel.accessoryView = accessory;
+    panel.accessoryViewDisclosed = true;
+
+    app.activateIgnoringOtherApps(true);
+    if (Number(panel.runModal) !== Number($.NSModalResponseOK)) return '';
+    return JSON.stringify({directory: ObjC.unwrap(panel.URL.path), name: ObjC.unwrap(name.stringValue)});
+}
+'''
+
+def run_download_picker(command, control, platform, options=None, **kwargs):
+    # Each picker owns its own process. Cancelling a transfer stops only that picker.
+    try:
+        picker=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding='utf-8',**kwargs)
+    except OSError as error:
+        raise Failure('dialog',f'Could not start the {platform} download location picker.') from error
+    with picker:
+        try:
+            while True:
+                control.check()
+                try:
+                    selected,_=picker.communicate(options,timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    options=None
+            control.check()
+        finally:
+            if picker.poll() is None:
+                with suppress(ProcessLookupError):picker.kill()
+                picker.communicate()
+        if picker.returncode:
+            raise Failure('dialog',f'Could not open the {platform} download location picker.')
+    return selected
+
 def choose_download_path(name, zip_archive=False, control=None):
-    if os.name!='nt':
-        raise Failure('dialog','The download location picker requires the Windows desktop.')
+    control=control or Control()
+    control.check()
     try:
         suggested=safe_leaf(name)
     except Failure:
-        suggested='download'
+        suggested='folder.zip' if zip_archive else 'download'
+    options=json.dumps(dict(name=suggested,directory=downloads_folder(),zip=zip_archive))
+    if sys.platform=='darwin':
+        selected=run_download_picker(['/usr/bin/osascript','-l','JavaScript','-e',MAC_SAVE_PICKER,options],
+                                     control,'macOS',stdin=subprocess.DEVNULL)
+        if not selected.strip():return None
+        try:
+            value=json.loads(selected)
+            directory=Path(value['directory'])
+            if not directory.is_absolute() or not directory.is_dir():raise ValueError('Invalid folder')
+            return directory/safe_leaf(value['name'])
+        except (TypeError,ValueError,KeyError) as error:
+            raise Failure('dialog','The macOS picker did not return a valid destination.') from error
+    if os.name!='nt':
+        raise Failure('dialog','The download location picker requires the Windows or macOS desktop.')
     # The dialog runs on the desktop host. Pass user paths as UTF-8 JSON on stdin.
     script=r'''
 $ErrorActionPreference = 'Stop'
@@ -477,31 +652,11 @@ try {
     }
 } finally { $dialog.Dispose() }
 '''
-    control = control or Control()
-    control.check()
-    options = json.dumps(dict(name=suggested,directory=downloads_folder(),zip=zip_archive))
-    # Each picker owns a dedicated PowerShell process. Only stop this job's picker.
-    with subprocess.Popen(
+    selected=run_download_picker(
         [str(Path(os.environ['SystemRoot'])/'System32'/'WindowsPowerShell'/'v1.0'/'powershell.exe'),
          '-NoProfile','-NonInteractive','-STA','-Command',script],
-        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-        encoding='utf-8',creationflags=subprocess.CREATE_NO_WINDOW,
-    ) as picker:
-        try:
-            while True:
-                control.check()
-                try:
-                    selected,_ = picker.communicate(options,timeout=0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    options = None
-            control.check()
-        finally:
-            if picker.poll() is None:
-                picker.kill()
-                picker.communicate()
-        if picker.returncode:
-            raise Failure('dialog','Could not open the Windows download location picker.')
+        control,'Windows',options,stdin=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,
+    )
     return Path(selected) if selected else None
 
 def fetch(client, source, directory, **options):
@@ -510,7 +665,7 @@ def fetch(client, source, directory, **options):
 
 def download_file(client, request, progress, control, resume):
     source=request['source']
-    leaf=source.rsplit('/',1)[-1] if client.on else Path(source).name
+    leaf=remote_leaf(source) if client.on else Path(source).name
     control.check()
     if resume:
         target=Path(resume['directory'])/safe_leaf(resume['filename'])
@@ -547,9 +702,11 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
         if overwrite:state['overwrite']=True
         if keep_both:state['keep_both']=True
     else:
-        leaf=re.split(r'[/\\]',source.rstrip('/\\'))[-1] if client.on else Path(source).name
+        leaf=remote_leaf(source) if client.on else Path(source).name
         suggestion=(leaf or 'folder')+'.zip'
-        target=choose_download_path('folder.zip' if re.search(WINDOWS_INVALID_LEAF,suggestion) else suggestion,zip_archive=True,control=control)
+        try:safe_leaf(suggestion)
+        except Failure:suggestion='folder.zip'
+        target=choose_download_path(suggestion,zip_archive=True,control=control)
         if target is None:return {'cancelled':True}
         if not target.suffix:target=target.with_name(target.name+'.zip')
         safe_leaf(target.name)
@@ -565,7 +722,7 @@ def download_zip(client, source, progress, control, resume=None, overwrite=False
         if not state.get('started'):
             token=state.setdefault('token',uuid.uuid4().hex)
             exclude='' if client.on else str(target.parent.resolve()/target.name)
-            client.request('archive-start',path=source,token=token,exclude=exclude)
+            client.request('archive-start',path=source,token=token,exclude=exclude,mac_names=sys.platform=='darwin')
             state['started']=True
             progress(0,0,'archive')
         while True:
@@ -614,10 +771,11 @@ def write_pdf_png(pixels, width, height, stream):
     chunk(b'IDAT',compressor.flush())
     chunk(b'IEND',b'')
 
-def file_digest(path):
+def file_digest(path,control=None):
     digest=hashlib.sha256()
     with path.open('rb') as stream:
         for block in iter(lambda:stream.read(1024*1024),b''):
+            if control is not None:control.check()
             digest.update(block)
     return digest.hexdigest()
 
@@ -651,6 +809,15 @@ def prune_cache(directory, pattern, budget, keep):
 def mark_used(path):
     info=path.stat()
     os.utime(path,ns=(time.time_ns(),info.st_mtime_ns))
+
+def macos_image_png(source, output, rect=()):
+    import macos_decoder
+    try:
+        macos_decoder.image_png(source,output,write_pdf_png,rect)
+    except ValueError as error:
+        raise Failure('image','Cannot decode the image or its selected area. Check the preview limits.') from error
+    except (OSError,subprocess.SubprocessError) as error:
+        raise Failure('renderer','macOS image sandbox unavailable. Check the personal-files helper.') from error
 
 def render_image(source, cache):
     source=Path(source)
@@ -705,11 +872,15 @@ try {
 '''
         temp=target.with_name(target.name+'.'+uuid.uuid4().hex+'.part')
         try:
-            shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-            proc=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-STA','-Command',script],
-                                input=json.dumps(dict(source=str(source),target=str(temp),png=is_png)).encode(),
-                                capture_output=True,timeout=35,creationflags=subprocess.CREATE_NO_WINDOW)
-            if proc.returncode:raise Failure('image','Cannot decode image. Check the file and the 100-megapixel preview limit.')
+            if sys.platform=='darwin':
+                with temp.open('xb') as output:
+                    macos_image_png(source,output)
+            else:
+                shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+                proc=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-STA','-Command',script],
+                                    input=json.dumps(dict(source=str(source),target=str(temp),png=is_png)).encode(),
+                                    capture_output=True,timeout=35,creationflags=subprocess.CREATE_NO_WINDOW)
+                if proc.returncode:raise Failure('image','Cannot decode image. Check the file and the 100-megapixel preview limit.')
             os.replace(temp,target)
         finally:temp.unlink(missing_ok=True)
     mark_used(target)
@@ -719,13 +890,15 @@ try {
     return dict(image=str(target),width=width,height=height)
 
 def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, include_chars=True):
-    """Decode in a Windows AppContainer. The broker chooses every cache path and image dimension."""
+    """Decode in the platform sandbox. The broker chooses every cache path and image dimension."""
     import pdf_sandbox as sandbox
-    if os.name!='nt':raise Failure('renderer','PDF preview requires the Windows sandbox.')
+    if os.name!='nt' and sys.platform!='darwin':raise Failure('renderer','PDF preview requires the Windows or macOS sandbox.')
     if not page_indexes:raise Failure('pdf','No page was requested.')
     vendor=str(Path(__file__).parent/'vendor')
     path,cache=Path(path),Path(cache)
     stamp=file_revision(path)
+    if sys.platform == 'darwin' and stamp[0] > PDF_CACHE_BYTES:
+        raise Failure('size', f'Mac PDF preview supports files up to {PDF_CACHE_BYTES // 1024**2} MiB.')
     identity=hashlib.sha256((str(path)+str(stamp)).encode()).hexdigest()
     width=max(300,min(sandbox.MAX_EDGE,int(width)))
     budget=MAX_BATCH_CHARS
@@ -767,7 +940,8 @@ def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, incl
     except ValueError as error:
         raise Failure('pdf','Cannot decode this PDF. Check the document and its preview limits.') from error
     except (OSError,subprocess.SubprocessError) as error:
-        raise Failure('renderer','Windows PDF sandbox unavailable. Reinstall the personal-files helper.') from error
+        platform_name='macOS' if sys.platform=='darwin' else 'Windows'
+        raise Failure('renderer',f'{platform_name} PDF sandbox unavailable. Check the personal-files helper.') from error
     prune_cache(cache,r'[a-f0-9]{64}-\d+-(?:\d+|\d+x\d+)\.png',PAGE_CACHE_BYTES,result)
     return value
 
@@ -814,11 +988,15 @@ try {
         with tempfile.NamedTemporaryFile(dir=directory,suffix='.part',delete=False) as tmp:
             temporary=Path(tmp.name)
         try:
-            shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
-            result=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',script],
-                input=json.dumps(dict(source=str(source),out=str(temporary),rect=coords)).encode('ascii'),
-                capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
-            if result.returncode:raise ValueError('Could not export the selected image.')
+            if sys.platform=='darwin':
+                with temporary.open('wb') as output:
+                    macos_image_png(source,output,coords)
+            else:
+                shell=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
+                result=subprocess.run([str(shell),'-NoProfile','-NonInteractive','-Command',script],
+                    input=json.dumps(dict(source=str(source),out=str(temporary),rect=coords)).encode('ascii'),
+                    capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW)
+                if result.returncode:raise ValueError('Could not export the selected image.')
             with suppress(FileExistsError):file_host.publish_new_file(temporary,target)
         finally:
             temporary.unlink(missing_ok=True)
@@ -963,7 +1141,7 @@ def main():
         elif action=='folder':
             folder=q.get('directory') or downloads_folder()
             if not os.path.isdir(folder):raise Failure('folder','This folder is not available.')
-            os.startfile(folder);result={}
+            open_local_path(folder);result={}
         else:raise Failure('action','Unknown Files action')
         unfinished=bool(result.get('partial'))
         # The UI echoes this state. Keep native file IDs and nanosecond timestamps out of JS numbers.

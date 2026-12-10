@@ -1,6 +1,6 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, machines, exec, appHome, readTextFile, checking, openOverlay, closeOverlay, props, shared, setShared } from "herdr";
+import { theme, machines, exec, appHome, readTextFile, checking, openOverlay, closeOverlay, props, shared, setShared, window } from "herdr";
 
 function remaining(reset, compact = false) {
   if (!Number.isFinite(reset) || reset <= 0) return compact ? "—" : "Reset unavailable";
@@ -60,7 +60,7 @@ function reading(provider, incoming, previous, now) {
   }
   const next = provider === "claude" ? now + 300 : 0;
   if (incoming.code === "collector_unreachable") return {...previous, ...incoming, next, status:null, retries:0};
-  return {...incoming, at:now, next, retries:0};
+  return {...incoming, at:Number.isFinite(incoming.at) ? incoming.at : now, next, retries:0};
 }
 
 const CODEX_COLOR = "#72ADFA";
@@ -142,12 +142,26 @@ export default class LabUsage extends View {
     this.hosts = {};
     this.request = shared(REFRESH);
     if (checking()) return;
-    this.loadConfig(cx);
-    cx.timer.every(this.panel ? 120000 : 60000, cx => this.loadConfig(cx));
-    if (this.panel) cx.timer.every(60000, cx => cx.notify());
+    this.active = window()?.active;
+    const interval = this.panel ? 120000 : 60000;
+    if (this.active) this.loadConfig(cx);
+    cx.timer.every(interval, cx => { if (window()?.active) this.loadConfig(cx); });
+    if (this.panel) cx.timer.every(60000, cx => {
+      if (window()?.active && PROVIDERS.some(providerEnabled)) cx.notify();
+    });
+    cx.timer.every(3000, cx => {
+      const active = window()?.active;
+      if (active && !this.active) {
+        if (!this.config || Date.now() - this.configAt >= interval) this.loadConfig(cx);
+        else cx.notify();
+      }
+      this.active = active;
+    });
   }
 
   loadConfig(cx) {
+    if (this.loadingConfig) return;
+    this.loadingConfig = true;
     cx.spawn(async cx => {
       try {
         this.config = await readConfig();
@@ -159,8 +173,11 @@ export default class LabUsage extends View {
       } catch {
         this.config = null;
         this.configError = true;
+      } finally {
+        this.loadingConfig = false;
+        this.configAt = Date.now();
       }
-      cx.notify();
+      if (window()?.active) cx.notify();
     });
   }
 
@@ -177,25 +194,30 @@ export default class LabUsage extends View {
       groups.get(host).push(provider);
     }
     if (!groups.size) return;
-    const script = readTextFile(`${appHome()}/mods/${MOD}/collect.py`);
+    const path = `${appHome()}/mods/${MOD}/collect.py`;
+    const remoteScript = groups.size > Number(groups.has(null)) ? readTextFile(path) : null;
+    const python = this.config.python;
     for (const [host, batch] of groups) {
       cx.spawn(async cx => {
         let active = batch;
         let result;
         try {
-          const source = await script;
-          if (!source) throw new Error("Collector missing");
+          const source = await (host === null ? null : remoteScript);
+          const foreground = window()?.active;
+          if (!foreground) this.pollRequested = true;
           active = batch.filter(provider => {
             const last = cached(provider, host);
             if (last.flight?.id !== id) return false;
-            if (providerEnabled(provider)) return true;
+            if (foreground && providerEnabled(provider)) return true;
             setShared(cacheKey(provider, host), {item:last.item});
             return false;
           });
           if (active.length) {
+            if (host !== null && !source) throw new Error("Collector missing");
             // -I: the collector reads login tokens, and its working directory must not supply its modules.
-            const response = await exec(host === null ? this.config.python : "python3",
-              ["-I", "-X", "utf8", "-c", source, ...active], {on:host, timeout:25000});
+            const target = host === null ? [path] : ["-c", source];
+            const response = await exec(host === null ? python : "python3",
+              ["-I", "-X", "utf8", ...target, ...active], {on:host, timeout:25000});
             if (response.code === 0) result = JSON.parse(response.stdout);
           }
         } catch {}
@@ -212,7 +234,7 @@ export default class LabUsage extends View {
           this.logResult(host, provider, item.code || (item.error ? "usage_unavailable" : "ok"));
           setShared(cacheKey(provider, host), {item:reading(provider, item, last.item, Date.now() / 1000)});
         }
-        cx.notify();
+        if (window()?.active) cx.notify();
       });
     }
   }
@@ -278,7 +300,8 @@ export default class LabUsage extends View {
     const providers = PROVIDERS.filter(provider => provider === "antigravity" ? groups.length > 0 : enabled(provider));
     let busy = false;
     const request = shared(REFRESH);
-    if (this.panel && !checking() && this.request !== request) {
+    const canRefresh = this.panel && !checking() && window()?.active;
+    if (canRefresh && this.request !== request) {
       this.request = request;
       this.loadConfig(cx);
     }
@@ -292,10 +315,12 @@ export default class LabUsage extends View {
         if (state.flight?.until > Date.now() / 1000) busy = true;
         if (this.hosts[provider] !== host || this.pollRequested) changed.push(provider);
       }
-      this.hosts = hosts;
-      this.pollRequested = false;
-      // The status bar owns collection so closing a popup cannot cancel the user's request.
-      if (this.panel && changed.length) this.refresh(cx, changed);
+      if (canRefresh) {
+        this.hosts = hosts;
+        this.pollRequested = false;
+        // The status bar owns collection so closing a popup cannot cancel the user's request.
+        if (changed.length) this.refresh(cx, changed);
+      }
     }
     const loading = this.configError ? "Check usage configuration" : "Loading…";
     if (props()?.sources) return this.sources(t, loading);

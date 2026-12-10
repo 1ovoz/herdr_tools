@@ -17,7 +17,7 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
-const PER_FOLDER = 500, TOTAL = 5000;
+const PER_FOLDER = 500, TOTAL = 5000, LIST_TIMEOUT = 15000;
 // Listing starts programs, so reported changes wait this long after the last listing.
 const MIN_REFRESH_MS = 2000;
 // The whole tree is read again at these intervals: on another machine, while its listing keeps changing or
@@ -108,9 +108,9 @@ ConvertTo-Json -InputObject $rows -Depth 5 -Compress`;
     const args=["-NoProfile","-NonInteractive","-Command",script];
     let result;
     if (!on && systemPowerShell) {
-      try { result=await exec(systemPowerShell,args,{}); } catch { systemPowerShell=null; }
+      try { result=await exec(systemPowerShell,args,{timeout:LIST_TIMEOUT}); } catch { systemPowerShell=null; }
     }
-    result ??= await exec("powershell",args,{on});
+    result ??= await exec("powershell",args,{on,timeout:LIST_TIMEOUT});
     if (result.code!==0) throw new Error(result.stderr || "Cannot list these folders");
     const rows=JSON.parse(result.stdout);
     if (!Array.isArray(rows) || rows.length!==batch.length) throw new Error("Incomplete folder listing");
@@ -123,21 +123,121 @@ ConvertTo-Json -InputObject $rows -Depth 5 -Compress`;
 // or the error that stopped its listing.
 async function listFolders(paths, on) {
   if (!on && window()?.platform === "windows") return windowsDirectories(paths,on);
-  const script = 'for d in "$@"; do if [ -d "$d" ]; then printf "D\\0%s\\0" 1; else printf "D\\0%s\\0" 0; continue; fi; n=0; for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; done; exit 0';
+  // Perl streams directory entries on macOS and many remote hosts. Keep a POSIX
+  // find/awk fallback for hosts that only provide basic system tools.
+  const script = `if command -v perl >/dev/null 2>&1; then
+  exec perl -T -e '
+    use strict;
+    use warnings;
+    my $limit = shift @ARGV;
+    for my $folder (@ARGV) {
+      if (!-d $folder) { print "D\\0", "0\\0"; next; }
+      print "D\\0", "2\\0";
+      opendir my $dir, $folder or do { print "E\\0Cannot list this folder\\0"; next; };
+      my @groups = ([], [], []);
+      while (1) {
+        $! = 0;
+        my $name = readdir $dir;
+        if (!defined($name)) {
+          if ($!) { print "E\\0Cannot list this folder\\0"; @groups = (); }
+          last;
+        }
+        next if $name eq "." || $name eq ".." || $name eq ".git";
+        my $path = "$folder/$name";
+        my $link = -l $path;
+        my $directory = $link ? -d $path : -d _;
+        my $priority = $directory ? 0 : substr($name, 0, 1) eq "." ? 1 : 2;
+        my $group = $groups[$priority];
+        next if @$group >= $limit;
+        my $kind = $directory ? ($link ? "l" : "d") : ($link ? "s" : "f");
+        push @$group, "$kind\\0$name\\0";
+      }
+      closedir $dir;
+      my $emitted = 0;
+      for my $entry (map @$_, @groups) {
+        last if $emitted++ >= $limit;
+        print $entry;
+      }
+    }
+  ' -- ${PER_FOLDER + 1} "$@"
+fi
+for d do
+  if [ ! -d "$d" ]; then printf "D\\0%s\\0" 0; continue; fi
+  printf "D\\0%s\\0" 1
+  case "$d" in -*) d=./$d;; esac
+  (find "\${d%/}/." ! -name . -prune ! -name .git -exec sh -c '
+    newline="
+"
+    for p do
+      name=\${p##*/}
+      if [ -L "$p" ]; then
+        if [ -d "$p" ]; then kind=l; else kind=s; fi
+      elif [ -d "$p" ]; then kind=d
+      else kind=f
+      fi
+      case "$name" in
+        *["$newline"\\\\]*)
+          printf "%s" "$kind"
+          while [ -n "$name" ]; do
+            part=\${name%%["$newline"\\\\]*}
+            printf "%s" "$part"
+            name=\${name#"$part"}
+            case "$name" in
+              "$newline"*) printf "%s" "\\n";;
+              \\\\*) printf "%s" "\\\\\\\\";;
+              "") break;;
+            esac
+            name=\${name#?}
+          done
+          printf "\\n";;
+        *) printf "%s%s\\n" "$kind" "$name";;
+      esac
+    done
+  ' files {} + || printf "E\\n") | LC_ALL=C awk -v limit=${PER_FOLDER + 1} '
+    /^E$/ { failed = 1; next }
+    {
+      kind = substr($0, 1, 1)
+      name = substr($0, 2)
+      priority = (kind == "d" || kind == "l") ? 1 : (substr(name, 1, 1) == "." ? 2 : 3)
+      if (counts[priority] < limit) rows[priority, ++counts[priority]] = kind name
+    }
+    END {
+      if (failed) { printf "E%cCannot list this folder%c", 0, 0; exit }
+      for (priority = 1; priority <= 3; priority++) {
+        for (i = 1; i <= counts[priority] && emitted < limit; i++) {
+          row = rows[priority, i]
+          printf "%s%c%s%c", substr(row, 1, 1), 0, substr(row, 2), 0
+          emitted++
+        }
+      }
+    }
+  ' || exit 1
+done`;
   const out = [];
   for (let first = 0; first < paths.length; first += 40) {
     const group = paths.slice(first, first + 40);
     let r;
-    try { r = await exec("sh", ["-c", script, "files", ...group], { on }); }
+    try { r = await exec("sh", ["-c", script, "files", ...group], { on, timeout: LIST_TIMEOUT }); }
     catch (e) {
       if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectories(paths,on);
       throw e;
     }
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const fields = r.stdout.split("\0"), found = [];
+    let escapedNames;
     for (let i = 0; i + 1 < fields.length; i += 2) {
-      if (fields[i] === "D") found.push(fields[i + 1] === "1" ? [] : null);
-      else found.at(-1)?.push({ name: fields[i + 1], dir: fields[i] === "d" });
+      const kind = fields[i], value = fields[i + 1];
+      if (kind === "D") {
+        escapedNames = value === "1";
+        found.push(value === "0" ? null : []);
+      } else if (kind === "E") found[found.length - 1] = new Error(value);
+      else {
+        const name = escapedNames
+          ? value.replace(/\\([\\n])/g, (_, escaped) => escaped === "n" ? "\n" : "\\") : value;
+        const entry = { name, dir: kind === "d" || kind === "l" };
+        if (kind === "l" || kind === "s") entry.link = true;
+        found.at(-1)?.push(entry);
+      }
     }
     if (found.length !== group.length) throw new Error("Cannot list this folder");
     out.push(...found);
@@ -234,7 +334,7 @@ export default class Files extends DocumentView {
     this.saved = new Map();
     this.treeFocus = cx.focus_handle();
     const bindings = this.shortcuts().map(a=>({
-      keystroke:a.key, action:"personal-files-" + a.id, context:this.keyContext()
+      keystroke:window()?.platform === "macos" ? a.key.replace(/ctrl-/g, "cmd-") : a.key, action:"personal-files-" + a.id, context:this.keyContext()
     }));
     if (bindings.length) cx.bind_keys(bindings);
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
@@ -643,6 +743,10 @@ export default class Files extends DocumentView {
     const poll = this.queue.some(item=>TRANSFER_ACTIONS.has(item.action))
       ? cx.timer.every(250, tick=>this.pollProgress(tick)) : null;
     cx.spawn(async cx => {
+      const stopQueue = () => {
+        this.result = {...this.result,cancelled:true,completed:this.index};
+        this.index = this.queue.length;
+      };
       try {
         while (this.index < this.queue.length) {
           const {cutId,...request} = this.queue[this.index];
@@ -658,8 +762,7 @@ export default class Files extends DocumentView {
           // A failure that can continue says where; any other clears it so a retry starts over.
           this.queue[this.index].resume = value.ok ? undefined : value.resume;
           if (value.code === "cancelled" || value.cancelled) {
-            this.result = {cancelled:true};
-            this.index = this.queue.length;
+            stopQueue();
             if (this.cancelling && request.action !== "upload" && props()?.overlay) closeOverlay(props().overlay);
             return;
           }
@@ -679,6 +782,10 @@ export default class Files extends DocumentView {
           if (cutId && shared(CLIPBOARD)?.id === cutId) setShared(CLIPBOARD,null);
           setShared("personal-files.changed", request.action === "move"
             ? {id:request.job,source:request.source,on:request.on} : jobId());
+          if (this.cancelling && this.index < this.queue.length) {
+            stopQueue();
+            return;
+          }
           cx.notify();
         }
       } catch (e) { this.error = String(e); }
@@ -710,7 +817,7 @@ export default class Files extends DocumentView {
       .child(div().px(9).py(5).truncate().text_color(t.dim).child(target.name))
       .children(this.menuActions(target.dir).map(item=>{
         const label = h_flex().items_center().justify_between().gap(8).child(item.label)
-          .when(Boolean(item.hint),el=>el.child(div().text_size(11).text_color(t.dim).child(item.hint)));
+          .when(Boolean(item.hint),el=>el.child(div().text_size(11).text_color(t.dim).child(window()?.platform === "macos" ? item.hint.replace(/Ctrl\+/g, "⌘").replace("Alt+", "⌥") : item.hint)));
         return this.button(item.id,label,cx=>this.menuAction(item.id,target,cx),item.id === "paste" && !this.pasteSource(target));
       }))
       .when(target.dir && this.transfer,el=>el.child(div().p(9).text_color(t.muted).child("Drop files onto this folder to upload.")));
@@ -739,7 +846,7 @@ export default class Files extends DocumentView {
           status = percent + "% · " + bytes + " / " + transferBytes(progress.total);
         } else status = "Transferring… · " + bytes;
       } else status = current?.choose && !current.resume ? "Choose where to save the download…" : "Connecting…";
-    } else if (cancelled) status = "";
+    } else if (cancelled) status = this.result.completed ? `${this.result.completed} of ${this.queue.length} operations completed` : "";
     else if (done) status = this.result?.message || this.index + " operation(s) completed";
     const body = v_flex()
       .child(div().flex_none().text_color(t.muted).truncate()
@@ -804,7 +911,10 @@ export default class Files extends DocumentView {
 
   applyFolder(path, entries) {
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
-    this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+    const limit = Math.max(0, Math.min(PER_FOLDER, TOTAL - used));
+    const priority = entry => entry.dir ? 0 : entry.name.startsWith(".") ? 1 : 2;
+    const visible = entries.slice().sort((a, b) => priority(a) - priority(b) || a.name.localeCompare(b.name)).slice(0, limit);
+    this.entries.set(path, visible.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
@@ -1001,6 +1111,7 @@ export default class Files extends DocumentView {
         .when(this.transfer && entry.dir,el=>el.on_drop((event,cx)=>{cx.stop_propagation();this.upload(event.paths,`${root}/${path}`,on);}))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
+        .when(Boolean(entry.link), el => el.tooltip("Symbolic link"))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
         .when(Boolean(mark), el => el.child(div().text_size(11).text_color(mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(mark))));
       if (entry.dir && open) this.rows(path, depth + 1, out, t);

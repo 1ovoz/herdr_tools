@@ -1,6 +1,17 @@
 # Herdr Tools
 
-Windows용 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
+Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다. v1.9.6은 Windows x64와 macOS Apple Silicon에서 사용할 수 있습니다.
+
+## v1.9.6 · macOS Apple Silicon
+
+Mac용 ZIP의 SHA-256을 확인하고 새 폴더에 압축을 푼 뒤 `Install-macOS.command`를 실행하세요. 설치에는 Python 3.9 이상이 필요합니다. [Mac arm64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.6.zip) · [SHA-256](outputs/SHA256SUMS) · [설치 안내](work/herdr-mod-kit/README-macOS.md) · [검증 결과](docs/macos-v1.9.6.md)
+
+소스에서 빌드하려면 Xcode Command Line Tools를 설치한 뒤 다음 명령을 실행하세요.
+
+```sh
+dev_dir="$(mktemp -d)"
+python3 -B work/kit-tools/stage.py --macos-dir "$dev_dir/Herdr-Mod-Kit"
+```
 
 ## v1.9.6 설치기 업데이트 · Sheet 레이아웃
 

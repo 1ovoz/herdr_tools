@@ -5,7 +5,9 @@ import email.utils
 import json
 import math
 import os
+import selectors
 import shutil
+import signal
 import subprocess
 import ssl
 import sys
@@ -13,6 +15,8 @@ from pathlib import Path
 import time
 import urllib.error
 import urllib.request
+
+CODEX_CLI_TIMEOUT = 12
 
 def number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -90,52 +94,172 @@ def antigravity_windows(report):
         groups.setdefault(group, {})[window] = {'used': round(100 - left, 2), 'reset': reset}
     return groups
 
+def mac_cli(home, name):
+    candidates = (home / '.local/bin' / name, Path('/opt/homebrew/bin') / name, Path('/usr/local/bin') / name)
+    return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+
+
+def stop_cli_group(process):
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        process.kill()
+
+
 def collect_antigravity():
     home = Path.home()
     if os.name == 'nt':
         exe = Path(os.environ.get('LOCALAPPDATA', home / 'AppData' / 'Local')) / 'agy/bin/agy.exe'
+    elif sys.platform == 'darwin':
+        exe = mac_cli(home, 'agy')
     else:
         exe = home / '.local/bin/agy'
         if not exe.is_file():
             exe = shutil.which('agy', path=os.defpath) or exe
     try:
-        result = subprocess.run([str(exe), '--print', '/usage', '--print-timeout', '12s'],
-                                cwd=home, stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=17, encoding='utf-8', errors='replace',
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if exe is None:
+            raise FileNotFoundError
+        command = [str(exe), '--print', '/usage', '--print-timeout', '12s']
+        if sys.platform == 'darwin':
+            with subprocess.Popen(command, cwd=home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, start_new_session=True, encoding='utf-8', errors='replace') as process:
+                try:
+                    stdout, _ = process.communicate(timeout=17)
+                finally:
+                    stop_cli_group(process)
+            code = process.returncode
+        else:
+            result = subprocess.run(command, cwd=home, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=17, encoding='utf-8', errors='replace',
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            stdout, code = result.stdout, result.returncode
     except FileNotFoundError:
         return {'code': 'agy_missing', 'error': 'Install Antigravity CLI'}
     except subprocess.TimeoutExpired:
         return {'code': 'agy_timeout', 'error': 'Antigravity timed out'}
-    if result.returncode:
+    if code:
         return {'code': 'agy_unavailable', 'error': 'Check agy /usage on this machine'}
-    groups = antigravity_windows(result.stdout)
+    groups = antigravity_windows(stdout)
     if not groups:
         return {'code': 'agy_no_quota', 'error': 'Antigravity quota unavailable'}
     return {'groups': groups}
+
+def mac_claude_snapshot(home):
+    # Claude Code saves its own /usage response here, including the observation time.
+    missing = {'code': 'claude_usage_cache_unavailable', 'error': 'Open /usage in Claude Code on this Mac'}
+    path = Path(os.environ.get('CLAUDE_CONFIG_DIR') or home) / '.claude.json'
+    try:
+        with path.open(encoding='utf8') as stream:
+            cache = json.loads(stream.read(8 * 1024**2 + 1)).get('cachedUsageUtilization') or {}
+        observed = cache.get('fetchedAtMs')
+        if not number(observed) or not 0 <= time.time() - observed / 1000 < 3600:
+            return missing
+        data = cache['utilization']
+        if not data.get('seven_day'):
+            week = next(entry for entry in data.get('limits', []) if entry.get('kind') == 'weekly_all')
+            data = {**data, 'seven_day': {'utilization': week.get('percent'), 'resets_at': week.get('resets_at')}}
+        result = normalize('claude', data)
+        if result['reset'] and result['reset'] <= time.time():
+            return missing
+        return {**result, 'at': observed / 1000}
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration):
+        return missing
+
+
+def codex_cli_week(response):
+    limits = response['rateLimits']
+    week = next((limits.get(key) for key in ('primary', 'secondary')
+                 if (limits.get(key) or {}).get('windowDurationMins') == 10080), {})
+    return normalize('codex', {'rate_limit': {'weekly': {'limit_window_seconds': 604800,
+                      'used_percent': week.get('usedPercent'), 'reset_at': week.get('resetsAt')}}})
+
+
+def mac_codex_quota(home):
+    # Ask the signed-in CLI for quota when it manages credentials in Keychain.
+    exe = mac_cli(home, 'codex')
+    unavailable = {'code': 'codex_cli_unavailable', 'error': 'Check the signed-in Codex CLI on this Mac'}
+    if exe is None:
+        return unavailable
+    try:
+        process = subprocess.Popen([str(exe), 'app-server'], cwd=home, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return unavailable
+    with process, selectors.DefaultSelector() as ready:
+        deadline = time.monotonic() + CODEX_CLI_TIMEOUT
+        buffer = b''
+        try:
+            ready.register(process.stdout, selectors.EVENT_READ)
+            def request(message):
+                nonlocal buffer
+                process.stdin.write((json.dumps(message) + '\n').encode('utf8'))
+                process.stdin.flush()
+                if 'id' not in message:
+                    return
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('CLI reply timed out')
+                    if b'\n' not in buffer:
+                        if len(buffer) >= 1024 * 1024 or not ready.select(remaining):
+                            raise ValueError('incomplete CLI reply')
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            raise ValueError('incomplete CLI reply')
+                        buffer += chunk
+                        continue
+                    line, _, buffer = buffer.partition(b'\n')
+                    if len(line) > 1024 * 1024:
+                        raise ValueError('CLI reply is too large')
+                    reply = json.loads(line)
+                    if reply.get('id') == message['id']:
+                        return reply['result']
+            request({'id': 1, 'method': 'initialize', 'params': {
+                'clientInfo': {'name': 'herdr-mod-kit', 'version': '1'}}})
+            request({'method': 'initialized'})
+            return codex_cli_week(request({'id': 2, 'method': 'account/rateLimits/read', 'params': {}}))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return unavailable
+        finally:
+            stop_cli_group(process)
+
 
 def collect(provider):
     try:
         if provider == 'antigravity':
             return collect_antigravity()
         home = Path.home()
+        mac = sys.platform == 'darwin'
+        fallback = mac_codex_quota if provider == 'codex' else mac_claude_snapshot
         if provider == 'codex':
             path = Path(os.environ.get('CODEX_HOME', str(home / '.codex'))) / 'auth.json'
-            auth = json.loads(path.read_text())
-            tokens = auth.get('tokens') or {}
-            token = tokens.get('access_token')
-            headers = {'Authorization': 'Bearer ' + token} if token else {}
-            if tokens.get('account_id'):
-                headers['ChatGPT-Account-Id'] = tokens['account_id']
             url = 'https://chatgpt.com/backend-api/wham/usage'
         else:
             path = Path(os.environ.get('CLAUDE_CONFIG_DIR', str(home / '.claude'))) / '.credentials.json'
-            auth = json.loads(path.read_text())
-            token = (auth.get('claudeAiOauth') or {}).get('accessToken')
-            headers = {'Authorization': 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20'} if token else {}
             url = 'https://api.anthropic.com/api/oauth/usage'
-        if not token:
+        try:
+            auth = json.loads(path.read_text())
+        except (FileNotFoundError, PermissionError, ValueError):
+            if mac:
+                return fallback(home)
+            raise
+        section = 'tokens' if provider == 'codex' else 'claudeAiOauth'
+        tokens = auth.get(section) if isinstance(auth, dict) else None
+        tokens = tokens if isinstance(tokens, dict) else {}
+        token = tokens.get('access_token' if provider == 'codex' else 'accessToken')
+        expires = tokens.get('expiresAt')
+        if not isinstance(token, str) or not token or (mac and number(expires) and expires <= time.time() * 1000):
+            if mac:
+                return fallback(home)
             return {'error': '구독 로그인 필요'}
+        if provider == 'codex':
+            headers = {'Authorization': 'Bearer ' + token} if token else {}
+            if tokens.get('account_id'):
+                headers['ChatGPT-Account-Id'] = tokens['account_id']
+        else:
+            headers = {'Authorization': 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20'}
         headers['User-Agent'] = 'Herdr-Lab-Usage/1.0'
         request = urllib.request.Request(url, headers=headers)
         tls=ssl.create_default_context()
@@ -150,6 +274,8 @@ def collect(provider):
         return {'error': 'lab 로그인 파일 없음'}
     except urllib.error.HTTPError as error:
         error.close()
+        if sys.platform == 'darwin' and error.code == 401:
+            return fallback(home)
         if error.code == 429:
             return {'error': 'Rate limited', 'status': 429, 'retry_after': retry_after(error.headers.get('Retry-After') if error.headers else None, time.time())}
         return {'error': {401: 'lab 재로그인 필요', 403: '사용량 조회 거부', 429: '요청 제한 · 잠시 후 재시도'}.get(error.code, '조회 오류 HTTP ' + str(error.code))}

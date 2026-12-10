@@ -1,6 +1,7 @@
-"""Serve only the selected document and its assets, and capture Edge's screen layout."""
+"""Serve only the selected document and its assets, and capture Chromium's layout."""
 import base64
 from contextlib import contextmanager, ExitStack, suppress
+import errno
 import hashlib
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -144,7 +145,7 @@ class DocumentResources:
         self.client = client
         self.source = source
         self.name = document_name(source)
-        document = client.request('html-resource', path=source, member=self.name)
+        document = client.request('html-resource', path=source, document=True)
         self.document = base64.b64decode(document['data'], validate=True)
         self.revision = document['revision']
         self.interactive = interactive
@@ -169,7 +170,7 @@ class DocumentResources:
             budget = min(file_host.CHUNK, MAX_BYTES - self.cache_bytes)
             candidates = [member] + [m for m in self.references if m != member and m not in self.prefetched][:15]
             values = self.client.request('html-resources', path=self.source, members=candidates, budget=budget)
-            self.prefetched.update(candidates)
+            self.prefetched.add(member)
             for name, data in values['resources'].items():
                 if name not in candidates or name in self.cache:
                     continue
@@ -179,6 +180,7 @@ class DocumentResources:
                 budget -= len(body)
                 self.cache[name] = body
                 self.cache_bytes += len(body)
+                self.prefetched.add(name)
             if member not in self.cache:
                 raise ValueError('Unavailable resource.')
         if member in self.cache:
@@ -312,6 +314,14 @@ def find_edge():
 
 
 def play_browsers():
+    if sys.platform == 'darwin':
+        for name, bundle in [('Chrome', 'Google Chrome'), ('Edge', 'Microsoft Edge')]:
+            for folder in (Path('/Applications'), Path.home()/'Applications'):
+                exe = folder / (bundle + '.app') / 'Contents/MacOS' / bundle
+                if exe.is_file() and os.access(exe, os.X_OK):
+                    yield name, exe
+                    break
+        return
     for name, relative in [('Chrome', 'Google/Chrome/Application/chrome.exe'),
                            ('Edge', 'Microsoft/Edge/Application/msedge.exe')]:
         for key in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
@@ -322,7 +332,7 @@ def play_browsers():
 
 
 class EdgePipe:
-    """Chromium DevTools Protocol over two inherited handles. No debugging port."""
+    """Chromium DevTools Protocol over two inherited pipes."""
     def __init__(self, reader, writer):
         self.reader = reader
         self.writer = writer
@@ -349,7 +359,7 @@ class EdgePipe:
             start = len(self.pending)
             block = self.reader.read(65536)
             if not block:
-                raise RuntimeError('Edge stopped before the HTML preview finished.')
+                raise RuntimeError('The browser stopped before the HTML preview finished.')
             self.pending.extend(block)
             if len(self.pending) > 80 * 1024**2:
                 raise RuntimeError('The rendered HTML image exceeds the preview limit.')
@@ -358,7 +368,7 @@ class EdgePipe:
         with self.write_lock:
             self.current_id += 1
             message = dict(id=self.current_id, method=method, params=params)
-            if self.session:
+            if self.session and not method.startswith('Browser.'):
                 message['sessionId'] = self.session
             self.writer.write(json.dumps(message).encode() + b'\0')
             self.writer.flush()
@@ -370,7 +380,7 @@ class EdgePipe:
             response = self.receive()
             if response.get('id') == request_id:
                 if 'error' in response:
-                    raise RuntimeError('Edge could not render this document (' + method + ').')
+                    raise RuntimeError('The browser could not render this document (' + method + ').')
                 return response['result']
 
 
@@ -433,26 +443,105 @@ class BrowserProcess:
             raise subprocess.TimeoutExpired('HTML preview browser', timeout)
 
 
+class MacBrowserProcess:
+    """Keep the browser group under a supervisor that can survive the worker."""
+    def __init__(self, argv, child_fds, profile, cleanup):
+        self.profile = profile
+        self.supervisor = subprocess.Popen(
+            [sys.executable, '-X', 'utf8', __file__, '--mac-browser', str(profile),
+             *map(str, child_fds), *argv], pass_fds=child_fds, start_new_session=True,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cleanup.callback(self.close)
+
+    def kill(self):
+        # EOF wakes the supervisor even if the worker itself was killed.
+        self.supervisor.stdin.close()
+
+    def poll(self):
+        return self.supervisor.poll()
+
+    def wait(self, timeout):
+        self.supervisor.wait(timeout=timeout)
+
+    def close(self):
+        self.kill()
+        try:
+            result = self.supervisor.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.supervisor.kill()
+            result = self.supervisor.wait(timeout=1)
+        # The supervisor owns the profile until it has been reaped.
+        if result != 0:
+            remove_directory(self.profile)
+
+
+def supervise_mac_browser(profile, read_fd, write_fd, argv):
+    import fcntl
+    import select
+    import signal
+
+    try:
+        with ExitStack() as cleanup:
+            # Chromium expects fd 3 for commands and fd 4 for replies. Duplicate
+            # both first so neither mapping can clobber the other's source.
+            actions = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0)]
+            for source, target in [(read_fd, 3), (write_fd, 4)]:
+                cleanup.callback(os.close, source)
+                duplicate = fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 5)
+                cleanup.callback(os.close, duplicate)
+                os.set_inheritable(source, False)
+                actions.append((os.POSIX_SPAWN_DUP2, duplicate, target))
+            pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=actions, setpgroup=0,
+                                 setsigdef=(signal.SIGPIPE,))
+        try:
+            with ExitStack() as cleanup:
+                queue = select.kqueue()
+                cleanup.callback(queue.close)
+                # Watch for owner EOF and browser exit without reaping the leader
+                # early, so cleanup cannot signal a recycled process group ID.
+                queue.control([
+                    select.kevent(0, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD),
+                    select.kevent(pid, filter=select.KQ_FILTER_PROC, flags=select.KQ_EV_ADD,
+                                  fflags=select.KQ_NOTE_EXIT),
+                ], 1)
+        finally:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError as exc:
+                if exc.errno not in (errno.ESRCH, errno.EPERM):
+                    raise
+                # A sandbox can return EPERM for a group with no live members.
+                # If only the group signal was denied, still stop the browser.
+                with suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            finally:
+                os.waitpid(pid, 0)
+    finally:
+        remove_directory(profile)
+
+
 @contextmanager
 def edge_session(exe=None):
     play = exe is not None
-    exe = exe or find_edge()
-    import msvcrt
-    with ExitStack() as cleanup:
+    mac = sys.platform == 'darwin'
+    if exe is None:
+        if mac:
+            browser = next(play_browsers(), None)
+            if browser is None:
+                raise RuntimeError('Install Google Chrome or Microsoft Edge for HTML preview, or select Source.')
+            _, exe = browser
+        else:
+            exe = find_edge()
+    with ExitStack() as profile_cleanup, ExitStack() as cleanup:
         # Edge may briefly hold its profile open after Browser.close.
         profile = tempfile.mkdtemp(prefix='herdr-html-')
-        cleanup.callback(remove_directory, Path(profile))
+        profile_cleanup.callback(remove_directory, Path(profile))
         read_command, write_command = os.pipe()
         read_result, write_result = os.pipe()
         writer = cleanup.enter_context(os.fdopen(write_command, 'wb'))
         reader = cleanup.enter_context(os.fdopen(read_result, 'rb', buffering=0))
         with os.fdopen(read_command, 'rb') as child_in, os.fdopen(write_result, 'wb') as child_out:
-            handles = [msvcrt.get_osfhandle(f.fileno()) for f in (child_in, child_out)]
-            for handle in handles:
-                os.set_handle_inheritable(handle, True)
-            start = subprocess.STARTUPINFO()
-            start.lpAttributeList = {'handle_list': handles}
-            process = BrowserProcess([
+            argv = [
                 str(exe), '--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                 '--disable-background-networking', '--disable-extensions', '--disable-sync', '--disable-component-update',
                 '--disable-features=msEdgeFirstRunExperience', '--disable-quic',
@@ -461,8 +550,20 @@ def edge_session(exe=None):
                   if play else ['--proxy-server=http://127.0.0.1:9', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']),
                 '--hide-scrollbars', '--force-device-scale-factor=1',
                 '--user-data-dir=' + profile, '--remote-debugging-pipe',
-                '--remote-debugging-io-pipes=' + ','.join(map(str, handles)), 'about:blank',
-            ], start, cleanup)
+            ]
+            child_fds = child_in.fileno(), child_out.fileno()
+            if mac:
+                process = MacBrowserProcess([*argv, 'about:blank'], child_fds, Path(profile), cleanup)
+                profile_cleanup.pop_all()
+            else:
+                import msvcrt
+                handles = [msvcrt.get_osfhandle(fd) for fd in child_fds]
+                for handle in handles:
+                    os.set_handle_inheritable(handle, True)
+                start = subprocess.STARTUPINFO()
+                start.lpAttributeList = {'handle_list': handles}
+                process = BrowserProcess([*argv, '--remote-debugging-io-pipes=' + ','.join(map(str, handles)),
+                                          'about:blank'], start, cleanup)
         timer = threading.Timer(2 * 3600 if play else CAPTURE_SECONDS, process.kill)
         timer.daemon = True
         timer.start()
@@ -477,8 +578,9 @@ def edge_session(exe=None):
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
+                if not mac:
+                    process.kill()
+                    process.wait(timeout=3)
             finally:
                 timer.cancel()
                 timer.join()
@@ -497,11 +599,11 @@ def render(client, source, width, height, directory):
         edge.call('Page.setLifecycleEventsEnabled', enabled=True)
         navigation = edge.call('Page.navigate', url=site.url)
         if navigation.get('errorText') or not navigation.get('loaderId'):
-            raise RuntimeError('Edge could not open the HTML preview: ' + navigation.get('errorText', 'navigation failed'))
+            raise RuntimeError('The browser could not open the HTML preview: ' + navigation.get('errorText', 'navigation failed'))
         while (navigation['loaderId'], 'networkIdle') not in edge.loaded:
             edge.receive()
         if not site.served_document.is_set():
-            raise RuntimeError('Edge could not load the HTML document.')
+            raise RuntimeError('The browser could not load the HTML document.')
         layout = edge.call('Page.getLayoutMetrics')['cssContentSize']
         natural_height = max(height, math.ceil(layout['height']))
         pixels_high = min(natural_height, MAX_HEIGHT, MAX_PIXELS // width)
@@ -722,7 +824,7 @@ SESSION_OPS = frozenset({'start', 'frame', 'click', 'scroll', 'resize', 'text', 
 SESSION_ID = re.compile(r'[0-9a-f]{32}')
 
 
-def retry_ipc(operation):
+def retry_ipc(operation, *, retryable_posix_errors=()):
     retryable_winerrors = (5, 32, 33)
     deadline = time.monotonic() + 0.6
     delay = 0.01
@@ -732,7 +834,9 @@ def retry_ipc(operation):
         try:
             return operation()
         except OSError as exc:
-            if getattr(exc, "winerror", None) not in retryable_winerrors:
+            windows_lock = getattr(exc, 'winerror', None) in retryable_winerrors
+            posix_error = os.name == 'posix' and exc.errno in retryable_posix_errors
+            if not (windows_lock or posix_error):
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -753,10 +857,13 @@ def publish_message(path, payload):
 
 
 def remove_directory(folder):
-    try:
-        retry_ipc(lambda: shutil.rmtree(folder))
-    except FileNotFoundError:
-        pass
+    def on_error(_function, _path, exc_info):
+        error = exc_info[1]
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    retry_ipc(lambda: shutil.rmtree(folder, onerror=on_error),
+              retryable_posix_errors=(errno.ENOTEMPTY, errno.EBUSY))
 
 
 @contextmanager
@@ -963,27 +1070,46 @@ def play(client, request, root):
         retry_ipc(lambda: answer.unlink(missing_ok=True))
 
 
+def download_marked(path):
+    try:
+        if sys.platform == 'darwin':
+            return file_host.mac_quarantine(path) is not None
+        if os.name == 'nt':
+            with open(str(path)+':Zone.Identifier', 'rb'):
+                return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # If the provenance cannot be read, use the passive browser view.
+        return True
+    return False
+
+
 def open_document(client, source, root):
     document_name(source)
     if not client.on:
         path = Path(source).resolve(strict=True)
         document_name(str(path))
-        if not path.is_file() or not webbrowser.open(path.as_uri()):
+        if not path.is_file():
             raise RuntimeError('Cannot open this HTML file in your default browser.')
-        return
+        if not download_marked(path):
+            if not webbrowser.open(path.as_uri()):
+                raise RuntimeError('Cannot open this HTML file in your default browser.')
+            return
+        source = str(path)
     slot = reserve_session(root/'html-browser-sessions', slots=3, stale_age=BROWSER_LIFETIME+120)
     with tempfile.TemporaryDirectory(prefix='herdr-html-start-') as tmp:
         ready = Path(tmp)/'ready'
         child = None
         try:
             child = subprocess.Popen([sys.executable, '-X', 'utf8', __file__, str(ready), source,
-                                      client.on, str(client.hc), str(slot)], stdin=subprocess.DEVNULL,
+                                      client.on or '', str(client.hc), str(slot)], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             deadline = time.monotonic() + 30
             while not ready.is_file():
                 if child.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError('Cannot start the remote HTML document. Check the file host connection.')
+                    raise RuntimeError('Cannot start the HTML browser preview.')
                 time.sleep(0.05)
             message = json.loads(retry_ipc(lambda: ready.read_text(encoding='utf8')))
             if message:
@@ -999,7 +1125,7 @@ def open_document(client, source, root):
 def serve_browser(ready, source, machine, hc, slot):
     from bridge import RemoteClient
     try:
-        with document_server(RemoteClient(machine, hc), source, browser_view=True) as site:
+        with document_server(RemoteClient(machine or None, hc), source, browser_view=True) as site:
             if not webbrowser.open(site.url):
                 raise RuntimeError('Cannot open the default browser.')
             publish_message(ready, '')
@@ -1016,5 +1142,7 @@ def serve_browser(ready, source, machine, hc, slot):
 if __name__ == '__main__':
     if sys.argv[1] == "--play":
         play_worker(Path(sys.argv[2]), *sys.argv[3:])
+    elif sys.argv[1] == '--mac-browser' and sys.platform == 'darwin':
+        supervise_mac_browser(Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5:])
     else:
         serve_browser(Path(sys.argv[1]), *sys.argv[2:])

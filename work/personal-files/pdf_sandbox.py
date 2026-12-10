@@ -1,4 +1,4 @@
-"""Launch the PDF decoder in a capability-free Windows AppContainer. Only the broker writes the page cache."""
+"""Launch the isolated platform PDF decoder. Only the broker writes the page cache."""
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import contextmanager, ExitStack
@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import threading
 import uuid
 
@@ -18,6 +19,9 @@ MAX_CHARS = 50000
 
 def runtime(vendor):
     """Publish a read/execute-only copy of the two worker files, atomically across helpers."""
+    if sys.platform == 'darwin':
+        from macos_decoder import worker_path
+        return worker_path()
     dll = Path(vendor) / 'pypdfium2_raw' / 'pdfium.dll'
     source = Path(__file__).with_name('pdf_worker.cs')
     cache = Path(os.environ['LOCALAPPDATA']) / 'HerdrPdfRuntime'
@@ -63,6 +67,11 @@ def runtime(vendor):
 @contextmanager
 def launch(executable, source, timeout=90):
     """Yield request/reply streams to a suspended-then-confined, one-process Windows job."""
+    if sys.platform == 'darwin':
+        import macos_decoder
+        with macos_decoder.launch(executable, source, timeout) as streams:
+            yield streams
+        return
     import msvcrt
     k = C.WinDLL('kernel32', use_last_error=True)
     adv = C.WinDLL('advapi32', use_last_error=True)

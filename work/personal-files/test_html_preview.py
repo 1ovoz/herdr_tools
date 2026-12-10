@@ -1,9 +1,12 @@
 import base64
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
+import errno
 import http.client
 import io
 import json
+import os
 from pathlib import Path
+import select
 import struct
 import subprocess
 import sys
@@ -17,6 +20,9 @@ import zlib
 
 import bridge
 import file_host
+
+
+CHROMIUM_PLATFORM = sys.platform in ('win32', 'darwin')
 
 
 class HtmlPreviewTests(unittest.TestCase):
@@ -49,6 +55,15 @@ class HtmlPreviewTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(base64.b64decode(result['data']), css.read_bytes())
         self.assertEqual(result['revision'], file_host.revision(css))
+
+    @unittest.skipIf(os.name == 'nt', 'A POSIX filename can contain a literal backslash')
+    def test_root_document_reads_exact_selected_filename(self):
+        import html_preview as html
+        selected = self.site / r'chapter\notes.html'
+        selected.write_bytes(b'<p>selected</p>')
+        (self.site / 'notes.html').write_bytes(b'<p>another file</p>')
+        resources = html.DocumentResources(self.client, str(selected), browser_view=True)
+        self.assertEqual(resources.document, selected.read_bytes())
 
     def test_root_document_rejects_excess_size(self):
         with self.source.open('wb') as out:
@@ -118,6 +133,21 @@ class HtmlPreviewTests(unittest.TestCase):
                 self.call('html-open')
             launch.assert_not_called()
 
+    @unittest.skipUnless(CHROMIUM_PLATFORM, 'Desktop download provenance')
+    def test_browser_open_of_a_download_uses_the_passive_server(self):
+        import html_preview as html
+        self.assertTrue(bridge.mark_download(self.source))
+
+        def ready(args, **_options):
+            html.publish_message(Path(args[4]), '')
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch('webbrowser.open', return_value=True) as launch, \
+                patch.object(html.subprocess, 'Popen', side_effect=ready) as server:
+            self.assertTrue(self.call('html-open')['ok'])
+        launch.assert_not_called()
+        self.assertEqual(server.call_args.args[0][5:7], [str(self.source.resolve()), ''])
+
     def test_remote_browser_only_reads_referenced_passive_assets_and_batches_them(self):
         import html_preview as html
         self.source.write_text('<link rel="stylesheet" href="style.css"><img src="logo.png">'
@@ -143,6 +173,29 @@ class HtmlPreviewTests(unittest.TestCase):
             for member in ('sibling.png', 'reader.js', 'other.html', 'config.json'):
                 with self.assertRaises(ValueError):
                     site.resource(member)
+
+    def test_remote_assets_omitted_by_batch_budget_can_be_prefetched_again(self):
+        import html_preview as html
+        names = ['hero.png', 'logo.png', 'badge.png']
+        self.source.write_text(''.join(f'<img src="{name}">' for name in names), encoding='utf8')
+        (self.site / names[0]).write_bytes(b'0' * file_host.CHUNK)
+        (self.site / names[1]).write_bytes(b'logo')
+        (self.site / names[2]).write_bytes(b'badge')
+        batches = []
+
+        class Remote:
+            on = 'named-server'
+
+            def request(remote, action, **fields):
+                if action == 'html-resources':
+                    batches.append(fields['members'])
+                return self.client.request(action, **fields)
+
+        resources = html.DocumentResources(Remote(), str(self.source))
+        self.assertEqual(len(resources.resource('hero.png')[1]), file_host.CHUNK)
+        self.assertEqual(resources.resource('logo.png')[1], b'logo')
+        self.assertEqual(resources.resource('badge.png')[1], b'badge')
+        self.assertEqual(batches, [names, ['logo.png', 'badge.png']])
 
     def test_external_browser_server_sends_csp_and_releases_idle_slot(self):
         import html_preview as html
@@ -182,10 +235,27 @@ class HtmlPreviewTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             html.retry_ipc(Mock(side_effect=FileNotFoundError()))
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory removal')
+    def test_profile_removal_retries_when_directory_contents_change(self):
+        import html_preview as html
+        profile = self.root / 'browser-profile'
+        profile.mkdir()
+        (profile / 'settings').touch()
+        remove = html.shutil.rmtree
+        attempts = iter([False, True])
+
+        def changing_contents(folder, **options):
+            if not next(attempts):
+                raise OSError(errno.ENOTEMPTY, 'Directory not empty')
+            remove(folder, **options)
+
+        with patch.object(html.shutil, 'rmtree', side_effect=changing_contents):
+            html.remove_directory(profile)
+        self.assertFalse(profile.exists())
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows process tree ownership')
     def test_browser_job_reaps_a_descendant_after_its_parent_exits(self):
         import _winapi
-        from contextlib import ExitStack
         import html_preview as html
         ready = self.root/'child.pid'
         # The bootstrap exits before the job closes. A direct parent.kill() can
@@ -202,9 +272,114 @@ class HtmlPreviewTests(unittest.TestCase):
                 self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
             self.assertEqual(_winapi.WaitForSingleObject(child, 3000), _winapi.WAIT_OBJECT_0)
 
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows view lease and real Chromium')
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process tree ownership')
+    def test_macos_browser_uses_inherited_pipes_and_reaps_descendants(self):
+        import html_preview as html
+        script = (
+            'import json,os,subprocess,sys; '
+            'child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(60)"], pass_fds=(4,)); '
+            'request=json.loads(os.read(3, 4096).rstrip(b"\\x00")); '
+            'os.write(4, json.dumps(dict(id=request["id"], result=dict(method=request["method"]))).encode()+b"\\x00")'
+        )
+        profile = self.root/'browser-profile'
+        profile.mkdir()
+        with ExitStack() as cleanup:
+            pipe = self.start_macos_browser(html, script, profile, cleanup)
+            pipe.send('Browser.getVersion')
+            pipe.process.wait(5)
+            self.assertEqual(pipe.receive()['result'], {'method': 'Browser.getVersion'})
+            self.assertTrue(select.select([pipe.reader], [], [], 1)[0])
+            self.assertEqual(pipe.reader.read(), b'')
+            self.assertFalse(profile.exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS supervisor shutdown')
+    def test_macos_browser_cleanup_reaps_stalled_supervisor(self):
+        import html_preview as html
+        profile = self.root / 'browser-profile'
+        profile.mkdir()
+        with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.PIPE) as supervisor:
+            try:
+                with patch.object(html.subprocess, 'Popen', return_value=supervisor), ExitStack() as cleanup:
+                    html.MacBrowserProcess([], (), profile, cleanup)
+                self.assertIsNotNone(supervisor.returncode)
+                self.assertFalse(profile.exists())
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.kill()
+
+    def start_macos_browser(self, html, script, profile, cleanup):
+        read_command, write_command = os.pipe()
+        read_result, write_result = os.pipe()
+        writer = cleanup.enter_context(os.fdopen(write_command, 'wb'))
+        reader = cleanup.enter_context(os.fdopen(read_result, 'rb', buffering=0))
+        with os.fdopen(read_command, 'rb') as child_in, os.fdopen(write_result, 'wb') as child_out:
+            process = html.MacBrowserProcess([sys.executable, '-c', script],
+                                             (child_in.fileno(), child_out.fileno()), profile, cleanup)
+        pipe = html.EdgePipe(reader, writer)
+        pipe.process = process
+        return pipe
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS view lease and process tree ownership')
+    def test_macos_browser_shutdown_on_closed_or_expired_lease(self):
+        import html_preview as html
+        for closed in (True, False):
+            with self.subTest(explicit_close=closed), ExitStack() as cleanup:
+                folder = self.root/'lease-folder'
+                folder.mkdir(exist_ok=True)
+                profile = self.root/'browser-profile'
+                profile.mkdir()
+                lease = folder/'lease'
+                lease.write_bytes(b'')
+                pipe = self.start_macos_browser(html, 'import os,time;os.write(4,b"ready");time.sleep(60)',
+                                                profile, cleanup)
+                self.assertTrue(select.select([pipe.reader], [], [], 2)[0])
+                self.assertEqual(pipe.reader.read(5), b'ready')
+                with html.watch_owner(folder, pipe.process):
+                    if closed:
+                        lease.write_bytes(b'closed')
+                    else:
+                        old = time.time() - html.LEASE_SECONDS - 1
+                        os.utime(lease, (old, old))
+                    pipe.process.wait(4)
+                self.assertFalse(profile.exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process tree ownership')
+    def test_macos_browser_supervisor_cleans_profile_after_worker_is_killed(self):
+        profile = self.root/'browser-profile'
+        profile.mkdir()
+        script = '''
+import os, sys, time
+from contextlib import ExitStack
+from pathlib import Path
+from html_preview import MacBrowserProcess
+command, unused = os.pipe()
+ready, result = os.pipe()
+browser = 'import os,time;os.write(4,b"ready");time.sleep(60)'
+with ExitStack() as cleanup:
+    MacBrowserProcess([sys.executable, '-c', browser], (command, result), Path(sys.argv[1]), cleanup)
+    os.close(result)
+    if os.read(ready, 5) == b'ready':
+        print('ready', flush=True)
+        time.sleep(60)
+'''
+        with subprocess.Popen([sys.executable, '-c', script, str(profile)],
+                              cwd=Path(__file__).parent, stdout=subprocess.PIPE) as worker:
+            try:
+                self.assertTrue(select.select([worker.stdout], [], [], 5)[0])
+                self.assertEqual(worker.stdout.readline(), b'ready\n')
+            finally:
+                worker.kill()
+                worker.wait(timeout=5)
+        limit = time.monotonic() + 5
+        while profile.exists() and time.monotonic() < limit:
+            time.sleep(.05)
+        self.assertFalse(profile.exists())
+
+    @unittest.skipUnless(CHROMIUM_PLATFORM, 'Chromium view lease on Windows or macOS')
     def test_play_releases_workers_on_view_close_and_owner_loss(self):
         import html_preview as html
+        if not next(html.play_browsers(), None):
+            self.skipTest('Chrome or Edge is not installed')
         for closed in (True, False):
             with self.subTest(explicit_close=closed):
                 started = self.call('html-play', op='start', leased=True, width=200, height=100)
@@ -222,8 +397,11 @@ class HtmlPreviewTests(unittest.TestCase):
                 finally:
                     self.call('html-play', op='close', session=session)
 
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows Edge capture')
+    @unittest.skipUnless(CHROMIUM_PLATFORM, 'Chromium preview on Windows or macOS')
     def test_edge_renders_relative_css_image_and_tall_content_with_scripts_off(self):
+        import html_preview as html
+        if sys.platform == 'darwin' and not next(html.play_browsers(), None):
+            self.skipTest('Chrome or Edge is not installed')
         (self.site / 'assets').mkdir()
         (self.site / 'assets' / 'pattern.svg').write_text(
             '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#a32d51"/></svg>')
@@ -304,8 +482,11 @@ class HtmlPreviewTests(unittest.TestCase):
                     previous = current
                 self.assertEqual(html.store_image(frame(9), 1, 1, first, play=True, previous=previous), previous)
 
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows Chrome/Edge interactive capture')
+    @unittest.skipUnless(CHROMIUM_PLATFORM, 'Chromium interactive capture on Windows or macOS')
     def test_play_click_and_scroll_keep_dom_state_until_closed(self):
+        import html_preview as html
+        if not next(html.play_browsers(), None):
+            self.skipTest('Chrome or Edge is not installed')
         def cli(**fields):
             request = dict(action='html-play', source=str(self.source), job='1'*32, **fields)
             proc = subprocess.run([sys.executable, '-X', 'utf8', bridge.__file__, '--home', str(self.root),

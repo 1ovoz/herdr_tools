@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import ssl
 import tempfile
+import time
+import urllib.error
 from unittest.mock import patch
 import collect
 
@@ -32,6 +34,94 @@ class Limits(unittest.TestCase):
                 self.assertGreaterEqual(https._context.minimum_version,ssl.TLSVersion.TLSv1_2)
                 request=build.return_value.open.call_args.args[0]
                 self.assertEqual(request.full_url,'https://chatgpt.com/backend-api/wham/usage')
+    def test_macos_claude_cache_uses_snapshot_time_and_expires(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': tmp}), \
+                patch.object(collect.sys, 'platform', 'darwin'), patch.object(collect.time, 'time', return_value=10000):
+            path = Path(tmp) / '.claude.json'
+            cache = {'fetchedAtMs': 9900000, 'utilization': {'seven_day': {'utilization': 24}}}
+            path.write_text(json.dumps({'cachedUsageUtilization': cache}))
+            self.assertEqual(collect.collect('claude'), {'used': 24, 'reset': None, 'at': 9900})
+            cache['fetchedAtMs'] = 6000000
+            path.write_text(json.dumps({'cachedUsageUtilization': cache}))
+            self.assertEqual(collect.collect('claude')['code'], 'claude_usage_cache_unavailable')
+
+    def test_macos_codex_cli_quota_selects_the_week(self):
+        data = {'rateLimits': {'primary': {'usedPercent': 67, 'windowDurationMins': 10080, 'resetsAt': 987},
+                               'secondary': {'usedPercent': 2, 'windowDurationMins': 300}}}
+        self.assertEqual(collect.codex_cli_week(data), {'used': 67, 'reset': 987})
+
+    def test_macos_fallback_accepts_a_stale_credential_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True), \
+                patch.object(collect.sys, 'platform', 'darwin'), patch.object(collect.time, 'time', return_value=10000), \
+                patch.object(collect.Path, 'home', return_value=Path(tmp)), \
+                patch.object(collect, 'mac_codex_quota', return_value={'used': 19}), \
+                patch.object(collect, 'mac_claude_snapshot', return_value={'used': 24}), \
+                patch.object(collect.urllib.request, 'build_opener') as build:
+            auth = Path(tmp) / '.codex/auth.json'
+            credentials = Path(tmp) / '.claude/.credentials.json'
+            auth.parent.mkdir()
+            credentials.parent.mkdir()
+            auth.write_text('{"tokens":{}}')
+            credentials.write_text(json.dumps({'claudeAiOauth': {'accessToken': 'fixture', 'expiresAt': 9900000}}))
+            self.assertEqual(collect.collect('codex'), {'used': 19})
+            self.assertEqual(collect.collect('claude'), {'used': 24})
+            build.assert_not_called()
+            auth.write_text('{"tokens":{"access_token":"fixture"}}')
+            build.return_value.open.side_effect = urllib.error.HTTPError('fixture', 401, 'expired', {}, io.BytesIO())
+            self.assertEqual(collect.collect('codex'), {'used': 19})
+            build.return_value.open.side_effect = urllib.error.HTTPError('fixture', 429, 'limit', {'Retry-After': '90'}, io.BytesIO())
+            self.assertEqual(collect.collect('codex')['retry_after'], 90)
+
+    def test_macos_uses_apple_silicon_homebrew_agy(self):
+        exe = Path('/opt/homebrew/bin/agy')
+        with patch.object(collect.sys, 'platform', 'darwin'), \
+                patch.object(collect.Path, 'is_file', lambda path: path == exe), \
+                patch.object(collect.os, 'access', return_value=True), \
+                patch.object(collect.subprocess, 'Popen') as popen, \
+                patch.object(collect.os, 'killpg', create=True):
+            process = popen.return_value.__enter__.return_value
+            process.communicate.return_value = ('Gemini Models\tWeekly Limit Remaining\t75%\n', '')
+            process.returncode = 0
+            self.assertEqual(collect.collect_antigravity()['groups']['gemini']['weekly']['used'], 25)
+            self.assertEqual(popen.call_args.args[0][0], str(exe))
+
+    @unittest.skipIf(os.name == 'nt', 'macOS CLI fixture uses a POSIX executable')
+    def test_codex_cli_fallback_only_requests_quota(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            executable = home / '.local/bin/codex'
+            executable.parent.mkdir(parents=True)
+            executable.write_text("""#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:] == ['app-server']
+for method in ('initialize', 'initialized', 'account/rateLimits/read'):
+    request = json.loads(sys.stdin.readline())
+    assert request['method'] == method
+    if 'id' in request:
+        result = {} if method == 'initialize' else {
+            'rateLimits': {'secondary': {'windowDurationMins': 10080, 'usedPercent': 31, 'resetsAt': 222}}}
+        print(json.dumps({'id': request['id'], 'result': result}), flush=True)
+""")
+            executable.chmod(0o700)
+            self.assertEqual(collect.mac_codex_quota(home), {'used': 31, 'reset': 222})
+
+    @unittest.skipIf(os.name == 'nt', 'macOS CLI fixture uses a POSIX executable')
+    def test_codex_timeout_releases_a_child_holding_the_output_pipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            executable = home / '.local/bin/codex'
+            executable.parent.mkdir(parents=True)
+            executable.write_text("""#!/usr/bin/env python3
+import subprocess, sys, time
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'])
+time.sleep(4)
+""")
+            executable.chmod(0o700)
+            start = time.monotonic()
+            with patch.object(collect, 'CODEX_CLI_TIMEOUT', 0.5):
+                self.assertEqual(collect.mac_codex_quota(home)['code'], 'codex_cli_unavailable')
+            self.assertLess(time.monotonic() - start, 3)
+
     def test_retry_after_supports_seconds_and_http_date(self):
         self.assertEqual(collect.retry_after('87', 0),87)
         self.assertEqual(collect.retry_after('Thu, 01 Jan 1970 00:02:00 GMT', 20),100)

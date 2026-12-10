@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 
 const staged = process.argv[2];
+const shipped = process.argv.includes("--shipped");
 const mod = staged ? "herdr-kit-usage" : "lab-weekly-usage";
 const code = fs.readFileSync(staged || new URL("./main.js", import.meta.url), "utf8")
   .replace(/^import .*;\r?\n/gm, "").replace("export default class LabUsage", "globalThis.Usage = class LabUsage");
@@ -10,6 +11,7 @@ const config = {machine: staged ? null : "lab", python: "C:/installed/python.exe
 const store = new Map(), calls = [], overlays = [], logs = [], messages = [];
 let machines = [{name:null, layout:"ready"}, {name:"lab", layout:"ready"}, {name:"office", layout:"ready"}];
 let now = 1800000000000;
+let foreground = true;
 class Clock extends Date { static now() { return now; } }
 
 function element() {
@@ -27,22 +29,28 @@ function element() {
 }
 
 function start(props = {}) {
-  const tree = {timers:[], controls:new Map(), elements:[]};
+  const tree = {timers:[], controls:new Map(), elements:[], reads:[], notifications:0};
   const cx = {
     timer:{every:(ms, fn) => tree.timers.push([ms,fn])},
     spawn: fn => fn(cx),
-    notify() {}
+    notify() { tree.notifications++; }
   };
   const context = {
     View:class {}, Date:Clock, console:{error: message => messages.push(message)}, div:element, svg:element, image:element, h_flex:element, v_flex:element,
     appHome:() => "/app", checking:() => false, props:() => props, theme:() => ({}), machines:() => machines,
+    window:() => foreground === null ? null : {active:foreground},
     shared:key => structuredClone(store.get(key)), setShared:(key,value) => store.set(key, structuredClone(value)),
     openOverlay: spec => overlays.push(structuredClone(spec)), closeOverlay() {},
-    readTextFile: async path => path.endsWith("/runtime.json") ? JSON.stringify(config) : "collector fixture",
+    readTextFile: async path => {
+      tree.reads.push(path);
+      return path.endsWith("/runtime.json") ? JSON.stringify(config) : "collector fixture";
+    },
     exec: async (command,args,{on}) => {
-      if (!args.includes("-c")) { logs.push(args.slice(-2)); return {code:0}; }
-      return new Promise(resolve => calls.push({host:on, command, providers:Array.from(args.slice(args.indexOf("-c")+2)),
-        isolated:args.indexOf("-I") >= 0 && args.indexOf("-I") < args.indexOf("-c"),
+      const commandAt = args.indexOf("-c");
+      const fileAt = args.findIndex(arg => arg.endsWith("/collect.py"));
+      if (commandAt < 0 && fileAt < 0) { logs.push(args.slice(-2)); return {code:0}; }
+      return new Promise(resolve => calls.push({host:on, command, providers:Array.from(args.slice(commandAt < 0 ? fileAt+1 : commandAt+2)),
+        isolated:args.indexOf("-I") >= 0 && args.indexOf("-I") < Math.max(commandAt,fileAt), file:args[fileAt],
         reply: value => resolve({code:0,stdout:JSON.stringify(value)}), fail: () => resolve({code:1,stdout:""})}));
     }
   };
@@ -69,6 +77,8 @@ function start(props = {}) {
     tree.controls.get(id).click({},cx);
   };
   tree.poll = () => tree.timers.find(([ms]) => ms === 120000)[1](cx);
+  tree.countdown = () => tree.timers.find(([ms]) => ms === 60000)[1](cx);
+  tree.focus = () => tree.timers.find(([ms]) => ms === 3000)[1](cx);
   tree.resize = width => {
     tree.render();
     tree.elements[0].styles.get("on_size_change")[0]({width,height:28}, cx);
@@ -86,7 +96,13 @@ assert.equal(calls.length, 1, "Same-machine providers share one collector");
 assert.equal(calls[0].host, config.machine);
 assert.deepEqual(calls[0].providers, ["codex", "claude", "antigravity"]);
 assert.equal(calls[0].isolated, true, "The token reader takes no modules from its working directory");
-if (staged) assert.equal(calls[0].command, config.python);
+if (staged) {
+  assert.equal(calls[0].command, config.python);
+  if (!shipped) {
+    assert.equal(calls[0].file, "/app/mods/herdr-kit-usage/collect.py");
+    assert.ok(panel.reads.every(path => path.endsWith("/runtime.json")), "Local usage executes the installed file without reading it into JS");
+  }
+}
 calls[0].reply({at:now/1000,codex:{used:12,reset:now/1000+86400},claude:{used:35,reset:now/1000+3600,fable:{used:5,reset:now/1000+120}},antigravity:{groups:{gemini:{five_hour:{used:32,reset:now/1000+3660},weekly:{used:12,reset:now/1000+604800}},claude_gpt:{five_hour:{used:68,reset:now/1000-60},weekly:{used:45,reset:null}}}}});
 await update(panel);
 panel.click("weekly-claude");
@@ -309,5 +325,45 @@ if (staged) {
   assert.match(invalidConfig.render(), /AG Claude & GPT \| On.*Check usage configuration.*Close/);
   invalidConfig.click("enabled-claude_gpt");
   assert.match(invalidConfig.render(), /AG Claude & GPT \| Off/);
+}
+
+if (!shipped) await checkBackground();
+
+async function checkBackground() {
+  foreground = null;
+  store.clear();
+  const dormant = start();
+  const beforeBackground = calls.length;
+  dormant.poll();
+  dormant.countdown();
+  await update(dormant);
+  assert.equal(calls.length, beforeBackground, "Headless native checks do not start a collector");
+  foreground = false;
+  dormant.poll();
+  dormant.countdown();
+  store.set(mod + ".source.codex", {host:null});
+  store.set(mod + ".refresh", "queued refresh");
+  await update(dormant);
+  assert.equal(calls.length, beforeBackground, "Background startup, polling and shared changes start no collector");
+  assert.deepEqual(dormant.reads, [], "Background polling does not read configuration or collector files");
+  assert.equal(dormant.notifications, 0, "Background polling does not repaint the countdown");
+  foreground = true;
+  dormant.focus();
+  await update(dormant);
+  assert.ok(calls.length > beforeBackground, "Focus resumes collection with pending choices");
+  const foregroundCall = calls.slice(beforeBackground).find(call => call.providers.includes("codex"));
+  assert.equal(foregroundCall.host, null);
+  assert.equal(foregroundCall.file, `/app/mods/${mod}/collect.py`);
+  for (const call of calls.slice(beforeBackground)) call.reply({});
+  await update(dormant);
+  now += 1800000;
+  foreground = false;
+  dormant.focus();
+  const afterForeground = [calls.length, dormant.reads.length, dormant.notifications];
+  dormant.poll();
+  dormant.countdown();
+  await update(dormant);
+  assert.deepEqual([calls.length, dormant.reads.length, dormant.notifications], afterForeground,
+    "A previously active window performs no idle background work");
 }
 console.log("Usage Sources passed for " + mod);
