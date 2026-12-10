@@ -13,3 +13,7 @@ __pycache__/
 /work/herdr-mod-kit/common/pdf_sandbox.py
 /work/herdr-mod-kit/common/pdf_worker.cs
 /work/herdr-mod-kit/payload.json
+
+# Internal verification reports stay in the local project.
+/reports/
+/docs/macos-v1.9.6.md
