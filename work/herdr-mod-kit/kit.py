@@ -1,4 +1,4 @@
-"""Install and diagnose the Windows Herdr Mod Kit."""
+"""Install and diagnose the Herdr Mod Kit."""
 import argparse
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -17,6 +17,8 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 VERSION = '1.9.6'
+# The macOS staging step sets the target in its isolated copy.
+PACKAGE_TARGET = 'windows-x64'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
 MODS = {'usage':'herdr-kit-usage', 'transfer':'herdr-kit-files', 'pdf':'herdr-kit-pdf', 'tabs':'herdr-kit-pane'}
 TABS_MOD = 'herdr-kit-tabs'
@@ -193,6 +195,8 @@ def checked_copy(records, key, target):
     check_target(ROOT,source)
     target.parent.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(source,target)
+    if key == 'common/macos_decoder':
+        target.chmod(0o700)
     if hash_file(target)!=records[key]:
         raise KitError(f'package_file_changed: {key}')
 
@@ -446,6 +450,15 @@ def find_program(override, stem, installed_folder):
         if not path.is_file():
             raise KitError(f'{stem}_path_invalid: supply the executable path')
         return path.resolve()
+    if PACKAGE_TARGET == 'macos-arm64':
+        if stem == 'herdr-app':
+            candidates = [base / 'Herdr.app/Contents/MacOS/Herdr'
+                          for base in (Path('/Applications'), Path.home() / 'Applications')]
+        else:
+            candidates = [Path.home() / '.local/bin' / stem]
+        candidates.extend(Path(directory) / stem for directory in os.get_exec_path()
+                          if Path(directory).is_absolute() and Path(directory).resolve() != Path.cwd())
+        return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
     apps=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'AppData'/'Local')))/'Programs'
     path=apps/installed_folder/(stem+'.exe')
     if path.is_file():
@@ -480,18 +493,51 @@ def native_check(exe, home, path, verbose=False):
 
 def renderer_check(path, helpers):
     # Only the current trusted interpreter and verified scratch copies are used by diagnostics.
-    probe = """import pathlib, struct, sys, tempfile
-sys.path.insert(0,sys.argv[2])
+    probe = r"""import pathlib, struct, sys, tempfile
+sys.path.insert(0, sys.argv[2])
 import pdf_sandbox
+
+ink = b'0 g 4 4 18 18 re f BT /F1 20 Tf 32 32 Td (A) Tj ET'
+objects = [b'<</Type/Catalog/Pages 2 0 R>>', b'<</Type/Pages/Kids[3 0 R]/Count 1>>',
+           b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>',
+           b'<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>',
+           b'<</Length %d>>\nstream\n' % len(ink) + ink + b'\nendstream']
+document = bytearray(b'%PDF-1.4\n')
+offsets = []
+for n, obj in enumerate(objects, 1):
+    offsets.append(len(document))
+    document.extend(b'%d 0 obj\n' % n + obj + b'\nendobj\n')
+xref = len(document)
+document.extend(b'xref\n0 6\n0000000000 65535 f \n')
+for pos in offsets:
+    document.extend(b'%010d 00000 n \n' % pos)
+document.extend(b'trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n' % xref + b'%%EOF\n')
+
 with tempfile.TemporaryDirectory() as folder:
     doc = pathlib.Path(folder)/'probe.pdf'
-    doc.write_bytes(b'%PDF-1.4\\n1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj\\n2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj\\n3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]>> endobj\\ntrailer <</Root 1 0 R>>\\n%%EOF')
-    exe=pdf_sandbox.runtime(pathlib.Path(sys.argv[1])/'vendor')
-    with pdf_sandbox.launch(exe,doc) as (send,recv):
-        if pdf_sandbox.unpack(recv,'<i')!=(1,):raise ValueError('bad PDF count')
-        send.write(struct.pack('<?i',False,-1))
+    doc.write_bytes(document)
+    exe = pdf_sandbox.runtime(pathlib.Path(sys.argv[1])/'vendor')
+    with pdf_sandbox.launch(exe, doc) as (send, recv):
+        if pdf_sandbox.unpack(recv, '<i') != (1,):
+            raise ValueError('bad PDF count')
+        send.write(struct.pack('<?i', False, 0))
+        if pdf_sandbox.unpack(recv, '<ff') != (72., 72.):
+            raise ValueError('bad PDF dimensions')
+        send.write(struct.pack('<ii??', 32, 32, True, True))
+        red = pdf_sandbox.read_bytes(recv, 32 * 32 * 4)[::4]
+        chars = pdf_sandbox.characters(recv)
+        boxes = [item['r'] for item in chars if item['t'] == 'A' and item['r'] is not None]
+        selectable = any(0 <= left < right <= 1 and 0 <= top < bottom <= 1 for left, top, right, bottom in boxes)
+        if min(red) > 32 or max(red) < 224 or not selectable:
+            raise ValueError('bad PDF raster or text layer')
+        send.write(struct.pack('<i', -1))
 """
     try:
+        if PACKAGE_TARGET == 'macos-arm64':
+            signature = subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(helpers / 'macos_decoder')],
+                                       capture_output=True, timeout=10)
+            if signature.returncode:
+                return False
         result=subprocess.run([sys.executable,'-I','-B','-X','utf8','-c',probe,str(path),str(helpers)],
                               capture_output=True,timeout=55,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         return result.returncode==0
@@ -514,15 +560,22 @@ def is_tab_close(binding):
     return binding=='tab.close' or isinstance(binding,dict) and binding.get('command')=='tab.close'
 
 
+def tab_shortcut():
+    return 'cmd-w' if PACKAGE_TARGET == 'macos-arm64' else 'ctrl-w'
+
+
 def shortcut_status(keys):
     for section in ('terminal',LAYOUT_KEYS,'global'):
         bindings=keys.get(section,{})
-        if 'ctrl-w' in bindings:
-            return 'ok' if is_tab_close(bindings['ctrl-w']) else f'conflict_{section.split(":")[0]}'
+        if tab_shortcut() in bindings:
+            return 'ok' if is_tab_close(bindings[tab_shortcut()]) else f'conflict_{section.split(":")[0]}'
     return 'missing'
 
 
 def read_keys(path):
+    if PACKAGE_TARGET == 'macos-arm64' and not path.exists():
+        # With no custom file Herdr supplies its own platform defaults.
+        return {'global': {'cmd-w': 'tab.close'}}
     data=read_json(path if path.is_file() else ROOT/'common'/'default-windows-keys.json')
     if not isinstance(data,dict) or any(not isinstance(data.get(key,{}),dict) for key in ('terminal',LAYOUT_KEYS,'global')):
         raise KitError('tabs_keys_invalid: check the binding sections in keys.json')
@@ -532,17 +585,17 @@ def read_keys(path):
 def prepare_tab_key(path, enable, owned):
     keys=read_keys(path)
     local=keys.get(LAYOUT_KEYS,{})
-    managed=owned and local.get('ctrl-w')=='tab.close'
+    managed=owned and local.get(tab_shortcut())=='tab.close'
     if not enable:
         if managed:
-            del local['ctrl-w']
+            del local[tab_shortcut()]
             if not local:
                 del keys[LAYOUT_KEYS]
         return (keys if managed else None),False,'disabled'
     code=shortcut_status(keys)
     if code!='missing':
         return None,managed,code
-    keys.setdefault(LAYOUT_KEYS,{})['ctrl-w']='tab.close'
+    keys.setdefault(LAYOUT_KEYS,{})[tab_shortcut()]='tab.close'
     return keys,True,'ok'
 
 
@@ -552,7 +605,13 @@ def helper_files(features):
     common = ('kit_log.py', 'runtime.json')
     if 'pdf' in features or 'transfer' in features:
         common += ('bridge.py', 'file_host.py')
-    return (*common, 'html_preview.py', 'pdf_sandbox.py', 'pdf_worker.cs') if 'pdf' in features else common
+    return (*common, 'html_preview.py', *decoder_files()) if 'pdf' in features else common
+
+
+def decoder_files():
+    if PACKAGE_TARGET == 'macos-arm64':
+        return ('pdf_sandbox.py', 'macos_decoder.py', 'macos_decoder')
+    return ('pdf_sandbox.py', 'pdf_worker.cs')
 
 
 def copy_atomic(source, target, before_replace=None, created_dirs=None):
@@ -574,6 +633,8 @@ def copy_atomic(source, target, before_replace=None, created_dirs=None):
     os.close(fd)
     try:
         shutil.copyfile(source,temp)
+        if PACKAGE_TARGET == 'macos-arm64' and target.name == 'macos_decoder':
+            os.chmod(temp, 0o700)
         replace_atomic(temp,target,before_replace)
     finally:
         Path(temp).unlink(missing_ok=True)
@@ -664,7 +725,8 @@ def install_locked(options, home, app, core):
             raise KitError(f'mod_name_conflict: {mod} already exists')
     if layout_path.exists() and layout_relative not in old_owned:
         raise KitError(f'layout_name_conflict: {layout_path.name} already exists')
-    machine=options.usage_machine if options.usage_machine is not None else state.get('usage_machine', 'lab' if state else None)
+    legacy_machine = 'lab' if state and PACKAGE_TARGET == 'windows-x64' else None
+    machine=options.usage_machine if options.usage_machine is not None else state.get('usage_machine', legacy_machine)
     if isinstance(machine,str) and machine.lower()=='local':
         machine=None
     layout=make_layout(read_json(system_layout(home)),features)
@@ -753,7 +815,7 @@ def install_locked(options, home, app, core):
             ok=renderer_check(stage/'mods'/MODS['pdf'],stage/HELPERS)
             record(home,'pdf','install_renderer','ok' if ok else 'failed')
             if not ok:
-                raise KitError('pdf_renderer_failed: a Windows x64 Python is required for PDF')
+                raise KitError('pdf_renderer_failed: the isolated PDF worker could not open the probe document')
         staged_layout=stage/'layouts'/layout_path.name
         if keep_layout_bytes:
             staged_layout.parent.mkdir(parents=True,exist_ok=True)
@@ -789,7 +851,7 @@ def install_locked(options, home, app, core):
                         raise KitError(f'local_file_conflict: file changed during install: {relative}')
                 unchanged()
                 if initial is not None:
-                    if initial==staged_hashes[relative]:
+                    if initial==staged_hashes[relative] and (relative != (HELPERS/'macos_decoder').as_posix() or os.access(target, os.X_OK)):
                         continue
                     allowed=relative=='keys.json' or (relative==layout_relative and migrate_layout)
                     if not allowed and (relative not in old_owned or initial!=state['files'][relative]):
@@ -861,7 +923,7 @@ def install_locked(options, home, app, core):
     if 'tabs' in features:
         record(home,'tabs','install_shortcut',key_code)
         if key_code!='ok':
-            print(f'[tabs] Ctrl+W uses an existing binding ({key_code}); kept it.')
+            print(f'[tabs] {tab_shortcut()} uses an existing binding ({key_code}); kept it.')
     print('Installed:', ', '.join(features) or 'no features', '| Herdr:', app_version)
     print('Layout:', LAYOUT)
     print('Logs:', state_dir/'logs')
@@ -874,7 +936,7 @@ def install_locked(options, home, app, core):
             record(home,'installer','activate','ok')
             print('Activated in the running Herdr app.')
     else:
-        print('Select herdr-mod-kit in Herdr Settings > Look, or cycle layouts with Ctrl+Shift+L.')
+        print('Select herdr-mod-kit in Herdr Settings > Look.')
 
 
 def print_recent(log):
@@ -927,7 +989,9 @@ def diagnose(options, home, app):
                     if not trusted_core or Path(runtime.get('hc') or '').resolve()!=trusted_core.resolve():
                         raise KitError('runtime_core_changed: supply --hc to verify a custom core executable')
             if 'pdf' in active:
-                for name in ('pdf_sandbox.py','pdf_worker.cs'):
+                if PACKAGE_TARGET == 'macos-arm64' and not os.access(home/HELPERS/'macos_decoder', os.X_OK):
+                    raise KitError('pdf_worker_not_executable: reinstall to repair the decoder permissions')
+                for name in decoder_files():
                     checked_copy(records,'common/'+name,scratch/HELPERS/name)
             # Even a concurrent modification after verification cannot enter an executable diagnostic.
             return diagnose_verified(options,home,app,scratch,state,runtime if active else {})
@@ -1003,8 +1067,8 @@ def diagnose_verified(options, home, app, scratch, state, runtime):
               + (f' | renderer={"ok" if renderer_ok else "failed"}' if feature=='pdf' else ''))
         if feature=='tabs':
             key_path=home/'keys.json'
-            key_code=shortcut_status(read_keys(key_path)) if key_path.is_file() else 'missing'
-            print(f'  Ctrl+W={key_code}')
+            key_code=shortcut_status(read_keys(key_path)) if key_path.is_file() or PACKAGE_TARGET == 'macos-arm64' else 'missing'
+            print(f'  {tab_shortcut()}={key_code}')
             record(home,'tabs','diagnose_shortcut',key_code)
         for check,changed in checks:
             if changed:print(f'  NOTICE {check}')
@@ -1034,8 +1098,11 @@ def main():
     subcommands.choices['install'].add_argument('--activate',action='store_true')
     subcommands.choices['diagnose'].add_argument('--verbose',action='store_true',help='Show full local native-check errors, including any paths')
     options=parser.parse_args()
-    if sys.platform!='win32' or platform.machine().lower() not in ('amd64','x86_64'):
-        parser.exit(2,'This release is tested for Windows x64. macOS validation is pending.\n')
+    machine = platform.machine().lower()
+    supported = ((PACKAGE_TARGET == 'windows-x64' and sys.platform == 'win32' and machine in ('amd64', 'x86_64'))
+                 or (PACKAGE_TARGET == 'macos-arm64' and sys.platform == 'darwin' and machine == 'arm64'))
+    if not supported:
+        parser.exit(2, f'This installer targets {PACKAGE_TARGET}. Use the kit staged for your platform.\n')
     app_home=Path(options.app_home).expanduser().resolve()
     try:
         app=find_program(options.herdr_app,'herdr-app','herdr-app')
