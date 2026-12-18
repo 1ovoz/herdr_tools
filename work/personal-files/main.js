@@ -1251,7 +1251,11 @@ export default class Files extends DocumentView {
       .when(!this.file, el => el.child(this.withShortcuts(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6),rootTarget)
         .on_mouse_down("left",(_event,cx)=>{this.selected=rootTarget; this.treeFocus.focus(); cx.notify();})
         .on_key_down((event,cx)=>{
-          if (event.keystroke === "f5" && root) {
+          // The scoped action takes priority over the host shortcut. Unmatched keys reach this handler.
+          if (this.transfer && event.keystroke === RENAME.key && rootTarget) {
+            cx.stop_propagation();
+            if (!event.is_held && this.selected && this.current(this.context)) this.menuAction(RENAME.id,this.selected,cx);
+          } else if (event.keystroke === "f5" && root) {
             cx.stop_propagation();
             this.requestRefresh(cx);
           } else if (event.keystroke === "enter" && this.selected && !this.selected.dir) {

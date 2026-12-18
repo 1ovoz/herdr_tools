@@ -1,6 +1,22 @@
 # Herdr Tools
 
-Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다. v1.9.7은 Windows x64와 macOS Apple Silicon에서 사용할 수 있습니다.
+## v1.9.8 다운로드
+
+| 다운로드 | 대상 | 압축을 푼 뒤 |
+| --- | --- | --- |
+| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.8.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
+| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.8.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
+| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.8.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
+
+[다운로드 파일의 SHA-256 확인](outputs/SHA256SUMS)
+
+Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
+
+## v1.9.8 변경 사항
+
+- PDF 오른쪽 스크롤바를 클릭하거나 손잡이를 끌어 이동할 수 있습니다. 연속 휠 입력으로 페이지가 과도하게 튀는 현상을 줄였습니다.
+- PDF와 HTML에서 **주석 → 주석 목록**을 열어 저장한 주석으로 이동하거나 삭제할 수 있습니다. **+ 추가**를 누른 뒤 영역을 드래그하세요. Enter로 저장하고 Shift+Enter로 줄을 바꿉니다.
+- Files에서 파일을 한 번 클릭하고 F2를 누르면 이름 변경 창이 열립니다.
 
 ## v1.9.7 · Files 폴더 작업
 
@@ -10,7 +26,7 @@ Mac에서는 Finder가 만든 파일이 있어도 재설치할 수 있습니다.
 
 ## macOS Apple Silicon 설치
 
-Mac용 ZIP의 SHA-256을 확인하고 새 폴더에 압축을 푼 뒤 `Install-macOS.command`를 실행하세요. 설치에는 Python 3.9 이상이 필요합니다. [Mac arm64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.7.zip) · [SHA-256](outputs/SHA256SUMS) · [설치 안내](work/herdr-mod-kit/README-macOS.md)
+Mac용 ZIP의 SHA-256을 확인하고 새 폴더에 압축을 푼 뒤 `Install-macOS.command`를 실행하세요. 설치에는 Python 3.9 이상이 필요합니다.
 
 소스에서 빌드하려면 Xcode Command Line Tools를 설치한 뒤 다음 명령을 실행하세요.
 
@@ -21,7 +37,7 @@ python3 -B work/kit-tools/stage.py --macos-dir "$dev_dir/Herdr-Mod-Kit"
 
 ## v1.9.6 설치기 업데이트 · Sheet 레이아웃
 
-설치 중 `tabs_structure_changed: default layout needs one Tabs block`이 표시됐다면 아래의 **최신 설치 ZIP을 다시 다운로드**해 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기가 기존 기본 레이아웃과 Sheet 레이아웃을 인식해 별도의 `herdr-mod-kit` 레이아웃을 만듭니다. 기본 `main.json`은 그대로 사용할 수 있습니다. [Sheet 설치 화면](docs/screenshots/sheet-layout.png)
+설치 중 `tabs_structure_changed: default layout needs one Tabs block`이 표시됐다면 맨 위에서 **Windows 설치 ZIP**을 다시 받아 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기가 기존 기본 레이아웃과 Sheet 레이아웃을 인식해 별도의 `herdr-mod-kit` 레이아웃을 만듭니다. 기본 `main.json`은 그대로 사용할 수 있습니다. [Sheet 설치 화면](docs/screenshots/sheet-layout.png)
 
 Sheet에서 왼쪽 머신 선택 줄과 오른쪽 Usage·알림 줄 사이에 단차가 보이는 경우에도 같은 ZIP으로 재설치하세요. 기본 설정에서는 두 줄이 모두 창 하단에 맞닿고 높이는 32px입니다.
 
@@ -36,8 +52,6 @@ Sheet에서 왼쪽 머신 선택 줄과 오른쪽 Usage·알림 줄 사이에 �
 ![사용량과 버전 오른쪽에 미확인 알림 3건을 표시하는 하단바](docs/screenshots/usage-compact.png)
 
 [네 그룹의 표시 설정 화면](docs/screenshots/usage-visibility.png)
-
-[Windows x64 설치 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.7.zip) · [개발 인계 ZIP 다운로드](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.7.zip) · [SHA-256](outputs/SHA256SUMS)
 
 ## v1.9.5 · Windows 설치 오류 수정
 

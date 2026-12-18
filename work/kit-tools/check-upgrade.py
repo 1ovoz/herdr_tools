@@ -146,7 +146,7 @@ def main():
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
             for node in nodes(prior_layout):
-                if old['version'] in ('1.9.4','1.9.5') and new['version'] in ('1.9.6','1.9.7') and 'usage' in new['features']:
+                if old['version'] in ('1.9.4','1.9.5') and new['version'] in ('1.9.6','1.9.7','1.9.8') and 'usage' in new['features']:
                     if node.get('id')=='herdr-kit-status' and node.get('size')=={'px':28}:
                         node['size']={'px':30}
                     if node.get('id')=='herdr-kit-usage':

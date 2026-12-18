@@ -10,6 +10,7 @@ const splits = [], tasks = [], copied = [], opened = [];
 const destinations = [], listed = [], listings = new Map();
 const timers = [], written = [], bridgeReplies = [], gitCalls = [];
 let focusedPane = null, listingRuns = 0, gitMock = null, layoutValue = null, windowActive = true;
+let activeFocus = null;
 let propsValue = {}, bridgeResult = {ok:true,path:'/download'}, stopped = 0, tid = 0, paints = 0, zoom = 1;
 function element() {
   const handlers = {}, styles = {}, children = [];
@@ -34,7 +35,7 @@ const cx = {
   stop_propagation: () => stopped++, notify: () => paints++, spawn: fn => tasks.push(fn),
   timer: {every() {}, after(ms,fn) { timers.push({ms,fn}); return {cancel() {}}; }}, bind_keys: rows => bindings.push(...rows),
   write_to_clipboard: value => copied.push(value),
-  focus_handle: () => ({focus() {}, is_focused: () => true})
+  focus_handle: () => ({focus() { activeFocus = this; }, is_focused() { return activeFocus === this; }})
 };
 const context = {
   console, Map, Set, Math, JSON, Date, Error, View:class {}, DocumentView:class {},
@@ -352,6 +353,63 @@ function pointer(id, type, x, y) {
 function drawDrag() { render(drag.file,drag.props); return ids.get('file-drag-label'); }
 function highlighted(id) { return ids.get(id).styles.border_color?.[0] === 'accent'; }
 const down = 'on_mouse_down:left', up = 'on_mouse_up:left', move = 'on_mouse_move';
+function treeKey(keystroke, {scoped = true, held = false} = {}) {
+  const tree = ids.get('files-tree');
+  if (!tree.styles.track_focus[0].is_focused()) return false;
+  const before = stopped;
+  if (scoped && bindings.some(b => b.keystroke === keystroke && b.context === tree.handlers.context)) runKey(tree,keystroke);
+  if (stopped === before) tree.handlers.on_key_down({key:keystroke.split('-').at(-1),keystroke,is_held:held},cx);
+  return stopped > before;
+}
+function selectRow(id) {
+  pointer(id,down,255,275);
+  pointer(id,up,255,275);
+  click(id);
+}
+async function checkTreeRename(root, name, source) {
+  const host = panel(root,null);
+  host.file.entries.get('').push({name,dir:false},{name:'protected',dir:true,link:true});
+  render(host.file,host.props);
+  const before = overlays.length;
+  assert.equal(treeKey('f2'),false,'F2 outside the focused Files tree is available to the host');
+  assert.equal(overlays.length,before);
+  selectRow(`file-${name}`);
+  assert.equal(treeKey('shift-f2'),false,'Shift+F2 stays available to the host');
+  assert.equal(overlays.length,before);
+  const beforeJobs = jobs.length;
+  for (const scoped of [true,false]) {
+    render(host.file,host.props);
+    selectRow(`file-${name}`);
+    const beforeOpen = overlays.length;
+    assert.ok(treeKey('f2',{scoped}),'A clicked file receives F2 even without a scoped key binding');
+    assert.equal(overlays.length,beforeOpen+1,'A single F2 opens exactly one rename dialog');
+    assert.equal(overlays.at(-1).props.mode,'rename');
+    assert.equal(overlays.at(-1).props.target.source,source);
+    const {instance} = openDialog();
+    assert.equal(instance.nameInput.value(),name);
+    assert.equal(instance.nameInput.selection.end,name.lastIndexOf('.'));
+    click('cancel-change');
+  }
+  assert.equal(jobs.length,beforeJobs,'Opening and cancelling F2 never renames a file');
+  render(host.file,host.props);
+  selectRow(`file-${name}`);
+  const beforeHeld = overlays.length;
+  assert.ok(treeKey('f2',{scoped:false,held:true}));
+  assert.equal(overlays.length,beforeHeld,'A held F2 does not create another dialog');
+  for (const id of ['upload-root','files-tree','file-protected']) {
+    render(host.file,host.props);
+    pointer(id,down,255,275);
+    treeKey('f2'); treeKey('f2',{scoped:false});
+    assert.equal(overlays.length,beforeHeld,`F2 cannot rename the selected ${id}`);
+  }
+  render(host.file,host.props);
+  selectRow('file-folder');
+  assert.ok(treeKey('f2',{scoped:false}));
+  assert.equal(overlays.at(-1).props.target.dir,true,'F2 still renames an ordinary folder');
+  openDialog(); click('cancel-change');
+  await finish();
+}
+await checkTreeRename('C:/project','문서.txt','C:\\project\\문서.txt');
 zoom = 2;
 drawDrag();
 pointer('file-folder/한글.txt',down,250,270);
@@ -879,9 +937,14 @@ if (staged) {
   const readOnly=panel('/project','lab',{pdf:true});
   render(readOnly.file,readOnly.props);
   assert.ok(!ids.has('files-new-file') && !ids.has('files-new-folder') && ids.has('files-refresh'));
+  selectRow('file-a.pdf');
+  const beforeRename = overlays.length;
+  assert.equal(treeKey('f2'),false,'The read-only tree leaves F2 available to the host');
+  assert.equal(overlays.length,beforeRename);
 }
 context.window = () => ({platform:'macos', active:true});
 bindings.length = 0;
+await checkTreeRename('/project','문서.txt','/project/문서.txt');
 const macPanel = panel('/project', null);
 assert.ok(bindings.some(binding => binding.keystroke === 'cmd-c'));
 assert.ok(bindings.some(binding => binding.keystroke === 'cmd-v'));

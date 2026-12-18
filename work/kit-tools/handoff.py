@@ -1,4 +1,4 @@
-"""Bundle the editable sources and the matching, already-built Windows installer."""
+"""Bundle the editable sources and matching installers, including macOS when built."""
 from pathlib import Path, PurePosixPath
 import argparse
 from hashlib import sha256
@@ -22,10 +22,12 @@ source_files = {
     'work': ['package-publish-notes.md'],
     'work/kit-tools': ['stage.py', 'release.py', 'handoff.py', 'verify.py', 'vendor-lock.json',
                        'check-layout.py', 'check-tabs-and-links.cjs', 'check-file-actions.py', 'test_install.py', 'windows-kit.sh',
+                       'check-macos.py', 'herdr-qa', 'test_macos_install.py', 'test_qa_launcher.py',
                        'check-upgrade.py','check-resources.py','check-speed.py','test-sheet-options.mjs',
                        'fixtures/main.json', 'fixtures/sheet-main.json', 'fixtures/updated.pdf','fixtures/preview.md', 'fixtures/preview.html', 'fixtures/field-notes.css', 'fixtures/bee-visits.png'],
     'work/herdr-mod-kit': ['kit.py', 'README.md', 'AGENT_INSTALL.md', 'Install-Windows.cmd',
-                           'Diagnose-Windows.cmd', 'common/kit_log.py',
+                           'Diagnose-Windows.cmd', 'Install-macOS.command', 'Diagnose-macOS.command', 'README-macOS.md',
+                           'common/kit_log.py',
                            'common/default-windows-keys.json', 'licenses/Herdr-Apache-2.0.txt', 'licenses/LobeHub-MIT.txt'],
     'work/kit-version': ['mod.json','main.js','toast.js','unread.js','bell.svg','test_unread.mjs'],
     'work/kit-agents': ['mod.json','main.js'],
@@ -33,6 +35,7 @@ source_files = {
     'work/lab-usage': ['mod.json', 'main.js', 'collect.py', 'codex.svg', 'gemini.svg', 'gemini-claude.svg', 'test_collect.py','test_sources.mjs'],
     'work/personal-files': ['mod.json', 'main.js', 'file-plus.svg', 'folder-plus.svg', 'refresh.svg', 'actions.js', 'git-program.js', 'bridge.py','file_host.py', 'html_preview.py', 'pdf_sandbox.py', 'pdf_worker.cs', 'document-drag.js',
                             'document-flow.js', 'document-view.js', 'document-annotations.js', 'document-play.js', 'pdf-geometry.js', 'fixture.pdf',
+                            'macos_decoder.m', 'macos_decoder.py', 'test_macos_decoder.py', 'test_macos_publish.py', 'test_mac_host_changes.py',
                             'test_bridge.py', 'test_folder_edits.py', 'test_archive.py', 'test_html_preview.py', 'test_pdf.py', 'test_ui.mjs', 'test_flow.mjs', 'test_pdf_ui.mjs', 'test_groups.mjs', 'test_annotations.mjs'],
     'work/personal-tabs': ['mod.json', 'main.js', 'test_layout.mjs'],
     'work/personal-pane': ['mod.json', 'main.js'],
@@ -58,11 +61,13 @@ def main():
                 if vendor_file.read_bytes() != installed.read(entry):
                     raise ValueError(f'Rebuild the installer after changing {name}')
                 sources.append(vendor_file)
-    sources.append(installer)
-    installer_sum = f'{sha256(installer.read_bytes()).hexdigest()}  {installer.name}\n'
+    mac=out/f'Herdr-Mod-Kit-macOS-arm64-v{VERSION}.zip'
+    installers=[installer,mac] if mac.is_file() else [installer]
+    sources.extend(installers)
+    installer_sum = ''.join(f'{sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in installers)
     with ZipFile(archive, 'w', compression=ZIP_DEFLATED, compresslevel=8) as bundle:
         for path in sorted(sources):
-            relative='outputs/'+installer.name if path==installer else path.relative_to(root).as_posix()
+            relative='outputs/'+path.name if path in installers else path.relative_to(root).as_posix()
             bundle.write(path, 'Herdr-Mod-Kit-Dev/' + relative)
         bundle.writestr('Herdr-Mod-Kit-Dev/outputs/SHA256SUMS', installer_sum)
     with ZipFile(archive) as bundle:

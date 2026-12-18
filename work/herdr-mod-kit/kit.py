@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9.7'
+VERSION = '1.9.8'
 # The macOS staging step sets the target in its isolated copy.
 PACKAGE_TARGET = 'windows-x64'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
@@ -751,6 +751,7 @@ def install_locked(options, home, app, core):
     compatible_layout_upgrade=(previous_version, VERSION) in {
         ('1.9.4', '1.9.5'), ('1.9.4', '1.9.6'), ('1.9.5', '1.9.6'),
         ('1.9.4', '1.9.7'), ('1.9.5', '1.9.7'), ('1.9.6', '1.9.7'),
+        ('1.9.4', '1.9.8'), ('1.9.5', '1.9.8'), ('1.9.6', '1.9.8'), ('1.9.7', '1.9.8'),
     }
     migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)
                     and features==tuple(state.get('features',())))
@@ -758,10 +759,10 @@ def install_locked(options, home, app, core):
         try:
             installed_layout=read_json(layout_path)
             layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
-            if previous_version in ('1.9.4','1.9.5') and VERSION in ('1.9.6','1.9.7') and 'usage' in features:
+            if previous_version in ('1.9.4','1.9.5') and VERSION in ('1.9.6','1.9.7','1.9.8') and 'usage' in features:
                 if update_usage_dimensions(installed_layout):
                     layout_changed=True
-            if features and (previous_version==VERSION or VERSION=='1.9.7'):
+            if features and (previous_version==VERSION or VERSION in ('1.9.7','1.9.8')):
                 if align_installed_sheet_status(installed_layout,features):
                     layout_changed=True
             if features and compatible_layout_upgrade:

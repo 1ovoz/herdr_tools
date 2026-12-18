@@ -4,6 +4,9 @@ import { shared, setShared, settings, readTextFile, writeTextFile, notify } from
 import { bridge, jobId } from "./actions.js";
 
 const BLUE="#087ffa", CARD="#292b30", INK="#f3f5f7";
+const EDITOR_CONTEXT="HerdrKitAnnotation", SAVE_ACTION="herdr-kit-annotation-save";
+const NEWLINE_ACTION="herdr-kit-annotation-newline", CANCEL_ACTION="herdr-kit-annotation-cancel";
+let editorKeysBound=false;
 export const NOTE_HEIGHT=116;
 
 function documentKey({source,on}) {
@@ -117,12 +120,14 @@ export class DocumentAnnotations {
       return;
     }
   }
-  commit(update,cx) {
+  commit(update,cx,closingDraft,failureTitle="주석을 저장할 수 없습니다") {
     if (!this.ready || this.saving) return;
     this.saving=true;
     cx.spawn(async task=>{
-      try { await this.change(update); this.cancel(task); }
-      catch (error) { notify({title:"주석을 저장할 수 없습니다",body:String(error),level:"warning"}); }
+      try {
+        await this.change(update);
+        if (closingDraft && this.draft===closingDraft) this.cancel(task);
+      } catch (error) { notify({title:failureTitle,body:String(error),level:"warning"}); }
       finally { this.saving=false; task.notify(); }
     });
   }
@@ -166,18 +171,31 @@ export class DocumentAnnotations {
       this.input=TextareaState.new({rows:2,placeholder:"변경 사항을 설명하거나 질문하세요…"});
       this.input.set_soft_wrap(true);
       this.input.on("change",(_e,task)=>task.notify());
+      this.editorFocus=cx.focus_handle();
     }
-    this.more=false;
+    if (!editorKeysBound) {
+      // Match the native Input context so Enter is handled before its line break.
+      const context=EDITOR_CONTEXT+" > Input";
+      editorKeysBound=cx.bind_keys([
+        {keystroke:"enter",action:SAVE_ACTION,context},
+        {keystroke:"shift-enter",action:NEWLINE_ACTION,context},
+        {keystroke:"escape",action:CANCEL_ACTION,context}
+      ])===3;
+    }
     this.input.set_value(note.text);
     this.draft={...note,saved};
     cx.notify();
+    this.focusDraft(cx);
+  }
+  focusDraft(cx) {
+    const draft=this.draft;
     // The retained textarea must be mounted before GPUI can focus its IME.
-    cx.timer.after(30,()=>{if (this.draft?.id===note.id) this.input.focus();});
+    cx.timer.after(30,()=>{if (this.draft===draft) this.input.focus();});
   }
   save(cx) {
     const text=this.input?.value().trim();
     if (!text || !this.draft) return;
-    const {saved,...note}=this.draft;
+    const draft=this.draft, {saved,...note}=draft;
     this.commit(rows=>{
       if (saved) {
         const current=rows.find(n=>n.id===note.id);
@@ -187,7 +205,7 @@ export class DocumentAnnotations {
       const updated={...note,text};
       if (!saved) updated.number=rows.reduce((max,n)=>Math.max(max,n.number),0)+1;
       return saved?rows.map(n=>n.id===note.id?updated:n):[...rows,updated];
-    },cx);
+    },cx,draft);
   }
   cancel(cx) {
     const wasEditing=Boolean(this.draft);
@@ -197,8 +215,16 @@ export class DocumentAnnotations {
     cx.notify();
   }
   remove(cx) {
-    const id=this.draft?.id;
-    if (id) this.commit(rows=>rows.filter(n=>n.id!==id),cx);
+    if (this.draft?.saved) this.removeNote(this.draft,cx);
+  }
+  removeNote(note,cx) {
+    const {id,text}=note;
+    const closingDraft=this.draft?.id===id?this.draft:null;
+    this.commit(rows=>{
+      const current=rows.find(n=>n.id===id);
+      if (current && current.text!==text) throw new Error("다른 창에서 수정했습니다. 다시 열어 확인하세요.");
+      return rows.filter(n=>n.id!==id);
+    },cx,closingDraft,"주석을 삭제할 수 없습니다");
   }
   copyOptions() {
     return action("annotation-path-option",this.includePaths?"경로 포함 ✓":"경로 제외",task=>{
@@ -262,29 +288,33 @@ export class DocumentAnnotations {
     if (!page) return null;
     const r=displayRect(this.draft.rect,page),w=Math.min(328,Math.max(1,width-8));
     const text=this.input.value();
-    const long=text.includes("\n") || Array.from(text).length>Math.max(14,(w-110)/11);
+    const controlsWidth=this.draft.saved?146:86;
+    const long=text.includes("\n") || Array.from(text).length>Math.max(14,(w-controlsWidth)/11);
     return {left:Math.max(4,Math.min(width-w-4,r.left)),top:r.top+r.height+8,width:w,
-      height:(long?68:44)+(this.more?31:0)};
+      height:long?68:44};
   }
   card(box) {
     const n=this.draft, text=this.input.value(), empty=!text.trim();
     const icon=(id,glyph,label,click,primary=false)=>h_flex().id(id).size(28).flex_none().rounded_full()
-      .items_center().justify_center().text_size(17).font_semibold().cursor_pointer().tooltip(label)
+      .items_center().justify_center().text_size(glyph.length===1?17:11).font_semibold().cursor_pointer().tooltip(label)
       .bg(primary?(empty?"#55585d":BLUE):CARD).text_color(primary?"#ffffff":"#d0d3d7")
       .hover(el=>el.bg(primary && !empty?"#247fdd":"#44474c"))
       .on_click((_e,cx)=>{cx.stop_propagation();if(!primary || !empty)click(cx);}).child(glyph);
     const row=h_flex().w_full().flex_1().min_h(0).items_center().gap(2)
-      .child(Textarea.new(this.input).flex_1().min_w(0).h(box.height-(this.more?31:0)-12)
+      .child(Textarea.new(this.input).flex_1().min_w(0).h(box.height-12)
         .px(6).py(5).bg(CARD).text_color(INK).text_size(13))
-      .when(n.saved,el=>el.child(icon("annotation-more","⋯","주석 옵션",cx=>{this.more=!this.more;cx.notify();})))
-      .child(icon("annotation-cancel","×","취소",cx=>this.cancel(cx)))
-      .child(icon("annotation-save","✓","저장",cx=>this.save(cx),true));
+      .when(n.saved,el=>el
+        .child(icon("annotation-copy-one","복사","주석 복사",cx=>this.copy([{...n,text:this.input.value()}],cx)))
+        .child(icon("annotation-delete","삭제","주석 삭제",cx=>this.remove(cx))))
+      .child(icon("annotation-cancel","×","취소 · Esc",cx=>this.cancel(cx)))
+      .child(icon("annotation-save","✓","저장 · Enter",cx=>this.save(cx),true));
     return v_flex().id("annotation-editor").absolute().left(box.left).top(box.top).w(box.width).h(box.height)
       .px(7).py(5).rounded(22).shadow_lg().border_1().border_color("#46484d").bg(CARD).text_color(INK)
+      .track_focus(this.editorFocus).key_context(EDITOR_CONTEXT)
+      .on_action(SAVE_ACTION,(_e,cx)=>{cx.stop_propagation();this.save(cx);})
+      .on_action(NEWLINE_ACTION,(_e,cx)=>{cx.stop_propagation();this.input.replace("\n");})
+      .on_action(CANCEL_ACTION,(_e,cx)=>{cx.stop_propagation();this.cancel(cx);})
       .on_mouse_down("left",(_e,cx)=>cx.stop_propagation()).on_mouse_up("left",(_e,cx)=>cx.stop_propagation())
-      .child(row)
-      .when(this.more,el=>el.child(h_flex().h(31).justify_end().items_center().gap(4)
-        .child(action("annotation-copy-one","복사",cx=>this.copy([{...n,text:this.input.value()}],cx)))
-        .child(action("annotation-delete","삭제",cx=>this.remove(cx)))));
+      .child(row);
   }
 }

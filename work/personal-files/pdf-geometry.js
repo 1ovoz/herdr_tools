@@ -7,9 +7,16 @@ export function geometry({width,height,appZoom=1,zoom=1,pdf}) {
 }
 
 export function wheelPosition(position,event,g,appZoom=1) {
-  const d=event.delta_lines?{x:event.delta_lines.x*28,y:event.delta_lines.y*28}:event.delta||{x:0,y:0};
-  const horizontal=event.modifiers?.shift&&!d.x;
-  return {x:Math.max(0,Math.min(g.maxX,(position.x||0)-(horizontal?d.y:d.x)/appZoom)),y:Math.max(0,Math.min(g.maxY,(position.y||0)-(horizontal?0:d.y)/appZoom))};
+  // A wheel notch commonly reports three lines. Don't amplify accelerated line counts.
+  // Pixel devices keep subpixel precision, with a bound on an individual large jump.
+  const delta=event.delta_lines ?? event.delta;
+  const step=value=>event.delta_lines ? Math.max(-3,Math.min(3,value))*28 : Math.max(-120,Math.min(120,value));
+  const dx=step(delta?.x || 0), dy=step(delta?.y || 0);
+  const horizontal=event.modifiers?.shift && !dx;
+  return {
+    x:Math.max(0,Math.min(g.maxX,(position.x||0)-(horizontal?dy:dx)/appZoom)),
+    y:Math.max(0,Math.min(g.maxY,(position.y||0)-(horizontal?0:dy)/appZoom))
+  };
 }
 
 export function hitChar(chars,x,y,strict=false) {

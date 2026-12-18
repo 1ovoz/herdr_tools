@@ -297,13 +297,13 @@ class Reinstall(unittest.TestCase):
             self.install(None)
             self.assertEqual(kit.read_json(layout_path), layout)
 
-    def test_197_upgrade_preserves_user_layout_and_only_migrates_old_usage_defaults(self):
+    def test_198_upgrade_preserves_user_layout_and_only_migrates_old_usage_defaults(self):
         self.install(('usage', 'transfer'))
         path = self.profile/'layouts/herdr-mod-kit.json'
         original = kit.read_json(path)
         state = kit.read_json(self.state_file)
         state['usage_machine'] = 'my-machine'
-        for previous in ('1.9.4', '1.9.5', '1.9.6'):
+        for previous in ('1.9.4', '1.9.5', '1.9.6', '1.9.7'):
             with self.subTest(previous=previous):
                 layout = copy.deepcopy(original)
                 blocks = {node['id']: node for node in kit.nodes(layout)}
@@ -318,9 +318,9 @@ class Reinstall(unittest.TestCase):
                 before = path.read_bytes()
                 kit.write_json(self.state_file, {**state, 'version': previous})
 
-                with patch.object(kit, 'VERSION', '1.9.7'):
+                with patch.object(kit, 'VERSION', '1.9.8'):
                     self.install(None)
-                    label['version'] = '1.9.7'
+                    label['version'] = '1.9.8'
                     if previous in ('1.9.4', '1.9.5'):
                         status['size'], usage['size'], usage['min'] = {'px': 30}, {'weight': 6}, 80
                     self.assertEqual(kit.read_json(path), layout)

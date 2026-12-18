@@ -10,7 +10,7 @@ assert.ok(g.maxY>0);
 let pos=wheelPosition({x:0,y:0},{delta:{x:0,y:-120}},g,1.2);
 assert.equal(pos.y,100);
 pos=wheelPosition(pos,{delta:{x:0,y:10000}},g,1.2);assert.equal(pos.y,0);
-pos=wheelPosition(pos,{delta_lines:{x:0,y:-10000},delta:{x:0,y:-100}},g,1.2);assert.equal(pos.y,g.maxY);
+pos=wheelPosition(pos,{delta_lines:{x:0,y:-10000},delta:{x:0,y:-100}},g,1.2);assert.equal(pos.y,70);
 const chars=[{t:'A',r:[0.1,0.1,0.2,0.15]},{t:'B',r:[0.2,0.1,0.3,0.15]},{t:'\n',r:null},{t:'한',r:[0.1,0.2,0.2,0.25]}];
 assert.equal(hitChar(chars,.15,.12),0);
 assert.equal(hitChar(chars,.15,.22),3);
@@ -159,7 +159,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   console.log('HTML viewport capture, save refresh, Source, browser action and readable fallback passed');
 }
 const DocumentView = vm.runInNewContext(source + '\nDocumentView', {
-  View: class {}, settings: () => ({zoom: appZoom}), pageAt, pageFlow, restorePosition
+  View: class {}, settings: () => ({zoom: appZoom}), pageAt, pageFlow, restorePosition, wheelPosition
 });
 const viewer = new DocumentView();
 Object.assign(viewer, {width:1000, height:600, zoom:1, scroll:{x:0,y:1200},
@@ -197,6 +197,35 @@ scroll(0,{control:true});
 assert.equal(viewer.zoom,0.5);
 assert.equal(stopped,25);
 
+viewer.zoom=1;
+viewer.scroll.y=1200;
+for (const lines of [3,3,12,30,-3,-12,-30]) {
+  const previous=viewer.scroll.y;
+  scroll(0,{}, {x:0,y:lines});
+  assert.ok(Math.abs(viewer.scroll.y-previous+Math.sign(lines)*84/appZoom)<1e-6);
+}
+for (const lines of [.01,-.25,1,-1]) {
+  const previous=viewer.scroll.y;
+  scroll(0,{}, {x:0,y:lines});
+  assert.ok(Math.abs(viewer.scroll.y-previous+lines*28/appZoom)<1e-6,'Preserve partial wheel steps');
+}
+const fine=viewer.scroll.y;
+scroll(0.5,{});
+assert.equal(viewer.scroll.y,fine-0.5/appZoom);
+const beforeSpike=viewer.scroll.y;
+scroll(2500,{});
+assert.equal(viewer.scroll.y,beforeSpike-120/appZoom);
+{
+  let complete;
+  viewer.request=()=>new Promise(resolve=>{complete=resolve;});
+  const refresh=viewer.readPdf(cx);
+  scroll(-30,{});
+  const expected=viewer.scroll.y;
+  complete({page:0,revision:[2],sizes:viewer.sizes,chars:[]});
+  await refresh;
+  assert.ok(Math.abs(viewer.scroll.y-expected)<1e-6,'A pending refresh must not undo user scrolling');
+}
+
 viewer.zoom = 1;
 const raster = viewer.rasterWidth();
 assert.ok(raster >= viewer.flow().pages[0].width*appZoom*2);
@@ -206,6 +235,70 @@ viewer.zoom = 2;
 assert.equal(viewer.rasterWidth(),4096);
 // Page loading: one helper run per screenful, pages kept for scrolling back, and bounded retries.
 const flowApi = await import('./document-flow.js');
+
+// Run the same pointer handlers against both the window-wide and older viewport APIs.
+for (const windowEvents of [true,false]) {
+  const widgets=new Map();
+  function element() {
+    const calls={};
+    const el=new Proxy({calls},{get(target,key) {
+      if (key in target) return target[key];
+      if (!windowEvents && String(key).startsWith('on_window_')) return undefined;
+      return (...args)=>{
+        if (key==='id') widgets.set(args[0],el);
+        if (key==='when' && args[0]) args[1](el);
+        calls[key]=args;
+        return el;
+      };
+    }});
+    return el;
+  }
+  const Page=vm.runInNewContext(source+'\nGroupPage',{
+    View:class {},div:element,h_flex:element,v_flex:element,theme:()=>({}),settings:()=>({zoom:appZoom}),
+    ...flowApi,checking:()=>true,NOTE_HEIGHT:116, wheelPosition
+  });
+  const page=new Page();
+  const task={...cx,focus_handle:()=>({focus(){}})};
+  page.initPage({source:'book.pdf',mode:'pdf'},task);
+  page.sizes=Array(50).fill([600,800]);
+  page.queuePages=()=>{};
+  page.renderPage(task);
+  const g=page.flow();
+  const track=widgets.get('pdf-scroll-track');
+  assert.ok(track,'The indicator needs a clickable track');
+  const mouse=y=>({pressed_button:'left',local_position:{x:6,y:y*appZoom},position:{x:200,y:100+y*appZoom}});
+  track.calls.on_mouse_down[1](mouse(g.viewportHeight/2),task);
+  assert.ok(Math.abs(page.scroll.y-g.maxY/2)<1e-5);
+  page.renderPage(task);
+  const viewport=widgets.get('pdf-scroll').calls;
+  const move=viewport[windowEvents?'on_window_mouse_move':'on_mouse_move'][0];
+  const up=viewport[windowEvents?'on_window_mouse_up':'on_mouse_up'][1];
+  move(mouse(g.viewportHeight-1),task);
+  assert.equal(page.scroll.y,g.maxY);
+  up(mouse(0),task);
+  assert.equal(page.scroll.y,0);
+  move(mouse(g.viewportHeight/2),task);
+  assert.equal(page.scroll.y,0,'Releasing ends drag');
+  page.renderPage(task);
+  widgets.get('pdf-scroll-track').calls.on_mouse_down[1](mouse(5),task);
+  assert.equal(page.scroll.y,0,'Grabbing the thumb off-center does not jump');
+  page.renderPage(task);
+  const active=widgets.get('pdf-scroll').calls;
+  active[windowEvents?'on_window_mouse_move':'on_mouse_move'][0](mouse(55),task);
+  assert.ok(page.scroll.y>0 && !page.selecting);
+  if (windowEvents) {
+    const y=page.scroll.y;
+    active.on_window_mouse_move[0]({...mouse(130),pressed_button:undefined},task);
+    assert.equal(page.scroll.y,y,'Re-entering after release outside the window must not move the page');
+    assert.equal(page.scrollDrag,null);
+  } else {
+    active.on_hover[0](false,task);
+    const y=page.scroll.y;
+    active.on_mouse_move[0](mouse(99),task);
+    assert.equal(page.scroll.y,y);
+  }
+}
+
 // Values made inside the viewer's context compare by content.
 const plain = value => JSON.parse(JSON.stringify(value));
 function loader(pageCount, charsPerPage = 1) {

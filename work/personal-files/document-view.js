@@ -2,7 +2,7 @@ import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
 import { theme, settings, props, checking, focused, panes, run, notify, openOverlay, window as appWindow } from "herdr";
 import { bridge, jobId } from "./actions.js";
-import { hitChar, selectedText, selectionRects } from "./pdf-geometry.js";
+import { hitChar, selectedText, selectionRects, wheelPosition } from "./pdf-geometry.js";
 import { pageFlow, visiblePages, pageAt, restorePosition } from "./document-flow.js";
 import { attachGroup, choosePage, closePage, groupState, groupPaneFor, saveDocumentPosition } from "./document-drag.js";
 
@@ -317,6 +317,8 @@ export class DocumentView extends View {
   }
 
   toggleNotes(cx) {
+    if (this.annotating && !this.canLeaveNote()) return;
+    if (this.listOpen) this.setNoteList(false,cx);
     this.annotating=!this.annotating;
     this.selecting=false;
     this.selection=null;
@@ -334,6 +336,8 @@ export class DocumentView extends View {
 
   togglePlay(cx) {
     if (this.annotating) {
+      if (!this.canLeaveNote()) return;
+      this.listOpen=false;
       this.annotating=false;
       this.notes.cancel(cx);
     } else if (this.playing) {
@@ -346,8 +350,9 @@ export class DocumentView extends View {
     this.playing=true;
     if (!this.play) {
       this.play=new DocumentPlay(q=>this.request("html-play",q),(frame,op)=>{
-        if (this.annotating && !this.notes?.draft && (!this.pausedFrame || op==="scroll" || op==="resize"))
+        if (this.annotating && (!this.notes?.draft || this.followNote) && (!this.pausedFrame || op==="scroll" || op==="resize"))
           this.pausedFrame=frame;
+        if (op==="scroll") this.followNote=false;
       });
       this.playPoll=cx.timer.every(1000,tick=>{
         const win=appWindow();
@@ -457,7 +462,7 @@ export class DocumentView extends View {
 
   flow() {
     const scale = Number(settings().zoom) || 1;
-    const g=pageFlow(this.sizes,this.width/scale,Math.max(80,this.height/scale-106),this.zoom);
+    const g=pageFlow(this.sizes,this.width/scale-this.listWidth(),Math.max(80,this.height/scale-106),this.zoom);
     if (this.annotating && this.notes.draft) g.maxY+=NOTE_HEIGHT+12;
     return g;
   }
@@ -470,9 +475,11 @@ export class DocumentView extends View {
   }
 
   async readPdf(task) {
-    const [index,fraction] = this.pendingPosition?.anchor || this.anchor();
+    const requestedPage = (this.pendingPosition?.anchor || this.anchor())[0];
     const width = this.rasterWidth();
-    const value = await this.request("preview",{page:index,width,sizes:true});
+    const value = await this.request("preview",{page:requestedPage,width,sizes:true});
+    // The user can keep scrolling while a changed document is being rendered.
+    const [index,fraction] = this.pendingPosition?.anchor || this.anchor();
     this.requestVersion++;
     this.revision = value.revision.join(":");
     this.cachedPdf = value.pdf;
@@ -596,8 +603,7 @@ export class DocumentView extends View {
     }
   }
 
-  moveTo(x,y,cx) {
-    const flow = this.flow();
+  moveTo(x,y,cx,flow=this.flow()) {
     const next = {x:Math.max(0,Math.min(flow.maxX,x)),y:Math.max(0,Math.min(flow.maxY,y))};
     if (next.y !== this.scroll.y) this.scrollDirection = next.y > this.scroll.y ? 1 : -1;
     this.scroll = next;
@@ -638,11 +644,65 @@ export class DocumentView extends View {
       if (dy) this.changeZoom(this.zoom + Math.sign(dy)*ZOOM_STEP,cx,event.local_position);
       return;
     }
-    const appZoom = Number(settings().zoom)||1;
-    const delta = event.delta_lines ? { x:event.delta_lines.x*28,y:event.delta_lines.y*28 } : event.delta;
-    const sideways = event.modifiers?.shift && !delta.x;
-    this.moveTo(this.scroll.x-(sideways?delta.y:delta.x)/appZoom,
-      this.scroll.y-(sideways?0:delta.y)/appZoom,cx);
+    const flow=this.flow();
+    const next=wheelPosition(this.scroll,event,flow,Number(settings().zoom)||1);
+    this.moveTo(next.x,next.y,cx,flow);
+  }
+
+  scrollTrack(g,t) {
+    const length=g.viewportHeight-4;
+    const height=Math.max(30,length*g.viewportHeight/(g.viewportHeight+g.maxY));
+    const travel=length-height;
+    const top=2+this.scroll.y/g.maxY*travel;
+    return div().id("pdf-scroll-track").absolute().right(0).top(0).w(15).h(g.viewportHeight)
+      .cursor_pointer().hover(el=>el.bg(t.hover))
+      .on_mouse_down("left",(event,cx)=>{
+        cx.stop_propagation();
+        if (!event.local_position || travel<=0) return;
+        this.selecting=false;
+        if (!this.notes?.draft) this.docFocus?.focus();
+        const y=event.local_position.y/(Number(settings().zoom)||1);
+        const offset=y>=top && y<=top+height ? y-top : height/2;
+        this.scrollDrag={offset,travel};
+        this.dragScroll(event,cx,g);
+      })
+      .child(div().absolute().right(3).top(top).w(8).h(height).rounded(4).bg(t.muted));
+  }
+
+  dragScroll(event,cx,g) {
+    if (!this.scrollDrag || !event.local_position) return;
+    const {offset,travel}=this.scrollDrag;
+    const y=event.local_position.y/(Number(settings().zoom)||1);
+    this.moveTo(this.scroll.x,(y-2-offset)*g.maxY/travel,cx,g);
+  }
+
+  scrollEvents(view,g) {
+    const globalDrag=typeof view.on_window_mouse_move==="function" && typeof view.on_window_mouse_up==="function";
+    const finish=(event,cx)=>{
+      this.dragScroll(event,cx,g);
+      this.scrollDrag=null;
+    };
+    if (globalDrag && this.scrollDrag) {
+      view.on_window_mouse_move((event,cx)=>{
+        if (!this.scrollDrag) return;
+        if (event.pressed_button!=="left") { this.scrollDrag=null; cx.notify(); }
+        else this.dragScroll(event,cx,g);
+      }).on_window_mouse_up("left",finish);
+    }
+    return view.on_mouse_move((event,cx)=>{
+      if (!this.scrollDrag) this.extendSelection(event,cx);
+      else if (!globalDrag) this.dragScroll(event,cx,g);
+    }).on_mouse_up("left",(event,cx)=>{
+      if (this.scrollDrag) finish(event,cx);
+      else this.extendSelection(event,cx);
+      this.selecting=false;
+      cx.stop_propagation();
+    }).on_hover(inside=>{
+      if (!inside) {
+        this.selecting=false;
+        if (!globalDrag) this.scrollDrag=null;
+      }
+    });
   }
 
   point(event,strict) {
@@ -740,11 +800,113 @@ export class DocumentView extends View {
     return view;
   }
 
+  listWidth() {
+    const width=this.width/(Number(settings().zoom)||1);
+    if (!this.listOpen || !this.annotating || this.showSource || width<600) return 0;
+    return Math.min(310,Math.max(230,Math.round(width/3)));
+  }
+
+  setNoteList(open,cx) {
+    const anchor=this.document.mode==="pdf" ? this.anchor() : null;
+    this.listOpen=open;
+    this.scrollDrag=null;
+    if (!anchor) { cx.notify(); return; }
+    const g=this.flow();
+    this.moveTo(this.scroll.x,restorePosition(g,...anchor),cx,g);
+  }
+
+  canLeaveNote() {
+    if (this.notes.saving) return false;
+    if (!this.notes.draft || this.notes.input.value()===this.notes.draft.text) return true;
+    notify({title:"작성 중인 주석을 먼저 저장하거나 취소하세요.",level:"warning"});
+    return false;
+  }
+
+  openNote(note,cx) {
+    if (!note || this.notes.saving) return;
+    const draft=this.notes.draft;
+    const resume=draft && draft.id===note.id;
+    if (!resume && !this.canLeaveNote()) return;
+    if (resume) note=draft;
+    const pdf=this.document.mode==="pdf";
+    const frame=this.playing ? this.pausedFrame || this.play.frame : this.htmlFrame;
+    const pageKey=frame?.pagePath || this.document.source.split(/[\\/]/).pop();
+    if (!note.rect || (pdf ? !this.sizes[note.page] : !frame || note.page!==pageKey)) {
+      notify({title:"현재 화면에서 주석 위치를 찾을 수 없습니다.",level:"warning"});
+      return;
+    }
+    if (!this.listWidth()) this.setNoteList(false,cx);
+    if (resume) this.notes.focusDraft(cx);
+    else this.notes.edit(note,true,cx);
+    const rect=note.rect;
+    if (pdf) {
+      const g=this.flow(), page=g.pages[note.page];
+      const x=PAGE_LEFT+(rect.x+rect.w/2)*page.width-g.viewportWidth/2;
+      const y=page.top+(rect.y+rect.h)*page.height-Math.max(8,(g.viewportHeight-NOTE_HEIGHT)/2);
+      this.moveTo(x,y,cx,g);
+    } else {
+      if (this.playing) {
+        const dx=(rect.x+rect.w/2)*(frame.documentWidth || frame.width)-(frame.scrollX || 0)-frame.width/2;
+        const dy=(rect.y+rect.h)*(frame.documentHeight || frame.height)-(frame.scrollY || 0)-frame.height/2;
+        this.followNote=true;
+        const distance=value=>Math.max(-100000,Math.min(100000,Math.round(value)));
+        this.play.push({op:"scroll",deltaX:distance(dx),deltaY:distance(dy)},cx);
+      }
+      cx.timer.after(30,()=>this.htmlNoteScroll.scroll_to_item(1));
+    }
+  }
+
+  notePanel(t) {
+    const notes=this.notes, width=this.listWidth();
+    const items=notes.all();
+    const panel=v_flex().id("annotation-list").h_full().flex_none().min_h(0)
+      .border_l(1).border_color(t.border).bg(t.surface);
+    if (width) panel.w(width);
+    else panel.w_full();
+    const list=v_flex().id("annotation-rows").flex_1().min_h(0).overflow_y_scrollbar().p(5).gap(3);
+    if (!items.length) list.child(div().p(10).text_color(t.muted).child(notes.ready?"저장된 주석이 없습니다.":"주석을 불러오는 중…"));
+    for (const note of items) {
+      const label=typeof note.page==="number" ? (note.page+1)+"쪽" : String(note.page || "HTML").split(/[?#]/)[0].split(/[\\/]/).pop();
+      const text=String(note.text ?? "");
+      const selected=notes.draft?.id===note.id;
+      list.child(h_flex().w_full().flex_none().items_center().rounded(5).bg(selected?t.selected:t.surface)
+        .child(v_flex().id("annotation-row-"+note.id).flex_1().min_w(0).p(8).gap(4).cursor_pointer()
+          .hover(el=>el.bg(t.hover)).tooltip(text).on_click((_e,cx)=>this.openNote(note,cx))
+          .child(div().text_size(11).text_color(t.muted).truncate().child("#"+note.number+" · "+label))
+          .child(div().text_size(13).truncate().child(text.replace(/\s+/g," "))))
+        .child(this.button("annotation-remove-"+note.id,"삭제",cx=>{
+          if (this.canLeaveNote()) notes.removeNote(note,cx);
+        },notes.saving).flex_none().text_size(12).tooltip("주석 #"+note.number+" 삭제")));
+    }
+    return panel.child(h_flex().h(38).flex_none().items_center().px(8).gap(4)
+      .child(div().flex_1().min_w(0).truncate().font_semibold().child("주석 "+items.length+"개"))
+      .child(this.button("annotation-add","+ 추가",cx=>{
+        if (!this.canLeaveNote()) return;
+        notes.cancel(cx);
+        this.setNoteList(false,cx);
+        notify({title:"주석을 추가할 영역을 드래그하세요."});
+      },!notes.ready || notes.saving))
+      .child(this.button("annotation-list-close","×",cx=>this.setNoteList(false,cx)).tooltip("주석 목록 닫기")))
+      .child(list);
+  }
+
+  withNotes(content,t) {
+    if (!this.annotating || !this.listOpen) return content;
+    if (!this.listWidth()) return this.notePanel(t).flex_1();
+    return h_flex().w_full().flex_1().min_h(0)
+      .child(div().flex_1().min_w(0).h_full().flex().flex_col().child(content))
+      .child(this.notePanel(t));
+  }
+
   noteFooter(compact,t) {
     const all=this.notes.all();
     return h_flex().h(24).flex_none().gap(5).px(8).items_center().bg(t.chrome).text_size(11)
-      .child(div().flex_1().truncate().text_color(t.muted).child(compact?"영역을 드래그하세요":"영역을 드래그하거나 번호가 있는 영역을 눌러 수정하세요"))
-      .child(div().flex_none().text_color(t.foreground).child("주석 "+all.length+"개"))
+      .when(!this.notes.draft,row=>row.child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+        .child(compact?"영역을 드래그하세요":"영역을 드래그하거나 번호가 있는 영역을 눌러 수정하세요")))
+      .when(Boolean(this.notes.draft),row=>row.child(this.button("annotation-resume","편집 중 #"+this.notes.draft.number,
+        cx=>this.openNote(this.notes.draft,cx)).tooltip("작성 중인 주석으로 이동 · Enter 저장 · Shift+Enter 줄바꿈")).child(div().flex_1()))
+      .child(this.button("annotation-list-toggle",(compact?"목록 ":"주석 목록 ")+all.length,cx=>this.setNoteList(!this.listOpen,cx))
+        .flex_none().bg(this.listOpen?t.selected:t.chrome).tooltip("주석 목록 열기 또는 닫기"))
       .child(this.notes.copyOptions())
       .child(this.button("annotation-copy-all","CLI용 복사",cx=>this.notes.copy(this.notes.all(),cx),!all.length)
         .flex_none().tooltip("저장한 영역과 요청을 복사해 CLI에 붙여넣기"));
@@ -789,7 +951,7 @@ export class DocumentView extends View {
         .when(!compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download","Download",()=>this.job([{action:"download",source,on,job:jobId()}]),!source)))
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
-      .when(hasHtml && !this.showSource,el=>el.child(this.htmlPreview(cx,t)))
+      .when(hasHtml && !this.showSource,el=>el.child(this.withNotes(this.htmlPreview(cx,t),t)))
       .when(hasHtml && this.annotating && !this.showSource,el=>el.child(this.noteFooter(compact,t)))
       .when(!isPdf && this.markdown && !this.showSource,el=>el.child(v_flex().id("markdown-preview").flex_1().min_h(0)
         .overflow_y_scrollbar().px(18).py(12).gap(8).children(this.markdown.map((block,i)=>
@@ -810,15 +972,12 @@ export class DocumentView extends View {
             .child(this.button("pdf-zoom-out","−",cx=>this.changeZoom(this.zoom-ZOOM_STEP,cx),this.zoom<=MIN_ZOOM))
             .child(this.button("pdf-fit",`${Math.round(this.zoom*100)}%`,cx=>this.changeZoom(1,cx)))
             .child(this.button("pdf-zoom-in","+",cx=>this.changeZoom(this.zoom+ZOOM_STEP,cx),this.zoom>=MAX_ZOOM))))
-        .child(div().id("pdf-scroll").relative().h(g.viewportHeight).flex_none().w_full().overflow_hidden()
+        .child(this.withNotes(this.scrollEvents(div().id("pdf-scroll").relative().h(g.viewportHeight).flex_none().w_full().overflow_hidden(),g)
           .on_scroll_wheel((event,cx)=>this.wheel(event,cx))
           .on_mouse_down("left",(event,cx)=>{if (!this.annotating)this.startSelection(event,cx);})
-          .on_mouse_move((event,cx)=>this.extendSelection(event,cx))
-          .on_mouse_up("left",(event,cx)=>{this.extendSelection(event,cx);this.selecting=false;cx.stop_propagation();})
-          .on_hover(hovered=>{if(!hovered)this.selecting=false;})
           .children(visiblePages(g,this.scroll.y).map(i=>this.pageImage(i,g.pages[i],t)))
           .when(this.annotating,view=>this.pdfNotes(view,g))
-          .when(g.maxY>0,view=>view.child(div().absolute().right(2).top(2+this.scroll.y/g.maxY*Math.max(0,g.viewportHeight-50)).w(5).h(46).rounded(3).bg(t.muted))))
+          .when(g.maxY>0,view=>view.child(this.scrollTrack(g,t))),t))
         .when(this.annotating,el=>el.child(this.noteFooter(compact,t)))
         .when(!this.annotating,el=>el.child(div().h(24).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
           .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text and copy":"No text layer on this page")))));
