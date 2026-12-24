@@ -23,7 +23,17 @@ jobs:
           if ((Get-MpPreference).DisableArchiveScanning) {
             Set-MpPreference -DisableArchiveScanning $false
           }
-          Update-MpSignature
+          # A platform update can restart the service during the RPC.
+          for ($i=1; $i -le 3; $i++) {
+            try {
+              Update-MpSignature -UpdateSource MMPC -ErrorAction Stop
+              break
+            } catch {
+              if ($i -eq 3) { throw }
+              Start-Sleep -Seconds 12
+            }
+          }
+          Start-Sleep -Seconds 6
           $status = Get-MpComputerStatus
           if (!$status.RealTimeProtectionEnabled -or $status.DefenderSignaturesOutOfDate -or (Get-MpPreference).DisableArchiveScanning) {
             throw 'Required Defender protection unavailable'
@@ -35,3 +45,9 @@ jobs:
           if (!(Test-Path -LiteralPath $cmd)) { throw 'Scanner unavailable' }
           if (-not (Get-MpComputerStatus).AMServiceEnabled) { throw 'Scanner inactive' }
           Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated
+          $pref = Get-MpPreference
+          # On the disposable runner, remove image-provided exclusions for test coverage.
+          if ($pref.ExclusionPath) { Remove-MpPreference -ExclusionPath $pref.ExclusionPath }
+          if ($pref.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $pref.ExclusionExtension }
+          if ((Get-MpPreference).ExclusionPath -or (Get-MpPreference).ExclusionExtension) { throw 'Incomplete scan coverage' }
+          Write-Output "Verified archive scanning and enabled protection"
