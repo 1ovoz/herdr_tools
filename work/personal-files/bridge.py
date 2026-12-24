@@ -14,11 +14,12 @@ def quick_revision(argv):
         if q.get('action')!='revision' or q.get('on'):return None
         if not isinstance(job,str) or len(job)!=32 or job.strip('0123456789abcdef'):return None
         s=os.stat(q['source'])
-        changed=s.st_ctime_ns
         if os.name=='nt':
-            from file_host import windows_change_time
-            changed=windows_change_time(q['source'],changed)
-        return json.dumps({'ok':True,'revision':list(map(str,(s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,changed)))})
+            from file_host import document_revision
+            version=document_revision(q['source'],s)
+        else:
+            version=(s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,s.st_ctime_ns)
+        return json.dumps({'ok':True,'revision':[str(part) for part in version]})
     except (ValueError,IndexError,KeyError,TypeError,AttributeError,OSError):
         return None
 
@@ -160,26 +161,28 @@ class RemoteClient:
 
     def request(self, action, *, _control=None, _stop=None, **args):
         request={'action':action,**args}
+        if self.on is not None and (not isinstance(self.on,str) or not self.on.strip()
+                or self.on.lstrip().startswith('-') or not self.on.isprintable()):
+            raise Failure('connection','Invalid Herdr machine name.')
         if self.on:
             request['mac_client']=sys.platform=='darwin'
             # Whole-file hashes can take longer than a chunk.
-            seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish','verify-upload') else 60
+            seconds=SLOW_CALL_SECONDS if action in ('stat','digest','finish','verify-upload','note-identity') else 60
             if action in ('html-resource','html-resources','publish-upload'):seconds=10
-            bounded_abort=(action=='abort' and os.name!='nt') or (action=='archive-drop' and sys.platform=='darwin')
+            bounded_abort=action in ('abort','archive-drop')
             if bounded_abort:seconds=ABORT_SECONDS
             # -I: the host's home folder is the working directory there, and must not supply modules.
             command=[self.hc,'exec','--timeout',str(seconds),'--on',self.on,'-i','python3','-I','-c',REMOTE]
             payload=json.dumps(request).encode()
             timeout=seconds if bounded_abort else seconds+15
-            flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
             try:
-                if _control is not None and os.name!='nt':
-                    result=run_transfer_call(command,payload,timeout,_control,_stop)
-                else:
-                    result=subprocess.run(command,input=payload,capture_output=True,timeout=timeout,creationflags=flags)
+                result=run_transfer_call(command,payload,timeout,_control,_stop)
             except subprocess.TimeoutExpired:
                 raise Failure('connection','The file host did not answer in time. Check its Herdr connection.')
             if result.returncode:
+                diagnostic=result.stderr.lower()
+                if b'host key verification failed' in diagnostic or b'remote host identification has changed' in diagnostic:
+                    raise Failure('host_key','SSH host identity could not be verified. Check the machine fingerprint before reconnecting.')
                 raise Failure('connection','Cannot reach the file host. Check its Herdr connection.')
             try:value=json.loads(result.stdout)
             except ValueError:raise Failure('connection','Invalid response from the file host.')
@@ -190,21 +193,47 @@ class RemoteClient:
 
 def run_transfer_call(command,payload,timeout,control,stop):
     def check():
-        control.check()
+        if control is not None:control.check()
         if stop is not None and stop.is_set():raise Failure('connection','Transfer request stopped.')
     check()
     deadline=time.monotonic()+timeout
-    with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as process:
-        try:
+    flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+    with subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                          creationflags=flags) as process, ThreadPoolExecutor(max_workers=3) as pipes:
+        def send():
+            with suppress(BrokenPipeError), process.stdin:
+                process.stdin.write(payload)
+        def receive(stream,limit):
+            # Read incrementally so short metadata replies don't allocate a full chunk.
+            data=bytearray()
+            if os.name=='posix':
+                from select import select
             while True:
+                # A remote helper may outlive the cancelled Core client while
+                # holding an inherited pipe. Do not wait for that helper's EOF.
+                if os.name=='posix' and not select([stream],[],[],0.1)[0]:
+                    if process.poll() is not None and not select([stream],[],[],0)[0]:
+                        return bytes(data)
+                    continue
+                block=stream.read1(min(65536,limit+1-len(data)))
+                if not block:return bytes(data)
+                data.extend(block)
+                if len(data)>limit:
+                    with suppress(ProcessLookupError):process.kill()
+                    raise Failure('connection','File host response too large.')
+        try:
+            sent=pipes.submit(send)
+            reply=pipes.submit(receive,process.stdout,8*1024**2)
+            errors=pipes.submit(receive,process.stderr,64*1024)
+            while process.poll() is None:
                 check()
                 remaining=deadline-time.monotonic()
                 if remaining<=0:raise subprocess.TimeoutExpired(command,timeout)
-                try:
-                    output,errors=process.communicate(payload,timeout=min(remaining,0.2))
-                    return subprocess.CompletedProcess(command,process.returncode,output,errors)
-                except subprocess.TimeoutExpired:
-                    payload=None   # communicate retains the input between attempts.
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=min(remaining,0.2))
+            output,diagnostic=reply.result(),errors.result()
+            sent.result()
+            return subprocess.CompletedProcess(command,process.returncode,output,diagnostic)
         finally:
             if process.poll() is None:
                 with suppress(ProcessLookupError):process.kill()
@@ -232,7 +261,7 @@ def remote_leaf(path):
     return path.rstrip('/').rsplit('/',1)[-1]
 
 def file_revision(path):
-    return tuple(file_host.revision(path))
+    return tuple(file_host.document_revision(path))
 
 def transfer_revision(path):
     s=path.stat();return (s.st_size,s.st_mtime_ns,s.st_ino)
@@ -815,65 +844,6 @@ def file_digest(path,control=None):
             digest.update(block)
     return digest.hexdigest()
 
-def annotation_path(root,key):
-    return root/'annotations'/(hashlib.sha256(key.encode('utf8')).hexdigest()+'.json')
-
-def has_annotations(root,key):
-    with suppress(OSError):
-        info=annotation_path(root,key).stat()
-        return stat.S_ISREG(info.st_mode) and info.st_size>2  # The empty array is exactly two bytes.
-    return False
-
-def annotation_source_changed():
-    return Failure('changed','The document changed. Reopen it before saving annotations.')
-
-def annotation_file_state(info):
-    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
-
-def annotation_digest(source,before):
-    expected=annotation_file_state(before)
-    digest=hashlib.sha256()
-    remaining=before.st_size
-    # A POSIX file replaced by a FIFO between stat and open must not block this helper.
-    with open(source,'rb',opener=lambda path,flags:os.open(path,flags|getattr(os,'O_NONBLOCK',0))) as stream:
-        opened=os.fstat(stream.fileno())
-        if not stat.S_ISREG(opened.st_mode) or annotation_file_state(opened)!=expected:
-            raise annotation_source_changed()
-        while remaining:
-            block=stream.read(min(1024*1024,remaining))
-            if not block:raise annotation_source_changed()
-            digest.update(block)
-            remaining-=len(block)
-        if annotation_file_state(os.fstat(stream.fileno()))!=expected:
-            raise annotation_source_changed()
-    if annotation_file_state(source.stat())!=expected:raise annotation_source_changed()
-    return digest.hexdigest()
-
-def annotation_identity(client,source,expected,verify_only):
-    if client.on:
-        # The host verifies regular-file metadata here and validates this stamp on both sides of its hash.
-        metadata=client.request('revision',path=source,annotation=True)
-        rev=metadata['revision']
-        owner=metadata.get('owner')
-    else:
-        source=Path(source)
-        before=source.stat()
-        if not stat.S_ISREG(before.st_mode):raise Failure('file','Select an individual file')
-        rev=file_host.revision(source,info=before)
-        owner=file_host.annotation_owner(source) if os.name=='nt' else None
-    revision=':'.join(map(str,rev))
-    if expected is not None and expected!=revision:raise annotation_source_changed()
-    # Text preview reads an excerpt, while annotation identity covers the entire document.
-    large_local_pdf=not client.on and sys.platform=='win32' and source.suffix.lower()=='.pdf'
-    if rev[0]>PDF_CACHE_BYTES and not large_local_pdf:
-        raise Failure('size',f'Annotations support files up to {PDF_CACHE_BYTES // 1024**2} MiB.')
-    result={'revision':revision}
-    if owner:result['owner']=owner
-    if not verify_only:
-        result['digest']=(client.request('digest',path=source,revision=rev)['sha256'] if client.on
-                          else annotation_digest(source,before))
-    return result
-
 def private_preview_permissions(fd, mode):
     # A legacy cache may contain an alias to a file outside the profile. Only repair its own inode.
     info=os.fstat(fd)
@@ -978,11 +948,26 @@ def macos_image_png(source, output, rect=()):
     except (OSError,subprocess.SubprocessError) as error:
         raise Failure('renderer','macOS image sandbox unavailable. Check the personal-files helper.') from error
 
+def render_version(path, cache):
+    stamp=file_revision(path)
+    # Remote copies already include the source revision in their immutable
+    # filename. Updating the access time for LRU eviction also bumps ctime.
+    if (path.parent.parent==Path(cache).parent and
+            ((path.parent.name=='pdf' and re.fullmatch(r'[0-9a-f]{64}\.pdf',path.name)) or
+             (path.parent.name=='image-sources' and re.fullmatch(r'[0-9a-f]{64}\.img',path.name)))):
+        return stamp[:4]
+    return stamp
+
 def render_image(source, cache):
     source=Path(source)
-    stamp=file_revision(source)
+    if not stat.S_ISREG(source.stat().st_mode):
+        raise Failure('image','Select a regular image file.')
+    stamp=render_version(source,cache)
     if stamp[0]>128*1024**2:raise Failure('size','Image preview supports files up to 128 MiB.')
-    with source.open('rb') as stream:signature=stream.read(8)
+    with open(source,'rb',opener=lambda p,f:os.open(p,f|getattr(os,'O_NONBLOCK',0))) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise Failure('image','Image source changed.')
+        signature=stream.read(8)
     is_png=signature==b'\x89PNG\r\n\x1a\n'
     if not is_png and not signature.startswith(b'\xff\xd8\xff'):raise Failure('image','Expected a PNG or JPEG image.')
     identity=hashlib.sha256((str(source)+str(stamp)).encode()).hexdigest()
@@ -1055,7 +1040,7 @@ def render_pdf_pages(path, page_indexes, width, cache, include_sizes=False, incl
     if not page_indexes:raise Failure('pdf','No page was requested.')
     vendor=str(Path(__file__).parent/'vendor')
     path,cache=Path(path),Path(cache)
-    stamp=file_revision(path)
+    stamp=render_version(path,cache)
     if sys.platform == 'darwin' and stamp[0] > PDF_CACHE_BYTES:
         raise Failure('size', f'Mac PDF preview supports files up to {PDF_CACHE_BYTES // 1024**2} MiB.')
     identity=hashlib.sha256((str(path)+str(stamp)).encode()).hexdigest()
@@ -1186,6 +1171,56 @@ def render_request(q, local, cache, home):
         shown(result)
     return result
 
+def note_path(root, key):
+    return root/'annotations'/(hashlib.sha256(key.encode('utf8')).hexdigest()+'.json')
+
+def stored_notes(root, request):
+    key=request.get('noteKey')
+    if isinstance(key,str):
+        with suppress(OSError):
+            path=note_path(root,key)
+            info=path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size<=2:
+                return False
+            # Empty digest records are tiny. Avoid reading an unbounded sidecar,
+            # or hashing an entire large PDF just to discover an empty list.
+            if info.st_size<=512:
+                with suppress(ValueError,UnicodeError,RecursionError):
+                    with path.open('rb') as stream:
+                        record=json.loads(stream.read(513))
+                    if isinstance(record,dict) and record.get('items')==[]:
+                        if not record.get('owner'):
+                            return False
+                        if not request.get('on') and os.name=='nt':
+                            owner=file_host.document_owner(Path(request['source']))
+                            return owner!=record['owner']
+                        # A remote Windows owner can have a case-specific sidecar.
+                        return bool(request.get('on'))
+            return True
+    return False
+
+def note_location(root, client, request):
+    key=request['key']
+    path=note_path(root,key)
+    data={'path':str(path)}
+    if 'source' in request:
+        source=request['source']
+        native_pdf=not client.on and os.name=='nt' and Path(source).suffix.lower()=='.pdf'
+        identity=client.request('note-identity',path=source,revision=request.get('revision'),
+                                verifyOnly=request.get('verifyOnly') is True,
+                                max_bytes=None if native_pdf else PDF_CACHE_BYTES)
+        # The selected host supplies content identifiers, never local save paths.
+        data['revision']=identity['revision']
+        if 'digest' in identity:
+            data['digest']=identity['digest']
+        if identity.get('owner'):
+            if not re.fullmatch('[a-f0-9]{64}',identity['owner']):
+                raise Failure('file','Invalid document identity.')
+            data['owner']=identity['owner']
+            data['variantPath']=str(note_path(root,key+'#'+data['owner']))
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    return data
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--hc',required=True);parser.add_argument('--home',required=True);parser.add_argument('--request',required=True)
@@ -1222,22 +1257,15 @@ def main():
             result=client.request('revision',path=q['source']) if q.get('on') else {'revision':list(file_revision(Path(q['source'])))}
             result['revision']=[str(number) for number in result['revision']]
         elif action=='annotation-store':
-            path=annotation_path(root,q['key'])
-            result={'path':str(path)}
-            if 'source' in q:
-                result.update(annotation_identity(client,q['source'],q.get('revision'),q.get('verifyOnly') is True))
-                if result.get('owner'):
-                    result['variantPath']=str(annotation_path(root,q['key']+'#'+result['owner']))
-            path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+            result=note_location(root,client,q)
         elif action=='annotation-clip':
             result=annotation_clip(Path(args.home),root,q)
         elif action=='text':
             result=client.request('text',path=q['source'])
-            if Path(q['source']).suffix.lower() in ('.htm', '.html'):
-                if result['text'] is not None:result['html']=HtmlPreview.render(result['text'])
-                if isinstance(q.get('noteKey'),str):result['hasAnnotations']=has_annotations(root,q['noteKey'])
-            rev=result['revision']
-            result['revision']=[str(number) for number in rev]
+            if Path(q['source']).suffix.lower() in ('.htm', '.html') and result['text'] is not None:
+                result['html'] = HtmlPreview.render(result['text'])
+            result['revision']=[str(number) for number in result['revision']]
+            result['hasAnnotations']=stored_notes(root,q)
         elif action=='upload':
             sweep_jobs(jobs)
             options=dict(overwrite=q.get('overwrite',False),progress=progress,control=control,resume=resume)
@@ -1308,8 +1336,8 @@ def main():
                 result=render_request(q,local,root/'pages',args.home)
             if not q.get('on') and revision!=file_revision(local):raise Failure('changed','File changed while opening')
             result['revision']=[str(number) for number in revision]
-            if action=='preview' and isinstance(q.get('noteKey'),str):
-                result['hasAnnotations']=has_annotations(root,q['noteKey'])
+            if action=='preview':
+                result['hasAnnotations']=stored_notes(root,q)
         elif action=='render':
             if mac_preview:
                 pdf_directory=root/'pdf'

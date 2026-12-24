@@ -11,10 +11,9 @@ import { DocumentPlay } from "./document-play.js";
 
 const modes = { ts:"js", tsx:"js", jsx:"js", ps1:"powershell", yml:"yaml", jsonc:"json", md:"markdown", htm:"html" };
 const POLL_MS = 2000;
+const NOTE_READ_ATTEMPTS = 3;
 const MIN_ZOOM = 0.5, MAX_ZOOM = 2, ZOOM_STEP = 0.25;
 const PAGE_LEFT = 12;
-const DOCUMENT_HEADER_HEIGHT = 42, PDF_NAV_HEIGHT = 40, PDF_STATUS_HEIGHT = 24;
-const NOTE_TOOLBAR_HEIGHT = 34, NOTE_TOOLBAR_STACKED_HEIGHT = 64;
 // Pages one helper run renders together, and how far it reads ahead once the screen is complete.
 const PAGE_BATCH = 3, PAGE_AHEAD = 2;
 // Rendered pages kept after they scroll away. The helper protects their bitmaps for ten minutes.
@@ -160,7 +159,9 @@ export class DocumentView extends View {
     this.docFocus = cx.focus_handle();
     if (checking() || !p.source) return;
     this.checkForChanges(cx);
-    this.changePoll=cx.timer.every(POLL_MS, tick => { if (this.isShown()) this.checkForChanges(tick); });
+    this.changePoll=cx.timer.every(POLL_MS,tick=>{
+      if (this.isShown() && appWindow()?.visible!==false) this.checkForChanges(tick);
+    });
   }
 
   isShown() {
@@ -172,9 +173,10 @@ export class DocumentView extends View {
 
   request(action, fields={}) {
     const {source,on} = this.document;
-    if ((action==="preview" && fields.sizes) || (action==="text" && this.isHtml))
-      fields={...fields,noteKey:DocumentAnnotations.key(this.document)};
-    return bridge({action,source,on,job:jobId(),...fields}).then(result => {
+    const request={action,source,on,job:jobId(),...fields};
+    if ((action==="text" && this.isHtml) || (action==="preview" && fields.sizes))
+      request.noteKey=DocumentAnnotations.key(this.document);
+    return bridge(request).then(result => {
       if (!result.ok) throw Object.assign(new Error(result.error || "File preview failed"),{code:result.code});
       return result;
     });
@@ -193,22 +195,15 @@ export class DocumentView extends View {
         if (this.revision || this.isHtml) {
           const revision = (await this.request("revision")).revision.join(":");
           const unchanged=revision===this.revision;
-          // The browser can still display a file when its source cannot be read as text.
-          if (this.isHtml && !unchanged) {
-            this.htmlFrame=null;
-            this.pausedFrame=null;
-            this.followNote=false;
-            this.htmlAttemptKey=null;
-            if (this.revision && this.playing) {
-              this.play.close();
-              if (!this.showSource) this.play.open(this.htmlViewport(),task);
-            }
-            this.revision=revision;
-            this.queueHtmlPreview(task);
+          if (!unchanged && (this.isHtml || this.document.mode==="pdf")) {
+            this.noteConfirmation=null;
+            if (this.isHtml) this.setHtmlRevision(revision,task);
+            else this.pendingPdfRevision=revision;
+            this.syncNotes(task,revision);
+            task.notify();
           }
+          if (unchanged && this.notes?.failures) this.syncNotes(task,revision,{retry:"poll"});
           if (unchanged && !(this.isHtml && this.documentWarning)) {
-            if (this.notes?.failures>0 && this.notes.failures<3 && !this.notes.loading)
-              this.notes.open(task,revision);
             this.pollDelay=Math.min(16000,(this.pollDelay || POLL_MS)*2);
             this.documentWarning = null;
             // The file is unchanged, but cached bitmaps expire while a tab is away: ask again for what is shown.
@@ -238,7 +233,7 @@ export class DocumentView extends View {
     });
   }
 
-  async readText(task) {
+  async readText(cx) {
     const {text,revision,html,hasAnnotations}=await this.request("text").catch(error=>{
       if (this.isHtml) {
         this.code?.release();
@@ -248,8 +243,10 @@ export class DocumentView extends View {
       throw error;
     });
     this.html = html ?? null;
-    this.revision=revision.join(":");
-    if (this.isHtml) this.syncNotes(task,hasAnnotations);
+    if (this.isHtml) {
+      this.setHtmlRevision(revision.join(":"),cx);
+      this.syncNotes(cx,this.revision,{hasAnnotations});
+    } else this.revision=revision.join(":");
     if (text === null || text.includes("\0")) {
       this.markdown=null;
       this.code?.release();
@@ -269,11 +266,28 @@ export class DocumentView extends View {
     this.textStatus = null;
   }
 
+  setHtmlRevision(revision,cx) {
+    if (revision===this.revision) return;
+    const restart=this.playing;
+    this.revision=revision;
+    this.noteConfirmation=null;
+    this.htmlFrame=null;
+    this.pausedFrame=null;
+    if (restart) {
+      this.play.close();
+      if (!this.showSource) this.play.open(this.htmlViewport(),cx);
+    }
+    this.queueHtmlPreview(cx);
+  }
+
   htmlViewport() {
     if (!this.htmlSize || !this.htmlSize.width || !this.htmlSize.height) return null;
     const zoom=Number(settings().zoom) || 1;
     const width=Math.max(1,Math.round(this.htmlSize.width/zoom));
-    const height=Math.max(1,Math.round(this.htmlSize.height/zoom));
+    // The annotation controls change the scrollable area without changing the page's CSS viewport.
+    const saved=this.annotationHtmlSize;
+    const available=saved?saved.height+this.height-saved.paneHeight:this.htmlSize.height;
+    const height=Math.max(1,Math.round(available/zoom));
     return {width,height,key:[width,height,this.revision].join("/")};
   }
 
@@ -327,29 +341,46 @@ export class DocumentView extends View {
     });
   }
 
-  syncNotes(cx,hasAnnotations) {
-    if (!hasAnnotations && !this.annotating && !this.notes?.all().length && !this.notes?.draft && !this.notes?.loading) return;
-    this.notes ||= new DocumentAnnotations(this.document,task=>{
-      this.docFocus?.focus();
-      if (this.document.mode==="pdf" && this.scroll.y>this.flow().maxY)
-        this.moveTo(this.scroll.x,this.flow().maxY,task);
-    });
-    if (this.notes.targetRevision!==this.revision) this.noteClearSnapshot=null;
-    this.notes.open(cx,this.revision);
-  }
-
   toggleNotes(cx) {
     if (this.annotating && !this.canLeaveNote()) return;
     if (this.listOpen) this.setNoteList(false,cx);
     this.annotating=!this.annotating;
+    this.annotationHtmlSize=this.annotating && this.htmlSize?{height:this.htmlSize.height,paneHeight:this.height}:null;
     this.selecting=false;
     this.selection=null;
     if (this.annotating) {
-      this.syncNotes(cx,true);
+      this.syncNotes(cx,this.pendingPdfRevision || this.revision,{retry:"manual"});
       this.pausedFrame=this.playing?this.play.frame:null;
-    } else this.notes.cancel(cx);
-    if (this.document.mode==="pdf") this.moveTo(this.scroll.x,this.scroll.y,cx);
-    else cx.notify();
+    } else this.notes?.cancel(cx);
+    cx.notify();
+  }
+
+  syncNotes(cx,revision,{retry,hasAnnotations}={}) {
+    if (typeof hasAnnotations==="boolean") this.hasAnnotations=hasAnnotations;
+    const notes=this.notes;
+    const stored=notes?.ready ? notes.all().length : this.hasAnnotations;
+    if (!revision || !(hasAnnotations || stored || this.annotating || notes?.draft || notes?.detachedText)) return;
+    if (revision===this.notesRevision) {
+      if (!retry || !notes?.failures || notes.loading || notes.saving) return;
+      if (retry==="poll" && this.noteReadAttempts>=NOTE_READ_ATTEMPTS) return;
+    } else this.noteReadAttempts=0;
+    if (revision!==this.notesRevision || retry==="poll") this.noteReadAttempts++;
+    this.notes ||= new DocumentAnnotations(this.document,task=>{
+      if (this.annotating) this.docFocus?.focus();
+      if (this.document.mode==="pdf" && this.scroll.y>this.flow().maxY)
+        this.moveTo(this.scroll.x,this.flow().maxY,task);
+    });
+    this.notesRevision=revision;
+    this.notes.open(cx,revision);
+  }
+
+  notesReady() {
+    return Boolean(this.notes?.ready && this.notesRevision===this.revision && !this.pendingPdfRevision);
+  }
+
+  notesStatus() {
+    if (!this.notes?.failures || this.notes.loading) return "주석을 불러오는 중…";
+    return this.noteReadAttempts>=NOTE_READ_ATTEMPTS?"주석 모드를 다시 열어 재시도하세요.":"주석을 다시 확인 중…";
   }
 
   togglePlay(cx) {
@@ -357,7 +388,8 @@ export class DocumentView extends View {
       if (!this.canLeaveNote()) return;
       this.setNoteList(false,cx);
       this.annotating=false;
-      this.notes.cancel(cx);
+      this.annotationHtmlSize=null;
+      this.notes?.cancel(cx);
     } else if (this.playing) {
       this.playing=false;
       this.play.close();
@@ -418,9 +450,11 @@ export class DocumentView extends View {
       .when(!live || this.annotating,el=>el.overflow_y_scrollbar().track_scroll(this.htmlNoteScroll))
       .when(live && !this.annotating,el=>el.overflow_hidden())
       .on_size_change((size,task)=>{
-        const before=this.htmlViewport();
+        const before=this.lastHtmlViewport;
         this.htmlSize=size;
+        if (this.annotating && size.height>0) this.annotationHtmlSize ||={height:size.height,paneHeight:this.height};
         const current=this.htmlViewport();
+        this.lastHtmlViewport=current;
         if (!live) this.queueHtmlPreview(task);
         else if (current && !this.play.error) {
           if (!this.play.session && !this.play.busy) this.play.open(current,task);
@@ -434,10 +468,10 @@ export class DocumentView extends View {
         this.play.close();this.play.open(this.htmlViewport(),task);task.notify();
       }));
     const frame=live?(this.annotating && this.pausedFrame || this.play.frame):this.htmlFrame;
-    if (frame && (!frame.revision || !this.revision || frame.revision.join(":")===this.revision)) {
+    if (frame) {
       const width=this.htmlViewport()?.width || frame.width,scale=width/frame.width,height=frame.height*scale;
       const img=image(frame.image).w(width).h(height).flex_none();
-      if (this.annotating) {
+      if (this.annotating && this.notesReady()) {
         const page=live?frame.pagePath:null;
         const box={key:page || this.document.source.split(/[\\/]/).pop(),
           left:-(frame.scrollX||0)*scale,top:-(frame.scrollY||0)*scale,
@@ -453,7 +487,7 @@ export class DocumentView extends View {
         });
         body.child(sheet);
         if (card) body.child(this.notes.card(card));
-      } else if (live) {
+      } else if (live && !this.annotating) {
         body.child(div().id("html-play-surface").relative().w(width).h(height).flex_none()
           .child(img).on_mouse_down("left",(_e,task)=>{this.docFocus.focus();task.stop_propagation();})
           .on_mouse_up("left",(e,task)=>{
@@ -480,10 +514,9 @@ export class DocumentView extends View {
 
   flow() {
     const scale = Number(settings().zoom) || 1;
-    const statusHeight=this.annotating?this.noteToolbarHeight():PDF_STATUS_HEIGHT;
-    const height=this.height/scale-DOCUMENT_HEADER_HEIGHT-PDF_NAV_HEIGHT-statusHeight;
-    const g=pageFlow(this.sizes,this.width/scale-this.listWidth(),Math.max(80,height),this.zoom);
-    if (this.annotating && this.notes.draft) g.maxY+=NOTE_HEIGHT+12;
+    const height=this.pdfViewportHeight ?? Math.max(0,this.height/scale-106);
+    const g=pageFlow(this.sizes,this.width/scale,height,this.zoom);
+    if (this.annotating && this.notesReady() && this.notes.draft) g.maxY+=NOTE_HEIGHT+12;
     return g;
   }
 
@@ -501,8 +534,11 @@ export class DocumentView extends View {
     // The user can keep scrolling while a changed document is being rendered.
     const [index,fraction] = this.pendingPosition?.anchor || this.anchor();
     this.requestVersion++;
-    this.revision = value.revision.join(":");
-    this.syncNotes(task,value.hasAnnotations);
+    const revision=value.revision.join(":");
+    if (this.revision!==revision) this.noteConfirmation=null;
+    this.revision=revision;
+    this.pendingPdfRevision=null;
+    this.syncNotes(task,revision,{hasAnnotations:value.hasAnnotations});
     this.cachedPdf = value.pdf;
     this.sizes = value.sizes;
     this.pages = new Map([[value.page,{...value,rasterWidth:width,at:Date.now()}]]);
@@ -672,7 +708,7 @@ export class DocumentView extends View {
 
   scrollTrack(g,t) {
     const length=g.viewportHeight-4;
-    const height=Math.max(30,length*g.viewportHeight/(g.viewportHeight+g.maxY));
+    const height=Math.min(length,Math.max(30,length*g.viewportHeight/(g.viewportHeight+g.maxY)));
     const travel=length-height;
     const top=2+this.scroll.y/g.maxY*travel;
     return div().id("pdf-scroll-track").absolute().right(0).top(0).w(15).h(g.viewportHeight)
@@ -821,31 +857,22 @@ export class DocumentView extends View {
     return view;
   }
 
-  listWidth() {
-    const width=this.width/(Number(settings().zoom)||1);
-    if (!this.listOpen || !this.annotating || this.showSource || width<600) return 0;
-    return Math.min(310,Math.max(230,Math.round(width/3)));
-  }
-
   setNoteList(open,cx) {
-    const anchor=this.document.mode==="pdf" ? this.anchor() : null;
     this.listOpen=open;
-    if (!open) this.noteClearSnapshot=null;
+    this.noteConfirmation=null;
     this.scrollDrag=null;
-    if (!anchor) { cx.notify(); return; }
-    const g=this.flow();
-    this.moveTo(this.scroll.x,restorePosition(g,...anchor),cx,g);
+    cx.notify();
   }
 
   canLeaveNote() {
-    if (this.notes.saving) return false;
-    if (!this.notes.draft || this.notes.input.value()===this.notes.draft.text) return true;
+    if (this.notes?.saving) return false;
+    if (!this.notes?.draft || this.notes.input.value()===this.notes.draft.text) return true;
     notify({title:"작성 중인 주석을 먼저 저장하거나 취소하세요.",level:"warning"});
     return false;
   }
 
   openNote(note,cx) {
-    if (!note || this.notes.saving) return;
+    if (!note || !this.notesReady() || this.notes.saving) return;
     const draft=this.notes.draft;
     const resume=draft && draft.id===note.id;
     if (!resume && !this.canLeaveNote()) return;
@@ -857,7 +884,6 @@ export class DocumentView extends View {
       notify({title:"현재 화면에서 주석 위치를 찾을 수 없습니다.",level:"warning"});
       return;
     }
-    if (!this.listWidth()) this.setNoteList(false,cx);
     if (resume) this.notes.focusDraft(cx);
     else this.notes.edit(note,true,cx);
     const rect=note.rect;
@@ -878,49 +904,19 @@ export class DocumentView extends View {
     }
   }
 
+  canClearNotes() {
+    return this.notesReady() && !this.notes.loading && !this.notes.saving && !this.notes.draft && !this.notes.detachedText;
+  }
+
   notePanel(t) {
-    const notes=this.notes, width=this.listWidth();
-    const items=notes.all();
-    const snapshot=this.noteClearSnapshot;
-    const panel=v_flex().id("annotation-list").h_full().flex_none().min_h(0)
-      .border_l(1).border_color(t.border).bg(t.surface);
-    if (width) panel.w(width);
-    else panel.w_full();
-    panel.child(h_flex().h(38).flex_none().items_center().px(8).gap(4).overflow_x_scroll()
-      .child(div().flex_1().min_w(0).truncate().font_semibold().child("주석 "+items.length+"개"))
-      .when(!snapshot,header=>header
-        .child(this.button("annotation-add","+ 추가",cx=>{
-          if (!this.canLeaveNote()) return;
-          notes.cancel(cx);
-          this.setNoteList(false,cx);
-          notify({title:"주석을 추가할 영역을 드래그하세요."});
-        },!notes.ready || notes.saving).flex_none())
-        .child(this.button("annotation-clear-all","전체 삭제",cx=>{
-          if (!notes.ready || !notes.all().length || !this.canLeaveNote()) return;
-          this.noteClearSnapshot=notes.all().slice();
-          this.docFocus?.focus();
-          cx.notify();
-        },!notes.ready || notes.saving || !items.length).flex_none()))
-      .child(this.button("annotation-list-close","×",cx=>this.setNoteList(false,cx))
-        .flex_none().tooltip("주석 목록 닫기")));
-    if (snapshot) return panel.child(v_flex().id("annotation-clear-confirmation")
-      .w_full().min_h(0).overflow_y_scrollbar().p(8).gap(6)
-      .child(div().child("현재 문서에 저장된 주석 "+snapshot.length+"개를 모두 삭제할까요?"))
-      .child(h_flex().w_full().gap(4).items_center().overflow_x_scroll()
-        .child(div().flex_1())
-        .child(this.button("annotation-clear-cancel","취소",cx=>{
-          this.noteClearSnapshot=null;
-          cx.notify();
-        }).flex_none())
-        .child(this.button("annotation-clear-confirm","전체 삭제",cx=>{
-          if (this.noteClearSnapshot!==snapshot || !notes.ready || !this.canLeaveNote()) return;
-          this.noteClearSnapshot=null;
-          if (notes.draft) notes.cancel(cx);
-          notes.clearAll(snapshot,cx);
-          cx.notify();
-        },notes.saving).flex_none().text_color(t.blocked))));
-    const list=v_flex().id("annotation-rows").flex_1().min_h(0).overflow_y_scrollbar().p(5).gap(3);
-    if (!items.length) list.child(div().p(10).text_color(t.muted).child(notes.ready?"저장된 주석이 없습니다.":notes.failures?"문서를 확인할 수 없습니다. 주석을 다시 열어 주세요.":"주석을 불러오는 중…"));
+    const notes=this.notes, ready=this.notesReady(), items=ready?notes.all():[];
+    const confirmation=this.noteConfirmation;
+    const canClear=this.canClearNotes() && items.length>0;
+    const listHeight=Math.min(160,Math.floor(this.height/(Number(settings().zoom)||1)*.24));
+    const panel=v_flex().id("annotation-list").w_full().flex_none().min_h(0)
+      .border_b(1).border_color(t.border).bg(t.surface);
+    const list=v_flex().id("annotation-rows").w_full().min_h(0).max_h(listHeight).overflow_y_scrollbar().p(5).gap(3);
+    if (!items.length) list.child(div().p(8).text_color(t.muted).child(ready?"저장된 주석이 없습니다.":this.notesStatus()));
     for (const note of items) {
       const label=typeof note.page==="number" ? (note.page+1)+"쪽" : String(note.page || "HTML").split(/[?#]/)[0].split(/[\\/]/).pop();
       const text=String(note.text ?? "");
@@ -931,54 +927,78 @@ export class DocumentView extends View {
           .child(div().text_size(11).text_color(t.muted).truncate().child("#"+note.number+" · "+label))
           .child(div().text_size(13).truncate().child(text.replace(/\s+/g," "))))
         .child(this.button("annotation-remove-"+note.id,"삭제",cx=>{
-          if (this.canLeaveNote()) notes.removeNote(note,cx);
+          if (this.notesReady() && this.canLeaveNote()) notes.removeNote(note,cx);
         },notes.saving).flex_none().text_size(12).tooltip("주석 #"+note.number+" 삭제")));
     }
-    return panel.child(list);
-  }
-
-  withNotes(content,t) {
-    if (!this.annotating || !this.listOpen) return content;
-    if (!this.listWidth()) return this.notePanel(t).flex_1();
-    return h_flex().w_full().flex_1().min_h(0)
-      .child(div().flex_1().min_w(0).h_full().flex().flex_col().child(content))
-      .child(this.notePanel(t));
-  }
-
-  noteToolbarHeight() {
-    return this.width/(Number(settings().zoom)||1)<400 ? NOTE_TOOLBAR_STACKED_HEIGHT : NOTE_TOOLBAR_HEIGHT;
+    return panel.child(h_flex().flex_none().flex_wrap().min_h(32).items_center().px(7).gap(3)
+      .child(div().flex_1().flex_basis(58).min_w(0).truncate().font_semibold().child("주석 "+items.length+"개"))
+      .when(!confirmation,row=>row
+        .child(this.button("annotation-add","+ 추가",cx=>{
+          if (!this.notesReady() || !this.canLeaveNote()) return;
+          notes.cancel(cx);
+          this.setNoteList(false,cx);
+          notify({title:"주석을 추가할 영역을 드래그하세요."});
+        },!ready || notes.saving).flex_none())
+        .child(this.button("annotation-clear-all","전체 삭제",cx=>{
+          if (!this.canClearNotes()) return;
+          const saved=notes.all();
+          if (!saved.length) return;
+          this.noteConfirmation={snapshot:JSON.stringify(saved),count:saved.length};
+          cx.notify();
+        },!canClear).flex_none().tooltip("작성 중인 주석을 저장하거나 취소한 뒤 전체 삭제할 수 있습니다.")))
+      .child(this.button("annotation-list-close","×",cx=>this.setNoteList(false,cx)).flex_none().tooltip("주석 목록 닫기")))
+      .when(Boolean(confirmation),el=>el.child(h_flex().flex_none().flex_wrap().items_center().px(7).gap(3).text_size(12)
+        .child(div().max_w_full().text_color(t.blocked).child("저장된 주석 "+confirmation.count+"개를 삭제할까요?"))
+        .child(this.button("annotation-clear-confirm","삭제",cx=>{
+          if (this.noteConfirmation!==confirmation || !this.canClearNotes()) return;
+          this.noteConfirmation=null;
+          notes.clearAll(confirmation.snapshot,cx);
+          cx.notify();
+        },!canClear).flex_none())
+        .child(this.button("annotation-clear-cancel","취소",cx=>{
+          this.noteConfirmation=null;
+          cx.notify();
+        }).flex_none())))
+      .child(list);
   }
 
   noteToolbar(t) {
-    const notes=this.notes, count=notes.all().length;
-    const height=this.noteToolbarHeight(), stacked=height===NOTE_TOOLBAR_STACKED_HEIGHT;
-    const button=el=>el.h(26).flex_none().px(7).py(0).flex().items_center().whitespace_nowrap().text_size(12);
-    const row=()=>h_flex().w_full().min_h(0).flex_1().items_center().px(8).gap(4).overflow_x_scroll();
-    const status=h_flex().min_w(0).flex_1().items_center().gap(4).overflow_x_scroll()
-      .when(Boolean(notes.draft),el=>el.child(button(this.button("annotation-resume","편집 중 #"+notes.draft.number,
-        cx=>this.openNote(notes.draft,cx))).tooltip("작성 중인 주석으로 이동 · Enter 저장 · Shift+Enter 줄바꿈")))
-      .when(Boolean(notes.detachedText),el=>el.child(button(this.button("annotation-copy-detached","초안 복사",cx=>{
-        if (!notes.detachedText) return;
-        cx.write_to_clipboard(notes.detachedText);
-        notes.detachedText=null;
+    const notes=this.notes, ready=this.notesReady(), all=ready?notes.all():[];
+    const draft=ready?notes.draft:null;
+    return h_flex().id("annotation-tools").w_full().flex_wrap().flex_none().gap(3).px(7).py(2)
+      .items_center().bg(t.chrome).text_size(11)
+      .child(this.button("annotation-list-toggle","주석 목록 "+all.length,cx=>this.setNoteList(!this.listOpen,cx))
+        .flex_none().bg(this.listOpen?t.selected:t.chrome).tooltip("주석 목록 열기 또는 닫기"))
+      .child((notes?notes.copyOptions():this.button("annotation-path-option","경로 제외",()=>{},true)).flex_none().max_w_full().truncate())
+      .child(this.button("annotation-copy-all","CLI용 복사",cx=>{
+        if (this.notesReady()) notes.copy(notes.all(),cx);
+      },!all.length).flex_none().tooltip("저장한 영역과 요청을 복사해 CLI에 붙여넣기"))
+      .when(Boolean(draft),row=>row.child(this.button("annotation-resume","편집 중 #"+draft.number,
+        cx=>this.openNote(draft,cx)).flex_none().tooltip("작성 중인 주석으로 이동 · Enter 저장 · Shift+Enter 줄바꿈")))
+      .when(!draft,row=>row.child(div().flex_1().flex_basis(110).min_w(0).truncate().text_color(t.muted)
+        .child(ready?"영역을 드래그하세요":this.notesStatus())));
+  }
+
+  noteRecovery(t) {
+    return h_flex().id("annotation-recovery").w_full().flex_wrap().flex_none().items_center().px(7).gap(3).bg(t.surface)
+      .child(div().max_w_full().text_color(t.blocked).child("문서 변경 전에 작성한 초안이 있습니다."))
+      .child(this.button("annotation-copy-draft","초안 복사",cx=>this.notes.copyDraft(cx)).flex_none())
+      .child(this.button("annotation-dismiss-draft","초안 닫기",cx=>{
+        this.notes.detachedText="";
         cx.notify();
-      })).tooltip("문서 변경 전에 작성하던 주석의 텍스트 복사")))
-      .when(!notes.draft && !notes.detachedText,el=>el.child(div().min_w(0).truncate().text_color(t.muted).text_size(11)
-        .child(stacked?"영역을 드래그하세요":"영역을 드래그하거나 번호가 있는 영역을 눌러 수정하세요")));
-    const list=button(this.button("annotation-list-toggle","주석 목록 "+count,cx=>this.setNoteList(!this.listOpen,cx)))
-      .bg(this.listOpen?t.selected:t.chrome).tooltip("주석 목록 열기 또는 닫기");
-    const paths=button(notes.copyOptions());
-    const copy=button(this.button("annotation-copy-all","CLI용 복사",cx=>notes.copy(notes.all(),cx),!count))
-      .tooltip("저장한 영역과 요청을 복사해 CLI에 붙여넣기");
-    const toolbar=v_flex().id("annotation-toolbar").w_full().h(height).flex_none()
-      .bg(t.chrome).border_b(1).border_color(t.border);
-    return stacked ? toolbar.child(row().child(status).child(list))
-      .child(row().child(div().flex_1()).child(paths).child(copy))
-      : toolbar.child(row().child(status).child(list).child(paths).child(copy));
+      }).flex_none());
+  }
+
+  resizePdfViewport(size,cx) {
+    const height=size.height/(Number(settings().zoom)||1);
+    if (height===this.pdfViewportHeight) return;
+    this.pdfViewportHeight=height;
+    this.scrollDrag=null;
+    this.moveTo(this.scroll.x,this.scroll.y,cx);
   }
 
   renderPage(cx) {
-    if (this.annotating) this.notes?.refresh(cx);
+    if (this.annotating && this.notesReady()) this.notes.refresh(cx);
     const t=theme(), {source,on,mode}=this.document;
     const isPdf=mode==="pdf", caption=source?.split(/[\\/]/).pop()||"Document";
     const g=this.flow(), index=pageAt(g,this.scroll.y+1), data=this.pages.get(index);
@@ -996,35 +1016,30 @@ export class DocumentView extends View {
         this.moveTo(this.scroll.x,restorePosition(this.flow(),...anchor),cx);
       })
       .track_focus(this.docFocus).on_key_down((e,cx)=>{
-        if (this.noteClearSnapshot && e.key?.toLowerCase()==="escape") {
-          this.noteClearSnapshot=null;
-          cx.stop_propagation();
-          cx.notify();
-          return;
-        }
-        if (this.annotating && this.notes.draft) return;
+        if (this.annotating && this.notes?.draft) return;
         if (isPdf) this.keyDocument(e,cx);
         else if (this.playing) this.sendPlayKey(e,cx);
       })
-      .child(h_flex().h(DOCUMENT_HEADER_HEIGHT).flex_none().px(10).gap(5).items_center().bg(t.chrome)
-        .child(div().flex_1().min_w(0).truncate().font_semibold().child(caption))
+      .child(h_flex().min_h(42).flex_none().flex_wrap().px(10).py(2).gap(5).items_center().bg(t.chrome)
+        .child(div().flex_1().flex_basis(52).min_w(0).truncate().font_semibold().child(caption))
         .when(hasHtml && !this.showSource,el=>el.child(this.button("html-play",this.playing && !this.annotating?"정지":"재생",cx=>this.togglePlay(cx))
           .flex_none().tooltip("HTML 재생 · 클릭, 입력 및 스크롤")))
         .when((isPdf || hasHtml) && !this.showSource,el=>el.child(this.button("document-annotate","주석",cx=>this.toggleNotes(cx))
           .flex_none().bg(this.annotating?"#235798":t.chrome).text_color(this.annotating?"#ffffff":t.foreground).tooltip("영역 주석")))
         .when(hasPreview,el=>el.child(this.button(hasHtml?"html-toggle":"markdown-toggle",this.showSource?"Preview":"Source",cx=>{
           this.showSource=!this.showSource;
-          this.noteClearSnapshot=null;
           if (!this.showSource && this.htmlError) this.htmlAttemptKey=null;
           cx.notify();
-        })))
-        .when(hasHtml,el=>el.child(this.button("html-open",on?"브라우저 미리보기":compact?"Browser":"Open in browser",cx=>this.openHtml(cx))
+        }).flex_none()))
+        .when(hasHtml,el=>el.child(this.button("html-open",compact?"Browser":on?"브라우저 미리보기":"Open in browser",cx=>this.openHtml(cx))
           .flex_none().tooltip(on?"기본 브라우저에서 스크립트 없이 보기 · 버튼과 메뉴는 탭의 재생으로 사용":"기본 브라우저에서 로컬 HTML 열기")))
         .when(!compact && (!hasHtml || g.viewportWidth>480),el=>el.child(this.button("document-download","Download",()=>this.job([{action:"download",source,on,job:jobId()}]),!source)))
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
-      .when((isPdf || hasHtml) && this.annotating && !this.showSource,el=>el.child(this.noteToolbar(t)))
-      .when(hasHtml && !this.showSource,el=>el.child(this.withNotes(this.htmlPreview(cx,t),t)))
+      .when(this.annotating && !this.showSource,el=>el.child(this.noteToolbar(t)))
+      .when(Boolean(this.notes?.detachedText),el=>el.child(this.noteRecovery(t)))
+      .when(this.annotating && this.listOpen && !this.showSource,el=>el.child(this.notePanel(t)))
+      .when(hasHtml && !this.showSource,el=>el.child(this.htmlPreview(cx,t)))
       .when(!isPdf && this.markdown && !this.showSource,el=>el.child(v_flex().id("markdown-preview").flex_1().min_h(0)
         .overflow_y_scrollbar().px(18).py(12).gap(8).children(this.markdown.map((block,i)=>
           TextView.markdown("markdown-block-"+i,block).selectable(true).scrollable(false).w_full()
@@ -1035,7 +1050,7 @@ export class DocumentView extends View {
       .when(!isPdf && !this.isPicture && (!hasPreview || this.showSource),el=>el.child(this.code ? Editor.new(this.code).flex_1().min_h(0)
         : div().p(12).text_color(t.dim).child(this.documentWarning||this.textStatus||"Loading file…")))
       .when(isPdf,el=>el
-        .child(h_flex().h(PDF_NAV_HEIGHT).flex_none().px(9).gap(4).items_center().bg(t.surface)
+        .child(h_flex().min_h(40).flex_none().flex_wrap().px(9).gap(4).items_center().bg(t.surface)
           .child(this.button("pdf-prev",compact?"‹":"‹ Prev",cx=>this.jump(index-1,cx),index===0))
           .child(div().text_color(t.muted).child(this.sizes.length?`${index+1} / ${this.sizes.length}`:"PDF"))
           .child(this.button("pdf-next",compact?"›":"Next ›",cx=>this.jump(index+1,cx),index>=this.sizes.length-1))
@@ -1044,13 +1059,14 @@ export class DocumentView extends View {
             .child(this.button("pdf-zoom-out","−",cx=>this.changeZoom(this.zoom-ZOOM_STEP,cx),this.zoom<=MIN_ZOOM))
             .child(this.button("pdf-fit",`${Math.round(this.zoom*100)}%`,cx=>this.changeZoom(1,cx)))
             .child(this.button("pdf-zoom-in","+",cx=>this.changeZoom(this.zoom+ZOOM_STEP,cx),this.zoom>=MAX_ZOOM))))
-        .child(this.withNotes(this.scrollEvents(div().id("pdf-scroll").relative().h(g.viewportHeight).flex_none().w_full().overflow_hidden(),g)
+        .child(this.scrollEvents(div().id("pdf-scroll").relative().flex_1().min_h(0).w_full().overflow_hidden(),g)
+          .on_size_change((size,cx)=>this.resizePdfViewport(size,cx))
           .on_scroll_wheel((event,cx)=>this.wheel(event,cx))
           .on_mouse_down("left",(event,cx)=>{if (!this.annotating)this.startSelection(event,cx);})
           .children(visiblePages(g,this.scroll.y).map(i=>this.pageImage(i,g.pages[i],t)))
-          .when(this.annotating,view=>this.pdfNotes(view,g))
-          .when(g.maxY>0,view=>view.child(this.scrollTrack(g,t))),t))
-        .when(!this.annotating,el=>el.child(div().h(PDF_STATUS_HEIGHT).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
+          .when(this.annotating && this.notesReady() && g.viewportHeight>0,view=>this.pdfNotes(view,g))
+          .when(g.maxY>0 && g.viewportHeight>4,view=>view.child(this.scrollTrack(g,t))))
+        .when(!this.annotating,el=>el.child(div().h(24).flex_none().px(12).text_size(11).truncate().text_color(this.documentWarning?t.blocked:t.muted)
           .child(this.documentWarning||(!data?"Loading PDF…":data.chars.some(item=>item.r)?"Drag to select text and copy":"No text layer on this page")))));
   }
 }
@@ -1069,7 +1085,7 @@ class GroupPage extends DocumentView {
   render(cx) { return this.renderPage(cx); }
   button(id,label,action,disabled=false) {
     const t=theme();
-    return div().id(id).px(9).py(5).rounded(5).text_color(disabled?t.dim:t.foreground)
+    return div().id(id).max_w_full().truncate().px(9).py(5).rounded(5).text_color(disabled?t.dim:t.foreground)
       .cursor_pointer().hover(el=>el.bg(disabled?t.surface:t.hover))
       .on_click((_e,cx)=>{if (!disabled) action(cx);}).child(label);
   }

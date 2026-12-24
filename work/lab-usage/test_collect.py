@@ -11,6 +11,18 @@ from unittest.mock import patch
 import collect
 
 class Limits(unittest.TestCase):
+    def test_reject_expired_or_invalid_headers_before_network(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'CODEX_HOME':directory}), \
+                patch.object(collect.sys,'platform','linux'), patch.object(collect.urllib.request,'build_opener') as build:
+            for invalid in ({'access_token':'fixture\nline'}, {'expiresAt':1},
+                            {'account_id':42}, {'account_id':'abc\r\ninvalid'}):
+                with self.subTest(case=list(invalid)):
+                    auth={'tokens':{'access_token':'fixture',**invalid}}
+                    (Path(directory)/'auth.json').write_text(json.dumps(auth))
+                    self.assertEqual(collect.collect('codex'),{'error':'구독 로그인 필요'})
+                    build.assert_not_called()
+                    build.reset_mock()
+
     def test_antigravity_reads_each_group_and_window_independently(self):
         report = ("Claude and GPT models\tWeekly Limit Remaining\t25%\t1970-01-01T00:00:00Z\n"
                   "Gemini Models\tFive Hour Limit Remaining\t87.25%\t2030-01-01T00:00:00Z\n"

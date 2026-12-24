@@ -227,6 +227,9 @@ def mac_codex_quota(home):
             stop_cli_group(process)
 
 
+def valid_header(value):
+    return isinstance(value,str) and bool(value) and value.isascii() and value.isprintable() and not any(c.isspace() for c in value)
+
 def collect(provider):
     try:
         if provider == 'antigravity':
@@ -251,14 +254,16 @@ def collect(provider):
         tokens = tokens if isinstance(tokens, dict) else {}
         token = tokens.get('access_token' if provider == 'codex' else 'accessToken')
         expires = tokens.get('expiresAt')
-        if not isinstance(token, str) or not token or (mac and number(expires) and expires <= time.time() * 1000):
+        account=tokens.get('account_id') if provider=='codex' else None
+        if (not valid_header(token) or (account is not None and not valid_header(account)) or
+                (number(expires) and expires <= time.time() * 1000)):
             if mac:
                 return fallback(home)
             return {'error': '구독 로그인 필요'}
         if provider == 'codex':
-            headers = {'Authorization': 'Bearer ' + token} if token else {}
-            if tokens.get('account_id'):
-                headers['ChatGPT-Account-Id'] = tokens['account_id']
+            headers = {'Authorization': 'Bearer ' + token}
+            if account:
+                headers['ChatGPT-Account-Id'] = account
         else:
             headers = {'Authorization': 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20'}
         headers['User-Agent'] = 'Herdr-Lab-Usage/1.0'

@@ -28,6 +28,41 @@ class LocalRemote:
         return value
 
 class Transfers(unittest.TestCase):
+    def test_transport_enforces_output_limits_and_keeps_small_replies(self):
+        def reply(program):
+            return bridge.run_transfer_call([sys.executable,'-I','-c',program],b'content',5,bridge.Control(),None)
+        self.assertEqual(reply('import sys;print(sys.stdin.read())').stdout.strip(),b'content')
+        for stream,count in [('stdout',9*1024**2),('stderr',128*1024)]:
+            with self.subTest(stream=stream), self.assertRaises(bridge.Failure):
+                reply(f'import sys;sys.{stream}.write("q"*{count})')
+
+    @unittest.skipIf(os.name=='nt','Uses a POSIX fixture launcher')
+    def test_host_key_failures_do_not_disclose_full_stderr(self):
+        cli=self.root/'fake-hc'
+        cli.write_text('#!/bin/sh\necho "Host key verification failed. user-private-path" >&2\nexit 1\n')
+        cli.chmod(0o700)
+        with self.assertRaises(bridge.Failure) as error:
+            bridge.RemoteClient('fixture',str(cli)).request('revision',path='doc')
+        self.assertEqual(error.exception.code,'host_key')
+        self.assertNotIn('user-private-path',str(error.exception))
+
+    def test_invalid_machine_never_reaches_core(self):
+        for name in ('--help','\tname','line\nend','  ',42):
+            with self.subTest(name=name), patch.object(subprocess,'run') as run:
+                run.return_value=subprocess.CompletedProcess([],0,b'{"ok":true}',b'')
+                with self.assertRaises(bridge.Failure):
+                    bridge.RemoteClient(name,'unused').request('revision',path='file.pdf')
+                run.assert_not_called()
+
+    def test_image_rejects_a_non_regular_source_before_reading(self):
+        with self.assertRaises(bridge.Failure):
+            bridge.render_image(self.local,self.downloads)
+
+    def test_windows_filetime_matches_unix_nanoseconds_with_zero_fallback(self):
+        stamp=getattr(bridge.file_host,'change_time_ns',lambda raw,fallback:raw)
+        self.assertEqual(stamp(0,15),15)
+        self.assertEqual(stamp(116444736000000001,15),100)
+
     def test_smaller_transport_recovers_without_publishing_partial_data(self):
         source=self.local/'large.bin'
         payload=os.urandom(bridge.CHUNK+312)
@@ -81,151 +116,6 @@ class Transfers(unittest.TestCase):
         self.assertIn('Read', result['html'])
         for omitted in ('hidden', 'Hidden title', 'color:red', 'unavailable.png', 'href=', 'iframe', 'script'):
             self.assertNotIn(omitted, result['html'])
-
-    def test_annotation_store_returns_full_content_identity(self):
-        source=self.local/'notes.pdf'
-        content=b'%PDF-fixture\n'+bytes(range(256))*9000
-        source.write_bytes(content)
-        current=':'.join(self.file_action('revision',source)['revision'])
-        store=self.file_action('annotation-store',source,key='fixture',revision=current)
-        legacy=self.in_process(action='annotation-store',key='fixture',job='d'*32)
-        if os.name=='nt':
-            self.assertEqual(store.pop('owner'),bridge.file_host.annotation_owner(source))
-            self.assertNotEqual(store.pop('variantPath'),store['path'])
-        self.assertEqual(store,dict(**legacy,digest=hashlib.sha256(content).hexdigest(),revision=current))
-        self.assertFalse(Path(store['path']).exists())
-
-    def test_annotation_detects_rewrite_with_preserved_mtime(self):
-        source=self.local/'same.pdf'
-        source.write_bytes(b'old')
-        stamp=source.stat()
-        rev=self.file_action('revision',source)['revision']
-        remote=self.client.request('revision',path=str(source))['revision']
-        time.sleep(0.02)
-        source.write_bytes(b'new')
-        os.utime(source,ns=(stamp.st_atime_ns,stamp.st_mtime_ns))
-        self.assertNotEqual(rev,self.file_action('revision',source)['revision'])
-        self.assertNotEqual(remote,self.client.request('revision',path=str(source))['revision'])
-        stale=self.file_action('annotation-store',source,key='fixture',revision=':'.join(rev),verifyOnly=True)
-        self.assertEqual(stale.get('code'),'changed')
-
-    def test_annotation_verify_only_checks_metadata(self):
-        source=self.local/'notes.html'
-        source.write_bytes(b'<p>First</p>')
-        current=':'.join(self.file_action('text',source)['revision'])
-        request=dict(action='annotation-store',source=str(source),key='fixture',job='d'*32,
-                     revision=current,verifyOnly=True)
-        original_open=os.open
-        def no_source_open(path,*args,**kwargs):
-            self.assertNotEqual(Path(path),source,'A metadata check opened the document')
-            return original_open(path,*args,**kwargs)
-        with patch.object(os,'open',side_effect=no_source_open),patch.object(Path,'open',side_effect=AssertionError):
-            result=self.in_process(**request)
-            self.assertEqual(result['revision'],current)
-            self.assertNotIn('digest',result)
-        source.write_bytes(b'<p>Replacement</p>')
-        for verify_only in (True,False):
-            with self.subTest(verify_only=verify_only),self.assertRaises(bridge.Failure) as caught:
-                self.in_process(**dict(request,verifyOnly=verify_only))
-            self.assertEqual(caught.exception.code,'changed')
-
-    def test_annotation_identity_rejects_change_during_local_hash(self):
-        source=self.local/'notes.pdf'
-        source.write_bytes(b'%PDF-fixture')
-        sha256=hashlib.sha256
-        class ChangingDigest:
-            def __init__(self):self.hash=sha256()
-            def update(self,data):
-                self.hash.update(data)
-                with source.open('ab') as stream:stream.write(b'updated')
-            def hexdigest(self):return self.hash.hexdigest()
-        with patch.object(hashlib,'sha256',side_effect=lambda *data:sha256(*data) if data else ChangingDigest()):
-            with self.assertRaises(bridge.Failure) as caught:
-                self.in_process(action='annotation-store',source=str(source),key='fixture',job='d'*32)
-        self.assertEqual(caught.exception.code,'changed')
-
-    def test_annotation_identity_rejects_directory_and_oversized_documents(self):
-        directory=self.local/'directory.pdf'
-        directory.mkdir()
-        result=self.file_action('annotation-store',directory,key='fixture')
-        self.assertFalse(result['ok'])
-        for name in ('large.pdf','large.html'):
-            with self.subTest(name=name):
-                source=self.local/name
-                with source.open('wb') as stream:stream.truncate(512*1024**2+1)
-                if sys.platform=='win32' and name.endswith('.pdf'):
-                    self.assertTrue(self.file_action('annotation-store',source,key='fixture',verifyOnly=True)['ok'])
-                else:
-                    self.assertEqual(self.file_action('annotation-store',source,key='fixture').get('code'),'size')
-
-    def test_remote_annotation_identity_hashes_on_the_host(self):
-        source=self.remote/'notes.pdf'
-        data=b'%PDF-fixture'
-        source.write_bytes(data)
-        current=':'.join(map(str,self.client.request('revision',path=str(source))['revision']))
-        calls=[]
-        def simulated_host(client, action, **fields):
-            self.assertEqual(client.on,'lab')
-            calls.append(action)
-            if action not in ('stat','revision','digest'):
-                self.fail(f'Unexpected host file content request: {action}')
-            return self.client.request(action,**fields)
-        request=dict(action='annotation-store',source=str(source),key='fixture',job='d'*32,on='lab')
-        with patch.object(bridge.RemoteClient,'request',simulated_host):
-            store=self.in_process(**request,revision=current)
-            self.assertEqual(store['digest'],hashlib.sha256(data).hexdigest())
-            self.assertEqual(store['revision'],current)
-            self.assertEqual(calls[-1],'digest')
-            calls.clear()
-            self.assertNotIn('digest',self.in_process(**request,revision=current,verifyOnly=True))
-            self.assertEqual(len(calls),1)
-            self.assertNotIn('digest',calls)
-
-    def test_remote_annotation_identity_rejects_change_before_host_hash(self):
-        source=self.remote/'notes.pdf'
-        source.write_bytes(b'%PDF-fixture')
-        def simulated_host(client,action,**fields):
-            if action=='digest':source.write_bytes(b'%PDF-replaced fixture')
-            return self.client.request(action,**fields)
-        with patch.object(bridge.RemoteClient,'request',simulated_host),self.assertRaises(bridge.Failure):
-            self.in_process(action='annotation-store',source=str(source),key='fixture',job='d'*32,on='lab')
-
-    def test_document_previews_report_existing_annotations_without_creating_files(self):
-        html=self.local/'notes.html'
-        html.write_bytes(b'<p>Notes</p>')
-        pdf=self.local/'notes.pdf'
-        pdf.write_bytes(b'%PDF-fixture')
-        cache=self.root/'data'/'personal-files'/'annotations'
-        def query(action,source,**fields):
-            return self.in_process(action=action,source=str(source),job='d'*32,**fields)
-        with patch.object(bridge,'render_request',side_effect=lambda *args:{}):
-            for action,source in (('text',html),('preview',pdf)):
-                with self.subTest(action=action):
-                    self.assertIs(query(action,source,noteKey='fixture').get('hasAnnotations'),False)
-                    self.assertFalse(cache.exists())
-                    path=Path(self.in_process(action='annotation-store',key='fixture',job='d'*32)['path'])
-                    try:
-                        for data,expected in ((b'',False),(b'[]',False),(b'[{"text":"note"}]',True)):
-                            path.write_bytes(data)
-                            self.assertIs(query(action,source,noteKey='fixture').get('hasAnnotations'),expected)
-                        self.assertNotIn('hasAnnotations',query(action,source))
-                    finally:
-                        path.unlink()
-                        cache.rmdir()
-
-    def test_remote_html_annotation_hint_uses_only_local_metadata(self):
-        source=self.remote/'notes.html'
-        source.write_bytes(b'<p>Notes</p>')
-        path=Path(self.in_process(action='annotation-store',key='fixture',job='d'*32)['path'])
-        path.write_bytes(b'[{"text":"note"}]')
-        calls=[]
-        def simulated_host(client,action,**fields):
-            calls.append(action)
-            return self.client.request(action,**fields)
-        with patch.object(bridge.RemoteClient,'request',simulated_host):
-            result=self.in_process(action='text',source=str(source),on='lab',noteKey='fixture',job='d'*32)
-        self.assertIs(result['hasAnnotations'],True)
-        self.assertEqual(calls,['text'])
 
     def test_cache_evicts_stale_generated_files_only(self):
         paths=[self.local/name for name in ('111.png','222.png','333.png','note.png')]
@@ -1344,6 +1234,132 @@ subprocess.run(sys.argv[-4:],input=request,check=True)
         self.assertEqual(os.getxattr(target,'system.posix_acl_access'),acl)
         self.assertEqual((target.stat().st_uid,target.stat().st_gid),(before.st_uid,before.st_gid))
         self.assertEqual(target.read_text(),'new')
+
+    def test_empty_note_header_does_not_trigger_another_digest(self):
+        doc=self.local/'test.html'
+        doc.write_bytes(b'abc')
+        request=dict(source=str(doc),job='a'*32)
+        path=Path(self.in_process(action='annotation-store',key='key',**request)['path'])
+        path.write_text(json.dumps({'digest':'a'*64,'items':[]}))
+        self.assertFalse(self.in_process(action='text',noteKey='key',**request)['hasAnnotations'])
+
+    def test_touch_preserves_remote_preview_cache_key(self):
+        src=self.local/'pdf'/('a'*64+'.pdf')
+        src.parent.mkdir()
+        src.write_bytes(b'%PDF')
+        cache=self.local/'pages'
+        observed=getattr(bridge,'render_version',lambda p,cache:bridge.file_revision(p))
+        before=observed(src,cache)
+        time.sleep(0.03)
+        bridge.mark_used(src)
+        self.assertEqual(before,observed(src,cache))
+        self.assertEqual(observed(src,self.remote/'other'),bridge.file_revision(src))
+
+    @unittest.skipIf(os.name=='nt','Requires unprivileged link creation')
+    def test_owner_follows_selected_name_when_link_is_retargeted(self):
+        doc=self.local/'current.pdf'
+        identify=getattr(bridge.file_host,'document_owner',lambda p:str(p.resolve(strict=True)))
+        names=[]
+        for writer in ('first.pdf','next.pdf'):
+            target=self.local/writer
+            target.write_bytes(b'abc')
+            doc.symlink_to(target)
+            names.append(identify(doc))
+            doc.unlink()
+        self.assertEqual(names[0],names[1])
+
+    def test_viewer_detects_overwrite_even_after_restoring_mtime(self):
+        doc=self.local/'paper.html'
+        doc.write_text('one')
+        first=doc.stat()
+        def read(action):
+            return self.in_process(action=action,source=str(doc),job='c'*32)['revision']
+        initial=read('text')
+        self.assertEqual(initial,read('revision'))
+        time.sleep(0.03)
+        doc.write_text('two')
+        os.utime(doc,ns=(first.st_atime_ns,first.st_mtime_ns))
+        self.assertNotEqual(initial,read('revision'))
+        self.assertEqual(read('revision'),read('text'))
+        self.assertEqual(len(self.client.request('stat',path=str(doc))['revision']),4)
+
+    def test_note_digest_compares_ctime_only_between_matching_stat_sources(self):
+        # CPython on Windows can report creation time for paths and change time
+        # for handles. A change between two observations of the handle still matters.
+        from types import SimpleNamespace
+        doc=self.local/'report.pdf'
+        doc.write_bytes(b'abc')
+        info=doc.stat()
+        attrs={key:getattr(info,key) for key in ('st_mode','st_size','st_dev','st_ino','st_mtime_ns')}
+        def handle(offset):
+            return SimpleNamespace(**attrs,st_ctime_ns=info.st_ctime_ns+offset)
+        with patch.object(os,'fstat',side_effect=[handle(100),handle(100)]):
+            result=bridge.file_host.note_identity(doc,{})
+            self.assertEqual(result['digest'],hashlib.sha256(b'abc').hexdigest())
+        with patch.object(os,'fstat',side_effect=[handle(100),handle(200)]):
+            with self.assertRaisesRegex(ValueError,'changed'):
+                bridge.file_host.note_identity(doc,{})
+
+    def test_document_notes_bind_to_bytes_and_check_revision_before_save(self):
+        doc=self.local/'원본.pdf'
+        data=b'abc' * 500000
+        doc.write_bytes(data)
+        fields=dict(action='annotation-store',job='a'*32,key='notes.pdf',source=str(doc))
+        stamp=':'.join(self.in_process(action='revision',source=str(doc),job='a'*32)['revision'])
+        first=self.in_process(**fields,revision=stamp)
+        self.assertEqual(first.get('digest'),hashlib.sha256(data).hexdigest())
+        self.assertEqual(first['revision'],stamp)
+        with patch.object(bridge.file_host.hashlib,'sha256',wraps=hashlib.sha256) as hashes:
+            check=self.in_process(**fields,revision=stamp,verifyOnly=True)
+            self.assertNotIn('digest',check)
+            self.assertFalse(any(not c.args for c in hashes.call_args_list))
+        st=doc.stat()
+        os.utime(doc,ns=(st.st_atime_ns,st.st_mtime_ns+3000000000))
+        again=self.in_process(**fields)
+        self.assertNotEqual(first['revision'],again['revision'])
+        self.assertEqual(first['digest'],again['digest'])
+        replacement=doc.with_suffix('.other')
+        replacement.write_bytes(b'def' * 500000)
+        replacement.replace(doc)
+        with self.assertRaises(bridge.Failure):
+            self.in_process(**fields,revision=again['revision'],verifyOnly=True)
+        changed=self.in_process(**fields)
+        self.assertNotEqual(first['digest'],changed['digest'])
+        self.assertEqual(first['path'],changed['path'])
+
+    def test_html_annotation_hint_and_full_source_on_remote_host(self):
+        doc=self.remote/'test.html'
+        data=b'<div>'+b'a'*800000+b'</div>'
+        doc.write_bytes(data)
+        base=dict(job='b'*32,source=str(doc))
+        key='remote-document'
+        view=self.in_process(**base,action='text',noteKey=key)
+        self.assertIs(view.get('hasAnnotations'),False)
+        path=Path(self.in_process(**base,action='annotation-store',key=key)['path'])
+        path.write_text('[{"text":"test"}]')
+        self.assertTrue(self.in_process(**base,action='text',noteKey=key)['hasAnnotations'])
+        remote=LocalRemote()
+        remote.on='test'
+        with patch.object(bridge,'RemoteClient',return_value=remote), patch.object(remote,'request',wraps=remote.request) as request:
+            preview=self.in_process(**base,action='text',on='test',noteKey=key)
+            request.reset_mock()
+            answer=self.in_process(**base,action='annotation-store',key=key,on='test',revision=':'.join(preview['revision']))
+            self.assertEqual(answer['digest'],hashlib.sha256(data).hexdigest())
+            self.assertNotIn('data',answer)
+            self.assertNotIn('text',answer)
+            self.assertEqual(request.call_count,1)
+        self.assertEqual(doc.read_bytes(),data)
+
+    def test_annotation_read_refuses_non_documents_and_unstable_data(self):
+        base=dict(action='annotation-store',job='a'*32,key='doc')
+        with self.assertRaises(bridge.Failure):
+            self.in_process(**base,source=str(self.local))
+        doc=self.local/'test.html'
+        doc.write_bytes(b'abc')
+        with patch.object(bridge,'PDF_CACHE_BYTES',2), self.assertRaises(bridge.Failure):
+            self.in_process(**base,source=str(doc))
+        expected=self.in_process(**base,source=str(doc))
+        self.assertEqual(expected.get('digest'),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
 
     def test_change_poll_answers_without_the_full_helper(self):
         source=self.local/'poll.pdf';source.write_bytes(b'12345')

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
-import { pageAt, pageFlow, restorePosition } from './document-flow.js';
+import { pageAt, pageFlow, restorePosition, visiblePages } from './document-flow.js';
 import { geometry, wheelPosition, hitChar, selectedText, selectionRects } from './pdf-geometry.js';
 const g=geometry({width:1200,height:900,appZoom:1.2,zoom:1,pdf:{width:600,height:1000}});
 assert.equal(g.width,970);
@@ -42,15 +42,16 @@ assert.deepEqual([...blocks('# title\n\n![alt](pic.png)\n<img src=x>')],['# titl
 assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<img>";\n~~~']);
 // Drive the HTML tab through its layout callback, capture, revision poll and toolbar.
 {
-  let revision='1', clock=1_000_000, textError=false;
-  const requests=[], timers=new Set(), jobs=new Set(), captures=[];
+  let revision='1', clock=1_000_000, textError=false, checkingViewer=false, hasAnnotations=false, failNotes=false, windowState;
+  const requests=[], timers=new Set(), jobs=new Set(), captures=[], openedNotes=[];
   const node=(kind, value)=>{
-    const data={kind,value,children:[],calls:{}};
+    const data={kind,value,nodes:[],calls:{}};
     const el=new Proxy(data,{get(target,key) {
       if (key in target) return target[key];
       return (...args)=>{
         if (key==='when') { if (args[0]) args[1](el); }
-        else if (key==='child') data.children.push(args[0]);
+        else if (key==='child') data.nodes.push(args[0]);
+        else if (key==='children') data.nodes.push(...args[0]);
         else data.calls[key]=args;
         return el;
       };
@@ -60,7 +61,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   const walk=(el,predicate)=>{
     if (!el || typeof el!=='object') return;
     if (predicate(el)) return el;
-    for (const child of el.children) { const found=walk(child,predicate); if(found) return found; }
+    for (const child of el.nodes) { const found=walk(child,predicate); if(found) return found; }
   };
   const byId=(tree,id)=>walk(tree,el=>el.calls.id?.[0]===id);
   const byKind=(tree,kind)=>walk(tree,el=>el.kind===kind);
@@ -70,15 +71,32 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
       case 'revision': return {ok:true,revision:[revision]};
       case 'text':
         if (textError) throw Error('Cannot decode text');
-        return {ok:true,revision:[revision],text:'<h1 class="hero">'+revision+'</h1>',html:'<h1>'+revision+'</h1>'};
+        return {ok:true,revision:[revision],hasAnnotations,text:'<h1 class="hero">'+revision+'</h1>',html:'<h1>'+revision+'</h1>'};
+      case 'preview':
+        return {ok:true,revision:[revision],hasAnnotations,page:0,sizes:[[600,800],[600,800]],chars:[],pdf:q.source};
       case 'html-preview': return new Promise(resolve=>captures.push(resolve));
       case 'html-open': return {ok:true};
       default: throw Error('Unexpected request '+q.action);
     }
   };
+  class Annotations {
+    constructor() { this.items=[]; this.clearRequests=[]; }
+    static key(doc) { return 'personal-files.notes.'+JSON.stringify([doc.on,doc.source]); }
+    open(_cx,rev) { openedNotes.push(rev); this.failures=Number(failNotes); this.ready=!failNotes; }
+    refresh() {}
+    all() { return this.items; }
+    cancel() { this.draft=null; }
+    clearAll(snapshot) { this.clearRequests.push(snapshot); }
+    copyOptions() { return node('button').id('annotation-path-option'); }
+    copy(notes) { this.copied=notes; }
+    copyDraft(cx) { cx.write_to_clipboard(this.detachedText); }
+    cardBox() { return null; }
+    surface(boxes,width,height) { return node('surface',{boxes,width,height}); }
+  }
   const Viewer=vm.runInNewContext(source+'\nGroupPage',{
-    View:class {}, checking:()=>false, focused:()=>({tab:'work'}),groupState:()=>({active:'doc'}),
-    theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,DocumentAnnotations:{key:()=> 'html-notes'},
+    View:class {}, checking:()=>checkingViewer, focused:()=>({tab:'work'}),groupState:()=>({active:'doc'}),appWindow:()=>windowState,
+    theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,restorePosition,visiblePages,
+    DocumentAnnotations:Annotations,NOTE_HEIGHT:116,notify() {},
     ScrollHandle:{new:()=>({})},Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
     image:path=>node('image',path),EditorState:{new:opts=>({...opts,release(){}})},
     Editor:{new:code=>node('editor',code.value)},TextView:{html:(_id,html)=>node('text',html)}
@@ -86,7 +104,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   const cx={timer:{
     after(_delay,fn) { const timer={fn,cancel(){ timers.delete(timer); }}; timers.add(timer); return timer; },
     every(_delay,fn) { cx.poll=fn; }
-  },spawn(fn) { const job=fn(cx); jobs.add(job); job.finally(()=>jobs.delete(job)); },
+  },spawn(fn) { const job=fn(cx); jobs.add(job); job.finally(()=>jobs.delete(job)); },write_to_clipboard(text) { cx.copied=text; },
     notify(){},focus_handle(){return {};}};
   const runTimers=()=>{for(const timer of [...timers]){timer.cancel();timer.fn(cx);}};
   const doc=new Viewer();
@@ -135,7 +153,6 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   await finish(png('saved',400,600));
   assert.equal(byKind(render(),'image').value,'data/files/saved.png');
   revision='3'; clock+=20000; cx.poll(cx); await Promise.all([...jobs]); render(); runTimers();
-  assert.equal(byKind(render(),'image'),undefined,'The old HTML image is hidden during a source change');
   assert.equal(captureCount(),5,'A visible preview refreshes on save at a fixed width');
   await finish({ok:false,error:'Edge unavailable'});
   assert.equal(byKind(render(),'text').value,'<h1>3</h1>','A failed browser render falls back to current readable HTML');
@@ -155,9 +172,141 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   await finish(png('browser-decoded',400,4000,'5',{truncated:true}));
   const clipped=render();
   assert.equal(byKind(clipped,'image').value,'data/files/browser-decoded.png');
-  assert.ok(walk(clipped,el=>el.children.some(child=>typeof child==='string' && /rest of this page/i.test(child))),
+  assert.ok(walk(clipped,el=>el.nodes.some(child=>typeof child==='string' && /rest of this page/i.test(child))),
     'A clipped page explains how to read past the bitmap limit');
   console.log('HTML viewport capture, save refresh, Source, browser action and readable fallback passed');
+
+  const actionsAbove = (tree, bodyId)=>{
+    const body=tree.nodes.findIndex(el=>byId(el,bodyId));
+    assert.ok(body>0,'The document viewport keeps its own row');
+    for (const id of ['annotation-list-toggle','annotation-path-option','annotation-copy-all']) {
+      assert.ok(tree.nodes.slice(1,body).some(el=>byId(el,id)),id+' is below the header and above the document');
+    }
+  };
+  click('document-annotate');
+  actionsAbove(render(),'html-preview');
+  assert.deepEqual(openedNotes,['5'],'Entering annotation mode opens the displayed revision');
+  assert.equal(requests.find(q=>q.action==='text').noteKey,'personal-files.notes.["lab","/reports/보고서.HTM"]');
+  assert.ok(requests.filter(q=>q.action==='html-preview').every(q=>!q.noteKey),'Resizing an unannotated preview only captures the HTML');
+  const firstNote={id:'1',number:1,page:'보고서.HTM',rect:{x:.1,y:.2,w:.3,h:.4},text:'first'};
+  const secondNote={...firstNote,id:'2',number:2,text:'from a second window'};
+  doc.notes.items=[firstNote];
+  click('annotation-copy-all');
+  assert.deepEqual(doc.notes.copied,[firstNote]);
+  click('annotation-list-toggle');
+  assert.ok(byId(render(),'html-preview'),'Opening the list leaves the document accessible');
+  resize(500,240); runTimers();
+  assert.equal(captureCount(),7,'Opening the list scrolls the existing HTML image without reflowing its viewport');
+  click('annotation-clear-all');
+  assert.ok(walk(render(),el=>el.nodes.some(child=>typeof child==='string' && /1개.*삭제/.test(child))),
+    'Confirmation identifies the count of the saved annotations being deleted');
+  click('annotation-clear-cancel');
+  assert.equal(doc.notes.clearRequests.length,0,'Cancellation never deletes saved annotations');
+  doc.notes.draft={...firstNote,saved:false};
+  doc.notes.input={value:()=> 'unsaved'};
+  click('annotation-clear-all');
+  assert.equal(byId(render(),'annotation-clear-confirm'),undefined,'An unsaved draft prevents bulk deletion');
+  doc.notes.draft=null;
+  doc.notes.saving=true;
+  click('annotation-clear-all');
+  assert.equal(byId(render(),'annotation-clear-confirm'),undefined,'An in-flight save prevents bulk deletion');
+  doc.notes.saving=false;
+  click('annotation-clear-all');
+  doc.notes.items=[firstNote,secondNote];
+  click('annotation-clear-confirm');
+  assert.deepEqual(doc.notes.clearRequests,[JSON.stringify([firstNote])],
+    'The store receives the original confirmation snapshot even if another window has added an annotation');
+  doc.notes.detachedText='unsaved work from the previous revision';
+  click('annotation-copy-draft');
+  assert.equal(cx.copied,doc.notes.detachedText);
+
+  checkingViewer=true;
+  const pdf=new Viewer();
+  pdf.initPage({source:'/reports/book.pdf',mode:'pdf'},cx);
+  pdf.queuePages=()=>{};
+  hasAnnotations=true;
+  await pdf.readPdf(cx);
+  assert.equal(requests.at(-1).noteKey,'personal-files.notes.[null,"/reports/book.pdf"]');
+  assert.deepEqual(openedNotes,['5','5'],'Saved annotations are checked even when mode is off');
+  await pdf.readPdf(cx);
+  assert.deepEqual(openedNotes,['5','5'],'Repeated reads of the same revision do not reopen saved annotations');
+  pdf.toggleNotes(cx);
+  const pdfRender=()=>pdf.renderPage(cx);
+  const pdfClick=id=>byId(pdfRender(),id).calls.on_click[0]({},cx);
+  const pdfResize=(width,height)=>byId(pdfRender(),'pdf-scroll').calls.on_size_change[0]({width,height},cx);
+  actionsAbove(pdfRender(),'pdf-scroll');
+  byId(pdfRender(),'file-document').calls.on_size_change[0]({width:240,height:500},cx);
+  assert.ok(walk(pdfRender(),el=>el.calls.flex_wrap && byId(el,'annotation-copy-all')),
+    'The annotation toolbar wraps at narrow pane widths');
+  pdfResize(240,307.5);
+  pdf.moveTo(0,pdf.flow().pages[1].top+10,cx);
+  const position=Array.from(pdf.anchor());
+  pdfClick('annotation-list-toggle');
+  pdfResize(240,142.5);
+  const body=byId(pdfRender(),'pdf-scroll'), surface=byKind(body,'surface');
+  assert.equal(surface.value.height,114,'PDF coordinates track the measured height after wrapping and opening the list');
+  assert.equal(surface.value.width,192,'PDF hit targets keep the full pane width');
+  assert.equal(byId(body,'pdf-scroll-track').calls.h[0],114,'The scrollbar and annotation surface use the same available height');
+  assert.deepEqual(Array.from(pdf.anchor()),position,'Toggling the list preserves the visible page anchor');
+  assert.ok(byId(pdfRender(),'annotation-rows').calls.overflow_y_scrollbar,'The list can scroll independently');
+  revision='6';
+  await pdf.readPdf(cx);
+  assert.deepEqual(openedNotes,['5','5','6'],'A new document revision reopens annotations once');
+  pdf.toggleNotes(cx);
+  revision='7'; failNotes=true; clock+=20000;
+  pdf.checkForChanges(cx); await Promise.all([...jobs]);
+  assert.equal(pdf.notes.failures,1);
+  failNotes=false; clock+=20000;
+  pdf.checkForChanges(cx); await Promise.all([...jobs]);
+  assert.deepEqual(openedNotes.slice(-2),['7','7'],'A transient annotation read failure is retried with the mode closed');
+  const noteReads=openedNotes.length;
+  hasAnnotations=false; revision='8'; clock+=20000;
+  pdf.checkForChanges(cx); await Promise.all([...jobs]);
+  assert.equal(openedNotes.length,noteReads,'A previously cleared annotation store does not check unchanged or replacement bytes');
+
+  const pollPdf=async()=>{
+    clock+=20000;
+    pdf.checkForChanges(cx);
+    await Promise.all([...jobs]);
+  };
+  hasAnnotations=true; failNotes=true; revision='9';
+  for (let i=0;i<8;i++) await pollPdf();
+  assert.equal(openedNotes.filter(r=>r==='9').length,3,'Persistent annotation failures stop automatic reads after three attempts');
+  failNotes=false;
+  pdf.toggleNotes(cx);
+  assert.equal(openedNotes.filter(r=>r==='9').length,4,'Manually reopening annotations retries the same bytes');
+  assert.ok(pdf.notes.ready,'A manual retry can recover the annotation store');
+  pdf.toggleNotes(cx);
+  failNotes=true; revision='10';
+  for (let i=0;i<8;i++) await pollPdf();
+  assert.equal(openedNotes.filter(r=>r==='10').length,3,'A new revision gets its own finite retry budget');
+  failNotes=false; revision='11';
+  await pollPdf();
+  assert.ok(pdf.notes.ready,'Changing the document resumes annotation loading after an exhausted budget');
+
+  doc.playing=true;
+  const playCommands=[];
+  doc.play={session:'play',frame:png('old-play-frame',400,300,'5'),close() { this.frame=null; },open() {},
+    push(command) { playCommands.push(command); }};
+  doc.pausedFrame=doc.play.frame;
+  assert.equal(byKind(render(),'image').value,'data/files/old-play-frame.png');
+  byId(render(),'file-document').calls.on_size_change[0]({width:doc.width,height:doc.height+80},cx);
+  resize(500,320);
+  assert.deepEqual(playCommands.map(q=>[q.op,q.width,q.height]),[['resize',400,424]],
+    'Making the pane taller updates live HTML even though opening the annotation list did not');
+  textError=false; clock+=20000;
+  cx.poll(cx); await Promise.all([...jobs]);
+  assert.equal(byKind(render(),'image'),undefined,'A live HTML frame from the previous revision is removed before the new capture');
+  assert.equal(byKind(render(),'surface'),undefined,'The viewer cannot attach annotations to a stale live frame');
+  const fileRequests=requests.length;
+  windowState={visible:false}; clock+=20000;
+  cx.poll(cx); await Promise.all([...jobs]);
+  assert.equal(requests.length,fileRequests,'A hidden window suspends periodic document polling');
+  windowState={visible:true};
+  cx.poll(cx); await Promise.all([...jobs]);
+  assert.equal(requests.at(-1).action,'revision');
+  assert.ok(requests.length>fileRequests,'Document polling resumes when the window is shown again');
+  console.log('Annotation toolbar order, PDF viewport geometry, revision binding, bulk-delete confirmation and draft recovery passed');
 }
 const DocumentView = vm.runInNewContext(source + '\nDocumentView', {
   View: class {}, settings: () => ({zoom: appZoom}), pageAt, pageFlow, restorePosition, wheelPosition

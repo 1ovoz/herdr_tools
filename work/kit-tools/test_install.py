@@ -298,6 +298,7 @@ class Reinstall(unittest.TestCase):
             self.assertEqual(kit.read_json(layout_path), layout)
 
     def test_199_upgrade_preserves_user_layout_and_only_migrates_old_usage_defaults(self):
+        self.assertEqual(kit.VERSION,'1.9.9')
         self.install(('usage', 'transfer'))
         path = self.profile/'layouts/herdr-mod-kit.json'
         original = kit.read_json(path)
@@ -318,9 +319,9 @@ class Reinstall(unittest.TestCase):
                 before = path.read_bytes()
                 kit.write_json(self.state_file, {**state, 'version': previous})
 
-                with patch.object(kit, 'VERSION', '1.9.9'):
+                with self.subTest(target=kit.VERSION):
                     self.install(None)
-                    label['version'] = '1.9.9'
+                    label['version'] = kit.VERSION
                     if previous in ('1.9.4', '1.9.5'):
                         status['size'], usage['size'], usage['min'] = {'px': 30}, {'weight': 6}, 80
                     self.assertEqual(kit.read_json(path), layout)

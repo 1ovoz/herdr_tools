@@ -6,12 +6,19 @@ import { bridge, jobId } from "./actions.js";
 const BLUE="#087ffa", CARD="#292b30", INK="#f3f5f7";
 const EDITOR_CONTEXT="HerdrKitAnnotation", SAVE_ACTION="herdr-kit-annotation-save";
 const NEWLINE_ACTION="herdr-kit-annotation-newline", CANCEL_ACTION="herdr-kit-annotation-cancel";
+const STORE_LIMIT=1024*1024;
+const DIGEST=/^[a-f0-9]{64}$/i;
 let editorKeysBound=false;
 export const NOTE_HEIGHT=116;
 
-function documentKey({source,on}) {
-  const path=/^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(source) ? source.replace(/\\/g,"/").toLowerCase() : source;
-  return "personal-files.notes."+JSON.stringify([on ?? null,path]);
+function decodeStore(text) {
+  if (text===null) return {items:[]};
+  const value=JSON.parse(text);
+  if (Array.isArray(value)) return {items:value,legacy:true};
+  if (Array.isArray(value?.items) && typeof value.digest==="string" && DIGEST.test(value.digest) &&
+      (value.owner===undefined || typeof value.owner==="string"))
+    return {items:value.items,digest:value.digest.toLowerCase(),owner:value.owner};
+  throw new Error("저장된 주석의 형식을 읽을 수 없습니다.");
 }
 
 function localPoint(event) {
@@ -63,152 +70,180 @@ function action(id,label,click,primary=false,disabled=false) {
 }
 
 export class DocumentAnnotations {
+  static key({source,on}) {
+    const path=/^(?:[a-z]:[\\/]|\\\\|\/\/)/i.test(source) ? source.replace(/\\/g,"/").toLowerCase() : source;
+    return "personal-files.notes."+JSON.stringify([on ?? null,path]);
+  }
   constructor(doc,onClose) {
     this.onClose=onClose;
     this.doc=doc;
-    this.storage=documentKey(doc);
+    this.storage=DocumentAnnotations.key(doc);
     this.items=[];
-    this.failures=0;
     this.includePaths=false;
+    this.detachedText="";
+    this.failures=0;
   }
-  static key(doc) { return documentKey(doc); }
-
-  async identity(revision,verifyOnly=false) {
-    const {source,on}=this.doc;
-    const store=await bridge({action:"annotation-store",job:jobId(),key:this.storage,source,on,revision,verifyOnly});
-    if (!store.ok || !store.path || !store.revision || (revision && revision!==store.revision) ||
-        (!verifyOnly && !/^[a-f0-9]{64}$/.test(store.digest || "")))
-      throw new Error(store.error || "문서 변경 여부를 확인할 수 없습니다.");
-    return store;
-  }
-
-  open(cx,revision=this.targetRevision) {
-    if (revision!==this.targetRevision) this.failures=0;
-    this.targetRevision=revision;
-    if (this.loading || this.saving) { this.pendingOpen=true; return; }
-    const known=this.digest && revision===this.revision;
-    if (this.ready && known && this.seen===shared(this.revisionKey)) return;
-    this.loading=true;
+  open(cx,revision) {
+    revision ||= this.pendingOpen?.revision || this.binding?.revision;
+    if (this.pendingOpen && this.pendingOpen.revision===revision) return;
+    if (this.ready && revision===this.binding.revision && this.seen===shared(this.revisionKey)) return;
+    // A newer request invalidates an in-flight read or the pending write check.
+    this.pendingOpen={revision};
     this.ready=false;
-    this.items=[];
-    this.drag=null;
+    this.load(cx);
+  }
+  load(cx) {
+    if (this.loading || this.saving) return;
+    this.loading=true;
     cx.spawn(async task=>{
       try {
-        const store=known ? this : await this.identity(revision);
-        if (this.targetRevision!==revision) return;
-        this.path=store.path;
-        this.owner=store.owner;
-        let original,saved;
-        for (let attempt=0;attempt<2;attempt++) {
-          this.revisionKey="herdr-kit.notes-revision."+this.path.split(/[\\/]/).pop();
-          this.seen=shared(this.revisionKey);
-          original=await readTextFile(this.path);
-          saved=this.decode(original);
-          if (!saved.owner || saved.owner===this.owner) break;
-          // An older Windows path key was folded to lowercase. Another file may own it.
-          if (!store.variantPath || attempt) throw new Error("다른 문서에 연결된 주석입니다.");
-          this.path=store.variantPath;
-        }
-        const replaced=saved.items.length && saved.digest && saved.digest!==store.digest;
-        const legacy=shared(this.storage);
-        const migrate=Array.isArray(legacy) && legacy.length>0;
-        let rows=replaced ? [] : saved.items;
-        if (migrate && !replaced) {
-          const ids=new Set(rows.map(row=>row.id));
-          rows=[...rows,...legacy.filter(row=>!ids.has(row.id))];
-        }
-        // Old arrays have no record of the original bytes. Adopt them once.
-        // Never retry a destructive migration against another window's newer data.
-        if (replaced || migrate || (!saved.digest && rows.length)) {
-          const verified=await this.identity(store.revision,true);
-          if (verified.owner!==store.owner) throw new Error("문서 위치가 변경됐습니다.");
-          if (this.targetRevision!==revision) return;
+        while (this.pendingOpen) {
+          const request=this.pendingOpen;
+          const current=()=>this.pendingOpen===request;
           try {
-            await this.write(rows,store.digest,original);
-            if (migrate) setShared(this.storage,null);
+            const binding=this.binding && this.binding.revision===request.revision?
+              this.binding:await this.sourceStore(request.revision,false);
+            if (!current()) continue;
+            let legacy;
+            const state=await this.transact(binding,current,({path,original,record})=>{
+              const changed=record.digest && record.digest!==binding.digest;
+              // Shared rows are only eligible before the original store is bound to a document.
+              legacy=!record.digest && path===binding.path?shared(this.storage):null;
+              if (changed) return [];
+              if (Array.isArray(legacy) && legacy.length) {
+                const known=new Set(record.items.map(note=>note.id));
+                return [...record.items,...legacy.filter(note=>!known.has(note.id))];
+              }
+              if (original!==null && (record.legacy || record.owner!==binding.owner)) return record.items;
+            },true);
+            if (!current()) continue;
+            if (!state.deferredLegacy && Array.isArray(legacy) &&
+                JSON.stringify(shared(this.storage))===JSON.stringify(legacy))
+              setShared(this.storage,null);
+            if (state.deferredLegacy && !this.deferredLegacy)
+              notify({title:"이전 주석 형식을 유지했습니다",
+                body:"저장 용량이 부족합니다. 주석을 삭제하거나 내용을 줄이면 새 형식으로 저장됩니다.",level:"warning"});
+            if (this.binding && this.binding.digest!==binding.digest) {
+              const text=this.draft?this.input.value():"";
+              if (text) this.detachedText=[this.detachedText,text].filter(Boolean).join("\n\n");
+              this.cancel(task);
+            }
+            this.binding=binding;
+            this.publish(state);
+            this.failures=0;
+            this.ready=true;
           } catch (error) {
-            // Previously valid arrays may not have room for the new header.
-            if (!error.capacity || saved.digest || migrate) throw error;
-            notify({title:"주석 용량이 가득 찼습니다. 일부를 삭제하면 문서 변경 감지가 적용됩니다.",level:"warning"});
+            if (!current()) continue;
+            this.failures++;
+            if (this.failures===1)
+              notify({title:"주석을 읽을 수 없습니다",body:String(error),level:"warning"});
           }
-        }
-        if (this.targetRevision!==revision) return;
-        if (this.digest && this.digest!==store.digest && this.draft) {
-          if (this.input.value()!==this.draft.text && this.input.value().trim()) {
-            this.detachedText=this.input.value();
-            notify({title:"문서가 변경됐습니다. 초안 복사로 작성 중이던 내용을 가져올 수 있습니다."});
-          }
-          this.cancel(task);
-        }
-        this.digest=store.digest;
-        this.revision=store.revision;
-        this.targetRevision=this.revision;
-        this.items=rows;
-        this.ready=true;
-        this.failures=0;
-      } catch (error) {
-        if (this.targetRevision===revision) {
-          this.failures++;
-          if (this.failures===1) notify({title:"주석을 읽을 수 없습니다",body:String(error),level:"warning"});
+          if (current()) this.pendingOpen=null;
         }
       } finally {
         this.loading=false;
-        this.finish(task);
+        task.notify();
       }
     });
   }
-  finish(cx) {
-    if (this.pendingOpen) {
-      this.pendingOpen=false;
-      this.open(cx);
-    }
-    cx.notify();
-  }
   refresh(cx) {
-    if (this.ready && !this.loading && !this.saving && this.seen!==shared(this.revisionKey)) this.open(cx);
+    if (this.ready && !this.loading && !this.saving && this.seen!==shared(this.revisionKey))
+      this.open(cx,this.binding.revision);
   }
-  decode(original) {
-    const value=JSON.parse(original ?? "[]");
-    if (Array.isArray(value)) return {items:value};
-    if (!Array.isArray(value?.items) || !/^[a-f0-9]{64}$/.test(value.digest))
-      throw new Error("주석 파일 형식을 확인할 수 없습니다.");
-    return value;
+  async sourceStore(revision,verifyOnly) {
+    const result=await bridge({action:"annotation-store",job:jobId(),key:this.storage,
+      source:this.doc.source,on:this.doc.on,revision,verifyOnly});
+    if (!result.ok || !result.path || typeof result.revision!=="string" ||
+        (revision && revision!==result.revision) ||
+        (!verifyOnly && (typeof result.digest!=="string" || !DIGEST.test(result.digest))))
+      throw new Error(result.error || "문서의 현재 내용을 확인할 수 없습니다. 다시 열어 확인하세요.");
+    if (!verifyOnly) result.digest=result.digest.toLowerCase();
+    return result;
   }
-  async write(items,digest,original) {
-    // Keep only the ownership marker on Windows when the last row is removed.
-    const text=items.length || this.owner ? JSON.stringify({owner:this.owner,digest,items}) : "[]";
-    if (encodeURIComponent(text).replace(/%[0-9a-f]{2}/gi,"x").length>1048576)
-      throw Object.assign(new Error("이 문서의 주석 저장 용량을 초과했습니다."),{capacity:true});
-    await writeTextFile(this.path,text,original);
-    this.seen=jobId();
-    setShared(this.revisionKey,this.seen);
+  async readStore(path) {
+    const revisionKey="herdr-kit.notes-revision."+path.split(/[\\/]/).pop();
+    const seen=shared(revisionKey);
+    const original=await readTextFile(path);
+    const record=decodeStore(original);
+    if (record.legacy && this.deferredLegacy && path===this.path) {
+      record.digest=this.binding.digest;
+      record.owner=this.binding.owner;
+    }
+    return {path,revisionKey,seen,original,record};
   }
-  async change(update) {
+  async transact(binding,current,update,allowDeferredLegacy=false) {
     for (let attempt=0;attempt<3;attempt++) {
-      const original=await readTextFile(this.path);
-      const saved=this.decode(original);
-      if ((saved.owner && saved.owner!==this.owner) || (saved.items.length && saved.digest && saved.digest!==this.digest))
-        throw new Error("문서가 변경됐습니다. 주석을 다시 열어 확인하세요.");
-      const next=update(saved.items);
-      // Stat only. A stale editor must not revive notes after another view cleared them.
-      const verified=await this.identity(this.revision,true);
-      if (verified.owner!==this.owner || this.targetRevision!==this.revision) throw new Error("문서가 변경됐습니다.");
-      try { await this.write(next,this.digest,original); }
-      catch (error) { if (attempt===2 || error.capacity) throw error; continue; }
-      this.items=next;
-      return;
+      let state=await this.readStore(binding.path);
+      if (state.record.owner && state.record.owner!==binding.owner) {
+        if (!binding.variantPath) throw new Error("이 문서의 주석 저장 위치를 확인할 수 없습니다.");
+        state=await this.readStore(binding.variantPath);
+        if (state.record.owner && state.record.owner!==binding.owner)
+          throw new Error("이 문서의 주석 저장 위치를 확인할 수 없습니다.");
+      }
+      if (!current()) return;
+      const items=update(state);
+      if (items===undefined) return {...state,items:state.record.items};
+      const text=JSON.stringify({owner:binding.owner,digest:binding.digest,items});
+      const overLimit=text.length>STORE_LIMIT || encodeURIComponent(text).replace(/%[0-9a-f]{2}/gi,"x").length>STORE_LIMIT;
+      if (overLimit && !(allowDeferredLegacy && state.record.legacy))
+        throw new Error("이 문서의 주석 저장 용량을 초과했습니다.");
+      const verified=await this.sourceStore(binding.revision,true);
+      if (!current()) return;
+      if (verified.path!==binding.path || verified.owner!==binding.owner || verified.variantPath!==binding.variantPath)
+        throw new Error("이 문서의 주석 저장 위치가 바뀌었습니다. 다시 열어 확인하세요.");
+      if (overLimit) return {...state,items:state.record.items,deferredLegacy:true};
+      // Another window can edit the sidecar while the source check is running.
+      try { await writeTextFile(state.path,text,state.original); }
+      catch (error) { if (attempt===2) throw error; continue; }
+      const seen=jobId();
+      setShared(state.revisionKey,seen);
+      return {...state,seen,items};
     }
   }
-  commit(update,cx,closingDraft,failureTitle="주석을 저장할 수 없습니다") {
+  publish({path,revisionKey,seen,items,deferredLegacy=false}) {
+    this.path=path;
+    this.revisionKey=revisionKey;
+    this.seen=seen;
+    this.items=items;
+    this.deferredLegacy=deferredLegacy;
+  }
+  commit(update,cx,afterWrite,failureTitle="주석을 저장할 수 없습니다") {
     if (!this.ready || this.saving) return;
+    const binding=this.binding;
+    const current=()=>!this.pendingOpen && this.binding===binding;
     this.saving=true;
     cx.spawn(async task=>{
       try {
-        await this.change(update);
-        if (closingDraft && this.draft===closingDraft) this.cancel(task);
-      } catch (error) { notify({title:failureTitle,body:String(error),level:"warning"}); }
-      finally { this.saving=false; this.finish(task); }
+        const state=await this.transact(binding,current,({record})=>{
+          if (record.digest && record.digest!==binding.digest)
+            throw new Error("다른 창에서 문서가 변경되었습니다. 다시 열어 확인하세요.");
+          return update(record.items);
+        });
+        if (state) {
+          if (current()) this.publish(state);
+          // A queued reload still needs the editor to acknowledge the completed write.
+          afterWrite?.(state.items,task);
+        }
+      } catch (error) {
+        if (current()) notify({title:failureTitle,body:String(error),level:"warning"});
+      } finally {
+        this.saving=false;
+        if (this.pendingOpen) this.load(task);
+        task.notify();
+      }
     });
+  }
+  clearAll(snapshot,cx) {
+    this.commit(rows=>{
+      if (JSON.stringify(rows)!==snapshot)
+        throw new Error("다른 창에서 주석을 변경했습니다. 목록을 확인한 뒤 다시 시도하세요.");
+      return [];
+    },cx,null,"주석을 모두 삭제할 수 없습니다");
+  }
+  copyDraft(cx) {
+    if (!this.detachedText) return;
+    cx.write_to_clipboard(this.detachedText);
+    notify({title:"초안을 복사했습니다"});
   }
   all() { return this.items; }
   nextNumber() { return this.all().reduce((n,note)=>Math.max(n,note.number),0)+1; }
@@ -246,6 +281,7 @@ export class DocumentAnnotations {
     else cx.notify();
   }
   edit(note,saved,cx) {
+    if (!this.ready) return;
     if (!this.input) {
       this.input=TextareaState.new({rows:2,placeholder:"변경 사항을 설명하거나 질문하세요…"});
       this.input.set_soft_wrap(true);
@@ -272,7 +308,7 @@ export class DocumentAnnotations {
     cx.timer.after(30,()=>{if (this.draft===draft) this.input.focus();});
   }
   save(cx) {
-    const text=this.input?.value().trim();
+    const typed=this.input?.value(), text=typed?.trim();
     if (!text || !this.draft) return;
     const draft=this.draft, {saved,...note}=draft;
     this.commit(rows=>{
@@ -284,7 +320,11 @@ export class DocumentAnnotations {
       const updated={...note,text};
       if (!saved) updated.number=rows.reduce((max,n)=>Math.max(max,n.number),0)+1;
       return saved?rows.map(n=>n.id===note.id?updated:n):[...rows,updated];
-    },cx,draft);
+    },cx,(rows,task)=>{
+      if (this.draft!==draft) return;
+      if (this.input.value()===typed) this.cancel(task);
+      else this.draft={...rows.find(n=>n.id===note.id),saved:true};
+    });
   }
   cancel(cx) {
     const wasEditing=Boolean(this.draft);
@@ -303,15 +343,9 @@ export class DocumentAnnotations {
       const current=rows.find(n=>n.id===id);
       if (current && current.text!==text) throw new Error("다른 창에서 수정했습니다. 다시 열어 확인하세요.");
       return rows.filter(n=>n.id!==id);
-    },cx,closingDraft,"주석을 삭제할 수 없습니다");
-  }
-  clearAll(snapshot,cx) {
-    if (!snapshot?.length || (this.draft && this.input.value()!==this.draft.text)) return;
-    this.commit(rows=>{
-      if (JSON.stringify(rows)!==JSON.stringify(snapshot))
-        throw new Error("다른 창에서 주석을 변경했습니다. 목록을 다시 확인하세요.");
-      return [];
-    },cx,this.draft,"주석을 전체 삭제할 수 없습니다");
+    },cx,(_rows,task)=>{
+      if (closingDraft && this.draft===closingDraft) this.cancel(task);
+    },"주석을 삭제할 수 없습니다");
   }
   copyOptions() {
     return action("annotation-path-option",this.includePaths?"경로 포함 ✓":"경로 제외",task=>{

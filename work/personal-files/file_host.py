@@ -410,34 +410,100 @@ def archive_operation(q, temp):
     if q['action']=='archive-drop':clean_archive(work)
     return {}
 
-def annotation_owner(path):
-    # Resolve the on-disk spelling so ordinary Windows aliases still share notes.
-    return hashlib.sha256(str(path.resolve(strict=True)).encode('utf8')).hexdigest()
+def revision(p):
+    s=p.stat()
+    return [s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev]
 
-def windows_change_time(path, fallback):
-    # On NTFS stat().st_ctime may report creation time. Read FILE_BASIC_INFO.ChangeTime.
-    from ctypes import wintypes
-    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
-    create=kernel.CreateFileW
-    create.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,
-                     wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
-    create.restype=wintypes.HANDLE
-    handle=create(str(path),0x80,7,None,3,0,None)  # Read attributes, share read/write/delete.
-    if handle==ctypes.c_void_p(-1).value:return fallback
-    try:
-        info=(ctypes.c_int64*5)()
-        if kernel.GetFileInformationByHandleEx(wintypes.HANDLE(handle),0,ctypes.byref(info),ctypes.sizeof(info)):
-            return info[3]
-        return fallback
-    finally:
-        kernel.CloseHandle(wintypes.HANDLE(handle))
+def change_time_ns(filetime, fallback):
+    return (filetime-116444736000000000)*100 if filetime>0 else fallback
 
-def revision(p,*,viewer=True,info=None):
-    s=info or p.stat()
-    stamp=[s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev]
-    # Preserve the four-field transfer protocol for existing partial downloads.
-    if viewer:stamp.append(windows_change_time(p,s.st_ctime_ns) if os.name=='nt' else s.st_ctime_ns)
-    return stamp
+def document_revision(p, info=None):
+    """A cheap invalidation hint for viewers. Keep transfer checkpoints unchanged."""
+    s = info if info is not None else p.stat()
+    changed = s.st_ctime_ns
+    if os.name == 'nt':
+        # Windows ctime can be the birth time. NTFS ChangeTime also observes
+        # in-place rewrites when a publishing tool restores the last write time.
+        from ctypes import wintypes as win
+        api = ctypes.WinDLL('kernel32', use_last_error=True)
+        open_attributes = api.CreateFileW
+        open_attributes.restype = win.HANDLE
+        open_attributes.argtypes = (win.LPCWSTR, win.DWORD, win.DWORD, ctypes.c_void_p,
+                                    win.DWORD, win.DWORD, win.HANDLE)
+        h = open_attributes(str(p), 0x80, 7, None, 3, 0, None)
+        if h != win.HANDLE(-1).value:
+            try:
+                # FILE_BASIC_INFO has four LARGE_INTEGER timestamps and an attribute word.
+                basic = (ctypes.c_longlong * 5)()
+                read_info=api.GetFileInformationByHandleEx
+                read_info.restype=win.BOOL
+                read_info.argtypes=(win.HANDLE,ctypes.c_int,ctypes.c_void_p,win.DWORD)
+                if read_info(h, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                    changed=change_time_ns(basic[3],changed)
+            finally:
+                close=api.CloseHandle
+                close.argtypes=(win.HANDLE,)
+                close.restype=win.BOOL
+                close(h)
+    return [s.st_size, s.st_mtime_ns, s.st_ino, s.st_dev, changed]
+
+def document_owner(p):
+    # Keep on-disk casing for ordinary Windows paths. For junctions and links,
+    # the selected name must stay the same when the target changes.
+    selected=os.path.abspath(p)
+    actual=str(p.resolve(strict=True))
+    key=actual if os.path.normcase(selected)==os.path.normcase(actual) else selected
+    return hashlib.sha256(key.encode('utf8')).hexdigest()
+
+def note_identity(p, request):
+    """Compare the original on its own host. Only metadata and a digest leave it."""
+    initial = p.stat()
+    if not stat.S_ISREG(initial.st_mode):
+        raise ValueError('Annotations require a regular document.')
+    limit = request.get('max_bytes')
+    if limit is not None and initial.st_size > limit:
+        raise ValueError('Document exceeds the annotation size limit.')
+    version = document_revision(p, initial)
+    token = ':'.join(map(str, version))
+    stale = 'Document changed during annotation. Reopen the document.'
+    if request.get('revision') not in (None, token):
+        raise ValueError(stale)
+    result = {'revision':token}
+    if os.name == 'nt':
+        result['owner'] = document_owner(p)
+    if request.get('verifyOnly') is True:
+        return result
+
+    def check(info):
+        if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(initial,info)
+                or initial.st_size != info.st_size or initial.st_mtime_ns != info.st_mtime_ns):
+            raise ValueError(stale)
+
+    # Stop at the original length. A growing file or a replacement FIFO must
+    # not turn a background comparison into unbounded work.
+    flags = os.O_RDONLY | getattr(os,'O_BINARY',0) | getattr(os,'O_NONBLOCK',0)
+    fingerprint = hashlib.sha256()
+    with os.fdopen(os.open(p,flags),'rb') as reader:
+        # Windows stat(path) and fstat(fd) may expose different meanings of
+        # ctime. Compare each clock only to itself, retaining both race checks.
+        opened = os.fstat(reader.fileno())
+        check(opened)
+        left = initial.st_size
+        while left:
+            chunk = reader.read(min(left, 1024**2))
+            if not chunk:
+                raise ValueError(stale)
+            fingerprint.update(chunk)
+            left -= len(chunk)
+        final = os.fstat(reader.fileno())
+        check(final)
+        if final.st_ctime_ns != opened.st_ctime_ns:
+            raise ValueError(stale)
+    if document_revision(p) != version:
+        raise ValueError(stale)
+    result['digest'] = fingerprint.hexdigest()
+    return result
+
 def html_resource(source, member, *, document=False):
     # member is relative to the selected HTML file's folder, on the source machine.
     if source.suffix.lower() not in ('.htm', '.html'):
@@ -464,8 +530,10 @@ def html_resource(source, member, *, document=False):
             data = stream.read(before.st_size + 1)
             if len(data) != before.st_size or stage_identity(os.fstat(stream.fileno())) != stage_identity(before):
                 raise ValueError('HTML resource changed. Retry.')
-    return dict(data=base64.b64encode(data).decode('ascii'),
-                revision=revision(source.parent/member,info=before))
+    version = [before.st_size, before.st_mtime_ns, before.st_ino, before.st_dev]
+    if document:
+        version = document_revision(source,before)
+    return dict(data=base64.b64encode(data).decode('ascii'),revision=version)
 
 
 def html_resources(source, members, budget):
@@ -1087,7 +1155,7 @@ def copy_file(source, target):
     if sys.platform=='darwin':
         copy_mac_file(source,target)
         return
-    before=revision(source,viewer=False)
+    before=revision(source)
     fd,part_name=new_stage(target.parent,'.herdr-copy-')
     part=Path(part_name)
     try:
@@ -1099,7 +1167,7 @@ def copy_file(source, target):
         if not preserve_zone(source,part):
             raise OSError('Cannot preserve the Windows security zone on the copy.')
         shutil.copystat(source,part)
-        if revision(source,viewer=False)!=before or part.stat().st_size!=before[0]:
+        if revision(source)!=before or part.stat().st_size!=before[0]:
             raise ValueError('Source changed during copy; retry')
         publish_new_file(part,target)
     finally:
@@ -1312,40 +1380,41 @@ def go(q):
         return edit_file(q,p)
     if a=='html-resource':return html_resource(p,q.get('member'),document=q.get('document') is True)
     if a=='html-resources':return html_resources(p,q['members'],q['budget'])
+    if a=='note-identity':
+        return note_identity(p,q)
     if a=='text':
-        before=revision(p)
+        before=document_revision(p)
         if not p.is_file():raise ValueError('Select an individual file')
         if p.suffix.lower() in ('.htm', '.html'):
             text = html_text(p)
         else:
             text=preview_text(p)
-        if before!=revision(p):raise ValueError('The file changed while opening. Retry.')
+        if before!=document_revision(p):raise ValueError('The file changed while opening. Retry.')
         return dict(text=None if text is None or '\0' in text else text,revision=before)
     if a=='revision':
         if not p.is_file():raise ValueError('File is not available')
-        result=dict(revision=revision(p))
-        if os.name=='nt' and q.get('annotation'):
-            result['owner']=annotation_owner(p)
-        return result
+        return dict(revision=document_revision(p))
+    # Downloaded preview chunks carry the viewer stamp. Regular transfers
+    # continue to use the four values understood by existing resume records.
+    stamp = document_revision if q.get('viewer') or (a in ('read','digest') and len(q['revision'])==5) else revision
     if a=='stat':
         if not p.is_file():raise ValueError('Select an individual file')
-        viewer=q.get('viewer') is True
-        rev=revision(p,viewer=viewer);out=dict(size=rev[0],revision=rev)
+        rev=stamp(p);out=dict(size=rev[0],revision=rev)
         # Hashing a large file delays the first byte. Past the caller's limit, `digest` verifies at the end instead.
         if rev[0]<=q.get('hash_limit',rev[0]):
             out['sha256']=digest(p)
-            if rev!=revision(p,viewer=viewer):raise ValueError('Source changed; retry')
+            if rev!=stamp(p):raise ValueError('Source changed; retry')
         return out
     if a=='digest':
-        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
+        if stamp(p)!=q['revision']:raise ValueError('Source changed; retry')
         sha=digest(p)
-        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
+        if stamp(p)!=q['revision']:raise ValueError('Source changed; retry')
         return dict(sha256=sha)
     if a=='read':
-        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
+        if stamp(p)!=q['revision']:raise ValueError('Source changed; retry')
         with p.open('rb') as f:
             f.seek(q['offset']);data=f.read(max(0,min(q['length'],CHUNK)))
-        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
+        if stamp(p)!=q['revision']:raise ValueError('Source changed; retry')
         return dict(data=base64.b64encode(data).decode())
     if a=='begin':
         if not p.parent.is_dir():raise ValueError('Upload folder no longer exists')

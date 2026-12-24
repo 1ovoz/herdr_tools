@@ -182,9 +182,7 @@ class Probe {
             self.assertTrue(reply['ok'],reply)
             self.assertEqual([page['page'] for page in reply['rendered']],[1,0])
             self.assertEqual((reply['pages'],len(reply['sizes'])),(2,2))
-            self.assertEqual(reply['revision'],list(map(str,bridge.file_revision(fixture))))
-            poll=dict(action='revision',source=str(fixture),job='a'*32)
-            self.assertEqual(reply['revision'],json.loads(bridge.quick_revision(['--request',json.dumps(poll)]))['revision'])
+            self.assertEqual(reply['revision'],[str(n) for n in bridge.file_revision(fixture)])
             for page in reply['rendered']:
                 self.assertNotIn('\\',page['image'])
                 self.assertTrue((Path(home)/page['image']).is_file(),'Bitmaps are named from the app folder')

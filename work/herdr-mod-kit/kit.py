@@ -748,22 +748,20 @@ def install_locked(options, home, app, core):
     layout_conflict=f'local_file_conflict: preserve or move the modified file before retrying: {layout_relative}'
     layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
     previous_version=state.get('version')
-    compatible_layout_upgrade=(previous_version, VERSION) in {
-        ('1.9.4', '1.9.5'), ('1.9.4', '1.9.6'), ('1.9.5', '1.9.6'),
-        ('1.9.4', '1.9.7'), ('1.9.5', '1.9.7'), ('1.9.6', '1.9.7'),
-        ('1.9.4', '1.9.8'), ('1.9.5', '1.9.8'), ('1.9.6', '1.9.8'), ('1.9.7', '1.9.8'),
-        ('1.9.4', '1.9.9'), ('1.9.5', '1.9.9'), ('1.9.6', '1.9.9'), ('1.9.7', '1.9.9'), ('1.9.8', '1.9.9'),
-    }
+    # These releases share the same editable layout. Keep future formats opt-in.
+    compatible_versions=('1.9.4','1.9.5','1.9.6','1.9.7','1.9.8','1.9.9')
+    compatible_layout_upgrade=(previous_version in compatible_versions and VERSION in compatible_versions
+                               and compatible_versions.index(previous_version)<compatible_versions.index(VERSION))
     migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)
                     and features==tuple(state.get('features',())))
     if migrate_layout:
         try:
             installed_layout=read_json(layout_path)
             layout_changed=bool(features) and route_layout_mods(installed_layout, {'spaces': SPACES_MOD})
-            if previous_version in ('1.9.4','1.9.5') and VERSION in ('1.9.6','1.9.7','1.9.8','1.9.9') and 'usage' in features:
+            if previous_version in ('1.9.4','1.9.5') and VERSION in compatible_versions[2:] and 'usage' in features:
                 if update_usage_dimensions(installed_layout):
                     layout_changed=True
-            if features and (previous_version==VERSION or VERSION in ('1.9.7','1.9.8','1.9.9')):
+            if features and (previous_version==VERSION or VERSION in compatible_versions[3:]):
                 if align_installed_sheet_status(installed_layout,features):
                     layout_changed=True
             if features and compatible_layout_upgrade:
