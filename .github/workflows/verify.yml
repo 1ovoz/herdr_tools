@@ -58,9 +58,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
           $files = @(
-            @{ Name='Herdr-Mod-Kit-Dev-v1.9.9.zip'; Blob='10fb3ac2e4c9bcb209b597c107de491a0075c114'; Hash='bf338b351eb9fe5aabb5ca6f3f191bf856df4ebedee42b84350a2b3d7f9415e3' },
-            @{ Name='Herdr-Mod-Kit-Windows-x64-v1.9.9.zip'; Blob='0b8a767130933fd09b4008239ee361a6a772a6f2'; Hash='cbb4099ab1bfc1092eff07efa49c2cbee45f76cb350fc2cd1426746c811fd207' },
-            @{ Name='Herdr-Mod-Kit-macOS-arm64-v1.9.9.zip'; Blob='057437767275b952b8699ff281529797cd422c4f'; Hash='725116204ef4c2a7b47af1b859516ef03fca5bcf69cbfb0151c1400c55e4fd1e' }
+            @{ Name='Herdr-Mod-Kit-Dev-v1.9.9.zip'; Blob='f718478b156d3c774ef420b8924c4f0669190514'; Hash='c54c41bc40eddb278c754c37412cadb083750bb18878584f630842de09082707' },
+            @{ Name='Herdr-Mod-Kit-Windows-x64-v1.9.9.zip'; Blob='94d816234624cec2190b3a648b7cbf50ca586e01'; Hash='1ecef6828bacbb38c991f9d25d3eacdb373ef66aeb0a378a306ded343b9bb2da' },
+            @{ Name='Herdr-Mod-Kit-macOS-arm64-v1.9.9.zip'; Blob='23579e9ed14629949515dacf2af9b21ff2449b76'; Hash='0b6b91c03de8f88f1fb5d0149354373a9098675d3bea895c324fa2dc9d4c3039' }
           )
           $log = 'Microsoft-Windows-Windows Defender/Operational'
           $before = Get-Date
@@ -100,39 +100,10 @@ jobs:
           $root=Join-Path $env:RUNNER_TEMP 'herdr-verify'
           Expand-Archive -LiteralPath (Join-Path $root 'Herdr-Mod-Kit-Dev-v1.9.9.zip') -DestinationPath $root
           Set-Location (Join-Path $root 'Herdr-Mod-Kit-Dev/work/personal-files')
-          @'
-          import sys,os,time,pathlib,tempfile,hashlib,traceback
-          import file_host as host
-          print('Python',sys.version)
-          with tempfile.TemporaryDirectory() as temp:
-              doc=pathlib.Path(temp)/'document.pdf'
-              doc.write_bytes(b'abc'*500000)
-              real_stat=os.fstat
-              real_rev=host.document_revision
-              def diag_stat(fd):
-                  s=real_stat(fd)
-                  print('fd   ',s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,s.st_ctime_ns)
-                  return s
-              def diag_rev(path,info=None):
-                  s=info or path.stat()
-                  ver=real_rev(path,s)
-                  print('path ',s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,s.st_ctime_ns, 'stamp',ver[-1])
-                  return ver
-              os.fstat=diag_stat
-              host.document_revision=diag_rev
-              for i in range(5):
-                  if i in (1,3):
-                      st=doc.stat()
-                      os.utime(doc,ns=(st.st_atime_ns,st.st_mtime_ns+3000000000))
-                  print('Pass',i)
-                  try:
-                      print(host.note_identity(doc,{})['digest']==hashlib.sha256(b'abc'*500000).hexdigest())
-                  except Exception:
-                      traceback.print_exc()
-                  time.sleep(.1)
-          '@ | python -B -X utf8 -
-          if ($LASTEXITCODE -ne 0) { throw 'Document metadata check failed' }
+          python -B -X utf8 -m unittest test_bridge.Transfers.test_note_digest_compares_ctime_only_between_matching_stat_sources test_bridge.Transfers.test_invalid_machine_never_reaches_core test_bridge.Transfers.test_image_rejects_a_non_regular_source_before_reading test_bridge.Transfers.test_windows_filetime_matches_unix_nanoseconds_with_zero_fallback test_bridge.Transfers.test_annotation_read_refuses_non_documents_and_unstable_data test_bridge.Transfers.test_document_notes_bind_to_bytes_and_check_revision_before_save test_bridge.Transfers.test_viewer_detects_overwrite_even_after_restoring_mtime test_bridge.Transfers.test_html_annotation_hint_and_full_source_on_remote_host test_bridge.Transfers.test_transport_enforces_output_limits_and_keeps_small_replies test_bridge.Transfers.test_touch_preserves_remote_preview_cache_key test_bridge.Transfers.test_change_poll_answers_without_the_full_helper test_bridge.Transfers.test_empty_note_header_does_not_trigger_another_digest
+          if ($LASTEXITCODE -ne 0) { throw 'Windows regression test failure' }
           node test_pdf_ui.mjs
           if ($LASTEXITCODE -ne 0) { throw 'UI regression failure' }
           node test_annotations.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Annotation regression failure' }
+          if (Get-MpThreat | Where-Object { $_.IsActive }) { throw 'Active detection' }
