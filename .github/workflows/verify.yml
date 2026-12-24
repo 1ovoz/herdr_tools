@@ -1,0 +1,31 @@
+name: Windows package verification
+on:
+  push:
+    branches: [verify/windows-199-rebuild]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Check Microsoft Defender on the disposable runner
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $status = Get-MpComputerStatus
+          if (-not $status.AntivirusEnabled) { throw 'Defender unavailable' }
+          if (-not $status.RealTimeProtectionEnabled) {
+            Set-MpPreference -DisableRealtimeMonitoring $false
+          }
+          if ((Get-MpPreference).DisableArchiveScanning) {
+            Set-MpPreference -DisableArchiveScanning $false
+          }
+          Update-MpSignature
+          $status = Get-MpComputerStatus
+          if (!$status.RealTimeProtectionEnabled -or $status.DefenderSignaturesOutOfDate -or (Get-MpPreference).DisableArchiveScanning) {
+            throw 'Required Defender protection unavailable'
+          }
+          Write-Output "Engine $($status.AMEngineVersion), security intelligence $($status.AntivirusSignatureVersion)"
