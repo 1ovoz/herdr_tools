@@ -107,3 +107,74 @@ jobs:
           node test_annotations.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Annotation regression failure' }
           if (Get-MpThreat | Where-Object { $_.IsActive }) { throw 'Active detection' }
+      - name: Measure document helper resource use on synthetic input
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'herdr-verify'
+          Set-Location (Join-Path $root 'Herdr-Mod-Kit-Dev/work/personal-files')
+          $bench = Join-Path $env:RUNNER_TEMP 'measure.py'
+          @'
+          import ctypes as c, hashlib, json, os, statistics, subprocess, sys, tempfile, time, gc
+          from ctypes import wintypes as w
+          from pathlib import Path
+          class Counters(c.Structure):
+              _fields_ = [('cb',w.DWORD),('faults',w.DWORD)] + [(s,c.c_size_t) for s in ('peak','current','a','b','d','e','f','g')]
+          kernel = c.WinDLL('kernel32',use_last_error=True)
+          kernel.GetCurrentProcess.restype=w.HANDLE
+          proc = w.HANDLE(kernel.GetCurrentProcess())
+          mem = c.WinDLL('psapi').GetProcessMemoryInfo
+          def sample():
+              info=Counters()
+              info.cb=c.sizeof(info)
+              handles=w.DWORD()
+              assert mem(proc,c.byref(info),info.cb) and kernel.GetProcessHandleCount(proc,c.byref(handles))
+              return [round(info.current/1048576,3), round(info.peak/1048576,3), handles.value]
+          if len(sys.argv)>1:
+              import atexit, runpy
+              sys.path.insert(0,os.getcwd())
+              atexit.register(lambda: print(json.dumps([time.process_time()*1000, *sample()])))
+              sys.argv=['bridge.py','--request',json.dumps(dict(job='c'*32,action='revision',source=sys.argv[1]))]
+              runpy.run_path('bridge.py',run_name='__main__')
+              raise RuntimeError('unexpected revision path')
+          sys.path.insert(0,os.getcwd())
+          import file_host
+          with tempfile.TemporaryDirectory() as folder:
+              p=Path(folder)/'test.pdf'
+              m=hashlib.sha256()
+              block=b'x'*1048576
+              with p.open('wb') as out:
+                  for _ in range(64):
+                      out.write(block)
+                      m.update(block)
+              expected=[str(v) for v in file_host.document_revision(p)]
+              times=[]; peaks=[]
+              for _ in range(9):
+                  reply, perf = subprocess.check_output([sys.executable,'-B',__file__,str(p)],text=True).splitlines()
+                  reply=json.loads(reply)
+                  assert reply['ok'] and reply['revision']==expected
+                  cpu,rss,peak,h=json.loads(perf)
+                  times.append(cpu)
+                  peaks.append(peak)
+              print('NINE_POLLS total_cpu_ms peak_MiB',round(sum(times),3),max(peaks))
+              def check():
+                  assert file_host.note_identity(p,{})['digest']==m.hexdigest()
+              check()
+              gc.collect()
+              before=sample()
+              wall=[]; cpu=[]
+              for _ in range(33):
+                  t0=time.perf_counter()
+                  c0=time.process_time()
+                  check()
+                  cpu.append((time.process_time()-c0)*1000)
+                  wall.append((time.perf_counter()-t0)*1000)
+              gc.collect()
+              print('REPEATED_64MiB n median_cpu_ms median_wall_ms before_and_after_rss_peak_handles',len(cpu),round(statistics.median(cpu),3),round(statistics.median(wall),3),before,sample())
+              for _ in range(1000):
+                  assert [str(v) for v in file_host.document_revision(p)]==expected
+              gc.collect()
+              print('AFTER_1000_READS rss_peak_handles',sample())
+          '@ | Set-Content -LiteralPath $bench -Encoding UTF8
+          python -B $bench
+          if ($LASTEXITCODE -ne 0) { throw 'Resource measurement failed' }
+          if (Get-MpThreat | Where-Object { $_.IsActive }) { throw 'Active detection' }
