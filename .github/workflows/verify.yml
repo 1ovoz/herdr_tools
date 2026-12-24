@@ -51,3 +51,59 @@ jobs:
           if ($pref.ExclusionExtension) { Remove-MpPreference -ExclusionExtension $pref.ExclusionExtension }
           if ((Get-MpPreference).ExclusionPath -or (Get-MpPreference).ExclusionExtension) { throw 'Incomplete scan coverage' }
           Write-Output "Verified archive scanning and enabled protection"
+      - name: Check release ZIP digests and complete Defender scans
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $files = @(
+            @{ Name='Herdr-Mod-Kit-Dev-v1.9.9.zip'; Blob='10fb3ac2e4c9bcb209b597c107de491a0075c114'; Hash='bf338b351eb9fe5aabb5ca6f3f191bf856df4ebedee42b84350a2b3d7f9415e3' },
+            @{ Name='Herdr-Mod-Kit-Windows-x64-v1.9.9.zip'; Blob='0b8a767130933fd09b4008239ee361a6a772a6f2'; Hash='cbb4099ab1bfc1092eff07efa49c2cbee45f76cb350fc2cd1426746c811fd207' },
+            @{ Name='Herdr-Mod-Kit-macOS-arm64-v1.9.9.zip'; Blob='057437767275b952b8699ff281529797cd422c4f'; Hash='725116204ef4c2a7b47af1b859516ef03fca5bcf69cbfb0151c1400c55e4fd1e' }
+          )
+          $log = 'Microsoft-Windows-Windows Defender/Operational'
+          $before = Get-Date
+          $root = Join-Path $env:RUNNER_TEMP 'herdr-verify'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $hdr = @{Authorization="Bearer $env:GH_TOKEN"; Accept="application/vnd.github.raw+json"}
+          foreach ($item in $files) {
+            $file = Join-Path $root $item.Name
+            $url = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/git/blobs/$($item.Blob)"
+            Invoke-WebRequest -UseBasicParsing -Headers $hdr -Uri $url -OutFile $file
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $item.Hash) { throw 'Unexpected download' }
+            $start = Get-Date
+            Start-MpScan -ScanType CustomScan -ScanPath $file -ErrorAction Stop
+            $complete = $false
+            for ($n=0; $n -lt 45; $n++) {
+              Start-Sleep -Seconds 2
+              $events = @(Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=$start;Id=1000,1001,1002,1005,1116,1117,1118,1119} -ErrorAction SilentlyContinue)
+              if ($events | Where-Object { $_.Id -in 1002,1005,1116,1117,1118,1119 }) { throw 'Scan failed, was interrupted, or a threat was detected' }
+              $started = $events | Where-Object { $_.Id -eq 1000 -and $_.ToXml().Contains($item.Name) } | Select-Object -First 1
+              if ($started) {
+                $id = ([xml]$started.ToXml()).Event.EventData.Data | Where-Object { $_.Name -eq 'Scan ID' } | Select-Object -First 1
+                $scanId = $id.InnerText
+                if ($scanId -and ($events | Where-Object { $_.Id -eq 1001 -and $_.ToXml().Contains($scanId) })) {
+                  $complete = $true
+                  break
+                }
+              }
+            }
+            if (!$complete) { throw 'Missing matching scan completion evidence' }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $item.Hash) { throw 'File changed during scan' }
+            Write-Output "Verified $($item.Name) SHA256 $($item.Hash) Defender events 1000 and 1001"
+          }
+          if (Get-WinEvent -FilterHashtable @{LogName=$log;StartTime=$before;Id=1116,1117,1118,1119} -ErrorAction SilentlyContinue) { throw 'Defender event during check' }
+      - name: Windows file handling tests on the scanned developer sources
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'herdr-verify'
+          Expand-Archive -LiteralPath (Join-Path $root 'Herdr-Mod-Kit-Dev-v1.9.9.zip') -DestinationPath $root
+          Set-Location (Join-Path $root 'Herdr-Mod-Kit-Dev/work/personal-files')
+          python -B -X utf8 -m unittest test_bridge.Transfers.test_document_notes_bind_to_bytes_and_check_revision_before_save test_bridge.Transfers.test_viewer_detects_overwrite_even_after_restoring_mtime test_bridge.Transfers.test_html_annotation_hint_and_full_source_on_remote_host test_bridge.Transfers.test_transport_enforces_output_limits_and_keeps_small_replies test_bridge.Transfers.test_touch_preserves_remote_preview_cache_key test_bridge.Transfers.test_change_poll_answers_without_the_full_helper test_bridge.Transfers.test_empty_note_header_does_not_trigger_another_digest
+          if ($LASTEXITCODE -ne 0) { throw 'Windows regression test failure' }
+          node test_pdf_ui.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'UI regression failure' }
+          node test_annotations.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Annotation regression failure' }
+          if (Get-MpThreat | Where-Object { $_.IsActive }) { throw 'Active detection' }
