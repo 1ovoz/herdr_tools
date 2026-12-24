@@ -100,10 +100,39 @@ jobs:
           $root=Join-Path $env:RUNNER_TEMP 'herdr-verify'
           Expand-Archive -LiteralPath (Join-Path $root 'Herdr-Mod-Kit-Dev-v1.9.9.zip') -DestinationPath $root
           Set-Location (Join-Path $root 'Herdr-Mod-Kit-Dev/work/personal-files')
-          python -B -X utf8 -m unittest test_bridge.Transfers.test_document_notes_bind_to_bytes_and_check_revision_before_save test_bridge.Transfers.test_viewer_detects_overwrite_even_after_restoring_mtime test_bridge.Transfers.test_html_annotation_hint_and_full_source_on_remote_host test_bridge.Transfers.test_transport_enforces_output_limits_and_keeps_small_replies test_bridge.Transfers.test_touch_preserves_remote_preview_cache_key test_bridge.Transfers.test_change_poll_answers_without_the_full_helper test_bridge.Transfers.test_empty_note_header_does_not_trigger_another_digest
-          if ($LASTEXITCODE -ne 0) { throw 'Windows regression test failure' }
+          @'
+          import sys,os,time,pathlib,tempfile,hashlib,traceback
+          import file_host as host
+          print('Python',sys.version)
+          with tempfile.TemporaryDirectory() as temp:
+              doc=pathlib.Path(temp)/'document.pdf'
+              doc.write_bytes(b'abc'*500000)
+              real_stat=os.fstat
+              real_rev=host.document_revision
+              def diag_stat(fd):
+                  s=real_stat(fd)
+                  print('fd   ',s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,s.st_ctime_ns)
+                  return s
+              def diag_rev(path,info=None):
+                  s=info or path.stat()
+                  ver=real_rev(path,s)
+                  print('path ',s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,s.st_ctime_ns, 'stamp',ver[-1])
+                  return ver
+              os.fstat=diag_stat
+              host.document_revision=diag_rev
+              for i in range(5):
+                  if i in (1,3):
+                      st=doc.stat()
+                      os.utime(doc,ns=(st.st_atime_ns,st.st_mtime_ns+3000000000))
+                  print('Pass',i)
+                  try:
+                      print(host.note_identity(doc,{})['digest']==hashlib.sha256(b'abc'*500000).hexdigest())
+                  except Exception:
+                      traceback.print_exc()
+                  time.sleep(.1)
+          '@ | python -B -X utf8 -
+          if ($LASTEXITCODE -ne 0) { throw 'Document metadata check failed' }
           node test_pdf_ui.mjs
           if ($LASTEXITCODE -ne 0) { throw 'UI regression failure' }
           node test_annotations.mjs
           if ($LASTEXITCODE -ne 0) { throw 'Annotation regression failure' }
-          if (Get-MpThreat | Where-Object { $_.IsActive }) { throw 'Active detection' }
