@@ -29,3 +29,9 @@ jobs:
             throw 'Required Defender protection unavailable'
           }
           Write-Output "Engine $($status.AMEngineVersion), security intelligence $($status.AntivirusSignatureVersion)"
+      - name: Check Defender scan engine
+        run: |
+          $cmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          if (!(Test-Path -LiteralPath $cmd)) { throw 'Scanner unavailable' }
+          if (-not (Get-MpComputerStatus).AMServiceEnabled) { throw 'Scanner inactive' }
+          Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureLastUpdated
