@@ -1,16 +1,22 @@
 # Herdr Tools
 
-## v1.9.8 다운로드
+## v1.9.9 다운로드
 
 | 다운로드 | 대상 | 압축을 푼 뒤 |
 | --- | --- | --- |
-| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.8.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
-| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.8.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
-| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.8.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
+| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.9.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
+| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.9.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
+| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.9.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
 
 [다운로드 파일의 SHA-256 확인](outputs/SHA256SUMS)
 
 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
+
+## v1.9.9 변경 사항
+
+- PDF·HTML에서 상단 **주석**을 누르면 바로 아래에 **주석 목록**과 **CLI용 복사**가 나타납니다. **주석 목록 → 전체 삭제**는 확인 후 현재 문서의 주석만 지웁니다.
+- 같은 경로에 다른 내용의 파일을 저장하면 문서를 다시 읽을 때 이전 주석을 지웁니다. 수정 시각만 바뀌면 유지합니다. HTML은 원본 파일을 기준으로 비교합니다.
+- v1.9.8까지 저장한 주석은 업데이트 후 처음 읽은 문서에 연결합니다. 이전 주석을 따로 보관하려면 파일을 덮어쓰기 전에 **CLI용 복사**로 복사해 두세요.
 
 ## v1.9.8 변경 사항
 

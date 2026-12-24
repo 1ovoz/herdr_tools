@@ -1,8 +1,8 @@
-# Herdr Mod Kit Windows x64 v1.9.8 설치·진단 인계
+# Herdr Mod Kit Windows x64 v1.9.9 설치·진단 인계
 
-v1.9.8에서는 PDF 스크롤바를 클릭하거나 드래그하고, 주석 목록에서 메모를 관리하고, Files에서 F2로 이름을 바꿀 수 있습니다. `tabs_structure_changed`가 표시된 PC에서는 갱신된 ZIP을 새 폴더에 풀어 설치하고 원래의 `layouts/main.json`을 보존하세요.
+v1.9.9에서는 상단 주석 메뉴에서 목록과 CLI용 복사를 열 수 있습니다. 원본 파일을 다른 내용으로 덮어쓰면 기존 주석이 자동 삭제됩니다. `tabs_structure_changed`가 표시된 PC에서는 갱신된 ZIP을 새 폴더에 풀어 설치하고 원래의 `layouts/main.json`을 보존하세요.
 
-이 문서와 함께 `Herdr-Mod-Kit-Windows-x64-v1.9.8.zip`을 제공하세요. 설치 진단에는 내부 버전 1.9.8이 표시됩니다. Codex 또는 파일을 읽고 명령을 실행할 수 있는 GPT 에이전트에 아래 요청을 전달하면 됩니다.
+이 문서와 함께 `Herdr-Mod-Kit-Windows-x64-v1.9.9.zip`을 제공하세요. 설치 진단에는 내부 버전 1.9.9가 표시됩니다. Codex 또는 파일을 읽고 명령을 실행할 수 있는 GPT 에이전트에 아래 요청을 전달하면 됩니다.
 
 > 첨부한 Herdr Mod Kit ZIP을 Windows x64 PC에 설치해줘. 압축을 풀고 README와 kit.py를 읽어 설치 대상과 사용 가능 기능을 확인해줘. Herdr 데스크톱 0.1.17 이상과 Python이 있다면 먼저 탐지해줘. 기존 키 설정을 보존하고, 패키지 설치 후 `diagnose`로 사용량·파일 전송·문서 뷰어·탭과 Agents·알림의 검사 결과를 알려줘. 이전 설치의 사용량 대상과 기능 선택을 보존해줘. 최초 설치는 로컬 사용량을 사용해줘. 토큰이나 원격 로그인 파일은 채팅이나 진단 출력에 포함하지 마.
 
@@ -15,4 +15,4 @@ py -3 -X utf8 .\kit.py diagnose
 
 Herdr 앱을 한 번 실행해 기본 레이아웃을 생성해야 합니다. 옵션과 테스트 대안은 ZIP 내부 `README.md`를 참고하세요. 앱 업데이트 뒤 문제가 생겼다면 `diagnose --features usage`, `diagnose --features transfer`, `diagnose --features pdf`, `diagnose --features tabs`를 각각 실행합니다. 실패한 네이티브 검사의 자세한 오류는 `--verbose`로 확인할 수 있습니다. Mac에서는 별도의 macOS Apple Silicon ZIP을 사용합니다.
 
-기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.8 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
+기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.9 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.

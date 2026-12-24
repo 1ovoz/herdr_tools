@@ -410,9 +410,34 @@ def archive_operation(q, temp):
     if q['action']=='archive-drop':clean_archive(work)
     return {}
 
-def revision(p):
-    s=p.stat()
-    return [s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev]
+def annotation_owner(path):
+    # Resolve the on-disk spelling so ordinary Windows aliases still share notes.
+    return hashlib.sha256(str(path.resolve(strict=True)).encode('utf8')).hexdigest()
+
+def windows_change_time(path, fallback):
+    # On NTFS stat().st_ctime may report creation time. Read FILE_BASIC_INFO.ChangeTime.
+    from ctypes import wintypes
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    create=kernel.CreateFileW
+    create.argtypes=[wintypes.LPCWSTR,wintypes.DWORD,wintypes.DWORD,ctypes.c_void_p,
+                     wintypes.DWORD,wintypes.DWORD,wintypes.HANDLE]
+    create.restype=wintypes.HANDLE
+    handle=create(str(path),0x80,7,None,3,0,None)  # Read attributes, share read/write/delete.
+    if handle==ctypes.c_void_p(-1).value:return fallback
+    try:
+        info=(ctypes.c_int64*5)()
+        if kernel.GetFileInformationByHandleEx(wintypes.HANDLE(handle),0,ctypes.byref(info),ctypes.sizeof(info)):
+            return info[3]
+        return fallback
+    finally:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+
+def revision(p,*,viewer=True,info=None):
+    s=info or p.stat()
+    stamp=[s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev]
+    # Preserve the four-field transfer protocol for existing partial downloads.
+    if viewer:stamp.append(windows_change_time(p,s.st_ctime_ns) if os.name=='nt' else s.st_ctime_ns)
+    return stamp
 def html_resource(source, member, *, document=False):
     # member is relative to the selected HTML file's folder, on the source machine.
     if source.suffix.lower() not in ('.htm', '.html'):
@@ -440,7 +465,7 @@ def html_resource(source, member, *, document=False):
             if len(data) != before.st_size or stage_identity(os.fstat(stream.fileno())) != stage_identity(before):
                 raise ValueError('HTML resource changed. Retry.')
     return dict(data=base64.b64encode(data).decode('ascii'),
-                revision=[before.st_size, before.st_mtime_ns, before.st_ino, before.st_dev])
+                revision=revision(source.parent/member,info=before))
 
 
 def html_resources(source, members, budget):
@@ -1062,7 +1087,7 @@ def copy_file(source, target):
     if sys.platform=='darwin':
         copy_mac_file(source,target)
         return
-    before=revision(source)
+    before=revision(source,viewer=False)
     fd,part_name=new_stage(target.parent,'.herdr-copy-')
     part=Path(part_name)
     try:
@@ -1074,7 +1099,7 @@ def copy_file(source, target):
         if not preserve_zone(source,part):
             raise OSError('Cannot preserve the Windows security zone on the copy.')
         shutil.copystat(source,part)
-        if revision(source)!=before or part.stat().st_size!=before[0]:
+        if revision(source,viewer=False)!=before or part.stat().st_size!=before[0]:
             raise ValueError('Source changed during copy; retry')
         publish_new_file(part,target)
     finally:
@@ -1298,25 +1323,29 @@ def go(q):
         return dict(text=None if text is None or '\0' in text else text,revision=before)
     if a=='revision':
         if not p.is_file():raise ValueError('File is not available')
-        return dict(revision=revision(p))
+        result=dict(revision=revision(p))
+        if os.name=='nt' and q.get('annotation'):
+            result['owner']=annotation_owner(p)
+        return result
     if a=='stat':
         if not p.is_file():raise ValueError('Select an individual file')
-        rev=revision(p);out=dict(size=rev[0],revision=rev)
+        viewer=q.get('viewer') is True
+        rev=revision(p,viewer=viewer);out=dict(size=rev[0],revision=rev)
         # Hashing a large file delays the first byte. Past the caller's limit, `digest` verifies at the end instead.
         if rev[0]<=q.get('hash_limit',rev[0]):
             out['sha256']=digest(p)
-            if rev!=revision(p):raise ValueError('Source changed; retry')
+            if rev!=revision(p,viewer=viewer):raise ValueError('Source changed; retry')
         return out
     if a=='digest':
-        if revision(p)!=q['revision']:raise ValueError('Source changed; retry')
+        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
         sha=digest(p)
-        if revision(p)!=q['revision']:raise ValueError('Source changed; retry')
+        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
         return dict(sha256=sha)
     if a=='read':
-        if revision(p)!=q['revision']:raise ValueError('Source changed; retry')
+        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
         with p.open('rb') as f:
             f.seek(q['offset']);data=f.read(max(0,min(q['length'],CHUNK)))
-        if revision(p)!=q['revision']:raise ValueError('Source changed; retry')
+        if revision(p,viewer=len(q['revision'])==5)!=q['revision']:raise ValueError('Source changed; retry')
         return dict(data=base64.b64encode(data).decode())
     if a=='begin':
         if not p.parent.is_dir():raise ValueError('Upload folder no longer exists')

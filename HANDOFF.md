@@ -1,4 +1,10 @@
-# Herdr Mod Kit 개발 인계 · v1.9.8
+# Herdr Mod Kit 개발 인계 · v1.9.9
+
+PDF와 HTML의 주석 도구는 상단 주석 버튼 아래에 있습니다. 현재 문서의 전체 삭제에는 확인이 필요합니다. 주석은 원본 파일의 내용에 연결되며, 다른 내용으로 덮어쓰면 이전 주석을 지웁니다. v1.9.8까지의 주석은 원본 내용 기록이 없어 처음 확인한 문서에 연결합니다. 기존 문서를 교체하기 전에 보관할 주석을 복사하세요.
+
+개발 ZIP에는 Mac·Windows 소스, 테스트와 두 설치 ZIP이 들어 있습니다. 문서 동작 검사는 `node work/personal-files/test_annotations.mjs`와 `node work/personal-files/test_pdf_ui.mjs`로 실행합니다. 설치 및 다운로드는 [README](README.md)를 참고하세요.
+
+## v1.9.8 · 문서 뷰어와 Files
 
 Mac과 Windows의 PDF 스크롤바, 휠 입력 제한, 주석 목록과 편집 키, Files F2 이름 변경을 함께 반영했습니다. v1.9.7에서 사용하던 기능 선택과 레이아웃은 설치기가 이전합니다.
 

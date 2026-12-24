@@ -1,6 +1,6 @@
-# Herdr Mod Kit · Windows x64 v1.9.8
+# Herdr Mod Kit · Windows x64 v1.9.9
 
-Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.8입니다.
+Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v1.9.9입니다.
 
 ## Usage 표시 설정
 
@@ -12,11 +12,11 @@ Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전�
 
 ## 기존 설치 업데이트
 
-Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v1.9.8 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
+Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v1.9.9 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
 
-Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v1.9.8 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
+Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v1.9.9 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
 
-기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.8 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
+기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v1.9.9 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
 
 ## 새 Windows PC에 설치하기
 
@@ -30,7 +30,7 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 
 `py`가 없는 PC에서는 `python`을 사용합니다. Windows에 Codex·Claude Code를 직접 로그인해 사용하는 경우 `--usage-machine local`을 지정할 수 있습니다. 원격 조회는 해당 머신의 `python3` 및 두 CLI의 구독 로그인 파일이 필요합니다. Fable은 계정에서 별도 한도를 제공하는 경우에 표시됩니다. 로그인 파일이나 원격 연결 정보는 ZIP에 들어 있지 않습니다.
 
-업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.8`이 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
+업데이트가 적용되면 하단바 오른쪽에 `mod 1.9.9`가 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
 
 ## 기능
 
@@ -50,9 +50,9 @@ HTML 파일(.html, .htm)을 열면 Windows의 Microsoft Edge가 탭 너비에 �
 
 PDF 오른쪽 스크롤바에서 원하는 위치를 왼쪽 클릭하거나 손잡이를 끌어 이동합니다.
 
-PDF 또는 HTML에서 **주석 → 주석 목록**을 열면 저장한 메모를 확인하고 삭제할 수 있습니다. 항목을 누르면 해당 위치로 이동합니다. **+ 추가**를 누른 뒤 문서에서 영역을 드래그하세요. Enter로 저장하고 Shift+Enter로 줄을 바꿉니다. Esc로 편집을 취소합니다.
+PDF 또는 HTML 상단에서 **주석**을 누르면 바로 아래에 **주석 목록**과 **CLI용 복사**가 나타납니다. 목록에서 **전체 삭제**를 누르고 확인하면 현재 문서의 주석만 지워집니다. 목록에서 저장한 메모를 확인하고 삭제할 수 있습니다. 항목을 누르면 해당 위치로 이동합니다. **+ 추가**를 누른 뒤 문서에서 영역을 드래그하세요. Enter로 저장하고 Shift+Enter로 줄을 바꿉니다. Esc로 편집을 취소합니다.
 
-주석은 이 PC의 Herdr 프로필에 문서별로 저장되며 직접 삭제할 때까지 유지됩니다. 예전 주석은 해당 문서의 주석 모드를 열 때 이전합니다. **CLI용 복사**는 문서 이름, 메모와 영역을 복사합니다. **경로 포함**을 선택하면 전체 경로와 머신 이름, HTML에서 선택한 영역만 자른 임시 PNG 경로도 함께 복사됩니다. HTML의 **재생**은 설치된 Chrome 또는 Edge에서 문서 스크립트, 클릭, 입력과 스크롤을 사용할 수 있게 합니다. 재생은 문서 폴더에서 읽을 수 있는 리소스로 제한됩니다.
+주석은 이 컴퓨터의 Herdr 프로필에 문서별로 저장됩니다. 같은 경로에 내용이 다른 PDF나 HTML 원본을 저장하면 문서를 다시 읽을 때 이전 주석이 자동 삭제됩니다. 수정 시각만 달라진 경우에는 유지됩니다. 이전 버전의 주석은 업데이트 후 처음 읽은 문서에 연결합니다. 보관하려면 원본을 변경하기 전에 **CLI용 복사**로 복사해 두세요. **CLI용 복사**는 문서 이름, 메모와 영역을 복사합니다. **경로 포함**을 선택하면 전체 경로와 머신 이름, HTML에서 선택한 영역만 자른 임시 PNG 경로도 함께 복사됩니다. HTML의 **재생**은 설치된 Chrome 또는 Edge에서 문서 스크립트, 클릭, 입력과 스크롤을 사용할 수 있게 합니다. 재생은 문서 폴더에서 읽을 수 있는 리소스로 제한됩니다.
 
 왼쪽 **Agents**에서 실행 중인 에이전트를 확인할 수 있습니다. 오른쪽 아래의 종을 눌러 알림을 선택하거나 **Mark all read**로 모두 읽음 처리합니다. 최근 30일 동안 갱신된 알림을 최대 100개 항목까지 보관합니다.
 

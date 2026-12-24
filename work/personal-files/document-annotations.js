@@ -68,55 +68,134 @@ export class DocumentAnnotations {
     this.doc=doc;
     this.storage=documentKey(doc);
     this.items=[];
+    this.failures=0;
     this.includePaths=false;
   }
-  open(cx) {
-    if (this.loading || this.saving) return;
+  static key(doc) { return documentKey(doc); }
+
+  async identity(revision,verifyOnly=false) {
+    const {source,on}=this.doc;
+    const store=await bridge({action:"annotation-store",job:jobId(),key:this.storage,source,on,revision,verifyOnly});
+    if (!store.ok || !store.path || !store.revision || (revision && revision!==store.revision) ||
+        (!verifyOnly && !/^[a-f0-9]{64}$/.test(store.digest || "")))
+      throw new Error(store.error || "문서 변경 여부를 확인할 수 없습니다.");
+    return store;
+  }
+
+  open(cx,revision=this.targetRevision) {
+    if (revision!==this.targetRevision) this.failures=0;
+    this.targetRevision=revision;
+    if (this.loading || this.saving) { this.pendingOpen=true; return; }
+    const known=this.digest && revision===this.revision;
+    if (this.ready && known && this.seen===shared(this.revisionKey)) return;
     this.loading=true;
+    this.ready=false;
+    this.items=[];
+    this.drag=null;
     cx.spawn(async task=>{
       try {
-        if (!this.path) {
-          const store=await bridge({action:"annotation-store",job:jobId(),key:this.storage});
-          if (!store.path) throw new Error(store.error || "주석 폴더를 열 수 없습니다.");
-          this.path=store.path;
-        }
-        this.revisionKey="herdr-kit.notes-revision."+this.path.split(/[\\/]/).pop();
-        const legacy=shared(this.storage);
-        if (Array.isArray(legacy) && legacy.length) {
-          await this.change(rows=>{
-            const known=new Set(rows.map(n=>n.id));
-            return [...rows,...legacy.filter(n=>!known.has(n.id))];
-          });
-          setShared(this.storage,null);
-        } else {
+        const store=known ? this : await this.identity(revision);
+        if (this.targetRevision!==revision) return;
+        this.path=store.path;
+        this.owner=store.owner;
+        let original,saved;
+        for (let attempt=0;attempt<2;attempt++) {
+          this.revisionKey="herdr-kit.notes-revision."+this.path.split(/[\\/]/).pop();
           this.seen=shared(this.revisionKey);
-          this.items=JSON.parse((await readTextFile(this.path)) ?? "[]");
+          original=await readTextFile(this.path);
+          saved=this.decode(original);
+          if (!saved.owner || saved.owner===this.owner) break;
+          // An older Windows path key was folded to lowercase. Another file may own it.
+          if (!store.variantPath || attempt) throw new Error("다른 문서에 연결된 주석입니다.");
+          this.path=store.variantPath;
         }
+        const replaced=saved.items.length && saved.digest && saved.digest!==store.digest;
+        const legacy=shared(this.storage);
+        const migrate=Array.isArray(legacy) && legacy.length>0;
+        let rows=replaced ? [] : saved.items;
+        if (migrate && !replaced) {
+          const ids=new Set(rows.map(row=>row.id));
+          rows=[...rows,...legacy.filter(row=>!ids.has(row.id))];
+        }
+        // Old arrays have no record of the original bytes. Adopt them once.
+        // Never retry a destructive migration against another window's newer data.
+        if (replaced || migrate || (!saved.digest && rows.length)) {
+          const verified=await this.identity(store.revision,true);
+          if (verified.owner!==store.owner) throw new Error("문서 위치가 변경됐습니다.");
+          if (this.targetRevision!==revision) return;
+          try {
+            await this.write(rows,store.digest,original);
+            if (migrate) setShared(this.storage,null);
+          } catch (error) {
+            // Previously valid arrays may not have room for the new header.
+            if (!error.capacity || saved.digest || migrate) throw error;
+            notify({title:"주석 용량이 가득 찼습니다. 일부를 삭제하면 문서 변경 감지가 적용됩니다.",level:"warning"});
+          }
+        }
+        if (this.targetRevision!==revision) return;
+        if (this.digest && this.digest!==store.digest && this.draft) {
+          if (this.input.value()!==this.draft.text && this.input.value().trim()) {
+            this.detachedText=this.input.value();
+            notify({title:"문서가 변경됐습니다. 초안 복사로 작성 중이던 내용을 가져올 수 있습니다."});
+          }
+          this.cancel(task);
+        }
+        this.digest=store.digest;
+        this.revision=store.revision;
+        this.targetRevision=this.revision;
+        this.items=rows;
         this.ready=true;
+        this.failures=0;
       } catch (error) {
-        notify({title:"주석을 읽을 수 없습니다",body:String(error),level:"warning"});
+        if (this.targetRevision===revision) {
+          this.failures++;
+          if (this.failures===1) notify({title:"주석을 읽을 수 없습니다",body:String(error),level:"warning"});
+        }
       } finally {
         this.loading=false;
-        task.notify();
+        this.finish(task);
       }
     });
+  }
+  finish(cx) {
+    if (this.pendingOpen) {
+      this.pendingOpen=false;
+      this.open(cx);
+    }
+    cx.notify();
   }
   refresh(cx) {
     if (this.ready && !this.loading && !this.saving && this.seen!==shared(this.revisionKey)) this.open(cx);
   }
+  decode(original) {
+    const value=JSON.parse(original ?? "[]");
+    if (Array.isArray(value)) return {items:value};
+    if (!Array.isArray(value?.items) || !/^[a-f0-9]{64}$/.test(value.digest))
+      throw new Error("주석 파일 형식을 확인할 수 없습니다.");
+    return value;
+  }
+  async write(items,digest,original) {
+    // Keep only the ownership marker on Windows when the last row is removed.
+    const text=items.length || this.owner ? JSON.stringify({owner:this.owner,digest,items}) : "[]";
+    if (encodeURIComponent(text).replace(/%[0-9a-f]{2}/gi,"x").length>1048576)
+      throw Object.assign(new Error("이 문서의 주석 저장 용량을 초과했습니다."),{capacity:true});
+    await writeTextFile(this.path,text,original);
+    this.seen=jobId();
+    setShared(this.revisionKey,this.seen);
+  }
   async change(update) {
     for (let attempt=0;attempt<3;attempt++) {
       const original=await readTextFile(this.path);
-      const next=update(JSON.parse(original ?? "[]"));
-      const text=JSON.stringify(next);
-      // readTextFile can only reopen files of up to 1 MiB.
-      if (encodeURIComponent(text).replace(/%[0-9a-f]{2}/gi,"x").length>1048576)
-        throw new Error("이 문서의 주석 저장 용량을 초과했습니다.");
-      try { await writeTextFile(this.path,text,original); }
-      catch (error) { if (attempt===2) throw error; continue; }
+      const saved=this.decode(original);
+      if ((saved.owner && saved.owner!==this.owner) || (saved.items.length && saved.digest && saved.digest!==this.digest))
+        throw new Error("문서가 변경됐습니다. 주석을 다시 열어 확인하세요.");
+      const next=update(saved.items);
+      // Stat only. A stale editor must not revive notes after another view cleared them.
+      const verified=await this.identity(this.revision,true);
+      if (verified.owner!==this.owner || this.targetRevision!==this.revision) throw new Error("문서가 변경됐습니다.");
+      try { await this.write(next,this.digest,original); }
+      catch (error) { if (attempt===2 || error.capacity) throw error; continue; }
       this.items=next;
-      this.seen=jobId();
-      setShared(this.revisionKey,this.seen);
       return;
     }
   }
@@ -128,7 +207,7 @@ export class DocumentAnnotations {
         await this.change(update);
         if (closingDraft && this.draft===closingDraft) this.cancel(task);
       } catch (error) { notify({title:failureTitle,body:String(error),level:"warning"}); }
-      finally { this.saving=false; task.notify(); }
+      finally { this.saving=false; this.finish(task); }
     });
   }
   all() { return this.items; }
@@ -225,6 +304,14 @@ export class DocumentAnnotations {
       if (current && current.text!==text) throw new Error("다른 창에서 수정했습니다. 다시 열어 확인하세요.");
       return rows.filter(n=>n.id!==id);
     },cx,closingDraft,"주석을 삭제할 수 없습니다");
+  }
+  clearAll(snapshot,cx) {
+    if (!snapshot?.length || (this.draft && this.input.value()!==this.draft.text)) return;
+    this.commit(rows=>{
+      if (JSON.stringify(rows)!==JSON.stringify(snapshot))
+        throw new Error("다른 창에서 주석을 변경했습니다. 목록을 다시 확인하세요.");
+      return [];
+    },cx,this.draft,"주석을 전체 삭제할 수 없습니다");
   }
   copyOptions() {
     return action("annotation-path-option",this.includePaths?"경로 포함 ✓":"경로 제외",task=>{

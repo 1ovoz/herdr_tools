@@ -78,7 +78,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   };
   const Viewer=vm.runInNewContext(source+'\nGroupPage',{
     View:class {}, checking:()=>false, focused:()=>({tab:'work'}),groupState:()=>({active:'doc'}),
-    theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,
+    theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,DocumentAnnotations:{key:()=> 'html-notes'},
     ScrollHandle:{new:()=>({})},Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
     image:path=>node('image',path),EditorState:{new:opts=>({...opts,release(){}})},
     Editor:{new:code=>node('editor',code.value)},TextView:{html:(_id,html)=>node('text',html)}
@@ -135,6 +135,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   await finish(png('saved',400,600));
   assert.equal(byKind(render(),'image').value,'data/files/saved.png');
   revision='3'; clock+=20000; cx.poll(cx); await Promise.all([...jobs]); render(); runTimers();
+  assert.equal(byKind(render(),'image'),undefined,'The old HTML image is hidden during a source change');
   assert.equal(captureCount(),5,'A visible preview refreshes on save at a fixed width');
   await finish({ok:false,error:'Edge unavailable'});
   assert.equal(byKind(render(),'text').value,'<h1>3</h1>','A failed browser render falls back to current readable HTML');

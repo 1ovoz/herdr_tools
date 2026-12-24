@@ -14,7 +14,11 @@ def quick_revision(argv):
         if q.get('action')!='revision' or q.get('on'):return None
         if not isinstance(job,str) or len(job)!=32 or job.strip('0123456789abcdef'):return None
         s=os.stat(q['source'])
-        return json.dumps({'ok':True,'revision':[str(s.st_size),str(s.st_mtime_ns),str(s.st_ino)]})
+        changed=s.st_ctime_ns
+        if os.name=='nt':
+            from file_host import windows_change_time
+            changed=windows_change_time(q['source'],changed)
+        return json.dumps({'ok':True,'revision':list(map(str,(s.st_size,s.st_mtime_ns,s.st_ino,s.st_dev,changed)))})
     except (ValueError,IndexError,KeyError,TypeError,AttributeError,OSError):
         return None
 
@@ -228,6 +232,9 @@ def remote_leaf(path):
     return path.rstrip('/').rsplit('/',1)[-1]
 
 def file_revision(path):
+    return tuple(file_host.revision(path))
+
+def transfer_revision(path):
     s=path.stat();return (s.st_size,s.st_mtime_ns,s.st_ino)
 
 def mark_download(path):
@@ -286,7 +293,7 @@ def upload(client, source, target_dir, overwrite=False, progress=None, control=N
     if not source.is_file(): raise Failure('folder','Drop individual files, not folders.')
     # The host validates the leaf using its own filesystem rules.
     destination={'directory':target_dir,'name':source.name}
-    before=file_revision(source)
+    before=transfer_revision(source)
     if resume and tuple(resume.get('revision',()))!=before:
         discard(client,resume)
         raise Failure('changed','The local source changed. Retry the upload.')
@@ -350,15 +357,15 @@ def upload_stage(client, source, destination, overwrite, progress, control, befo
         control.check()
         if (position<total and control.due()) or not control.fresh():
             return {'partial':True,'resume':checkpoint()}
-        if before!=file_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
+        if before!=transfer_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
         sha=digest.hexdigest() if digest else file_digest(source,control)
-        if before!=file_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
+        if before!=transfer_revision(source): raise Failure('changed','The local source changed. Retry the upload.')
         control.check()
         fields=dict(part=part,overwrite=overwrite,size=position,sha256=sha,identity=identity[:2] if positional else identity,
                     birth=identity[4] if len(identity)>4 else 0,quarantine=bool(client.on),**destination)
         if split_finish:
             transfer_request(client,control,'verify-upload',**fields)
-            if before!=file_revision(source):raise Failure('changed','The local source changed. Retry the upload.')
+            if before!=transfer_revision(source):raise Failure('changed','The local source changed. Retry the upload.')
             control.check()
             # Once publication starts, collect the actual result even if Cancel is requested.
             publication_started=True
@@ -532,7 +539,7 @@ def local_copy(source, target, overwrite, prefix, progress, control, resume, kee
             keep=True
             return {'partial':True,'resume':{'kind':'copy','part':str(part),'offset':offset,'revision':list(before),
                                              'directory':str(target.parent),'filename':target.name}}
-        if before!=file_revision(source) or offset!=before[0]:raise Failure('changed','The source changed. Retry.')
+        if before!=transfer_revision(source) or offset!=before[0]:raise Failure('changed','The source changed. Retry.')
         sha=digest.hexdigest() if digest else file_digest(part)
         control.check()
         marked=file_host.preserve_zone(source,part)
@@ -807,6 +814,65 @@ def file_digest(path,control=None):
             if control is not None:control.check()
             digest.update(block)
     return digest.hexdigest()
+
+def annotation_path(root,key):
+    return root/'annotations'/(hashlib.sha256(key.encode('utf8')).hexdigest()+'.json')
+
+def has_annotations(root,key):
+    with suppress(OSError):
+        info=annotation_path(root,key).stat()
+        return stat.S_ISREG(info.st_mode) and info.st_size>2  # The empty array is exactly two bytes.
+    return False
+
+def annotation_source_changed():
+    return Failure('changed','The document changed. Reopen it before saving annotations.')
+
+def annotation_file_state(info):
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+def annotation_digest(source,before):
+    expected=annotation_file_state(before)
+    digest=hashlib.sha256()
+    remaining=before.st_size
+    # A POSIX file replaced by a FIFO between stat and open must not block this helper.
+    with open(source,'rb',opener=lambda path,flags:os.open(path,flags|getattr(os,'O_NONBLOCK',0))) as stream:
+        opened=os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or annotation_file_state(opened)!=expected:
+            raise annotation_source_changed()
+        while remaining:
+            block=stream.read(min(1024*1024,remaining))
+            if not block:raise annotation_source_changed()
+            digest.update(block)
+            remaining-=len(block)
+        if annotation_file_state(os.fstat(stream.fileno()))!=expected:
+            raise annotation_source_changed()
+    if annotation_file_state(source.stat())!=expected:raise annotation_source_changed()
+    return digest.hexdigest()
+
+def annotation_identity(client,source,expected,verify_only):
+    if client.on:
+        # The host verifies regular-file metadata here and validates this stamp on both sides of its hash.
+        metadata=client.request('revision',path=source,annotation=True)
+        rev=metadata['revision']
+        owner=metadata.get('owner')
+    else:
+        source=Path(source)
+        before=source.stat()
+        if not stat.S_ISREG(before.st_mode):raise Failure('file','Select an individual file')
+        rev=file_host.revision(source,info=before)
+        owner=file_host.annotation_owner(source) if os.name=='nt' else None
+    revision=':'.join(map(str,rev))
+    if expected is not None and expected!=revision:raise annotation_source_changed()
+    # Text preview reads an excerpt, while annotation identity covers the entire document.
+    large_local_pdf=not client.on and sys.platform=='win32' and source.suffix.lower()=='.pdf'
+    if rev[0]>PDF_CACHE_BYTES and not large_local_pdf:
+        raise Failure('size',f'Annotations support files up to {PDF_CACHE_BYTES // 1024**2} MiB.')
+    result={'revision':revision}
+    if owner:result['owner']=owner
+    if not verify_only:
+        result['digest']=(client.request('digest',path=source,revision=rev)['sha256'] if client.on
+                          else annotation_digest(source,before))
+    return result
 
 def private_preview_permissions(fd, mode):
     # A legacy cache may contain an alias to a file outside the profile. Only repair its own inode.
@@ -1156,17 +1222,21 @@ def main():
             result=client.request('revision',path=q['source']) if q.get('on') else {'revision':list(file_revision(Path(q['source'])))}
             result['revision']=[str(number) for number in result['revision']]
         elif action=='annotation-store':
-            name=hashlib.sha256(q['key'].encode('utf8')).hexdigest()
-            folder=root/'annotations'
-            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
-            result={'path':str(folder/(name+'.json'))}
+            path=annotation_path(root,q['key'])
+            result={'path':str(path)}
+            if 'source' in q:
+                result.update(annotation_identity(client,q['source'],q.get('revision'),q.get('verifyOnly') is True))
+                if result.get('owner'):
+                    result['variantPath']=str(annotation_path(root,q['key']+'#'+result['owner']))
+            path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         elif action=='annotation-clip':
             result=annotation_clip(Path(args.home),root,q)
         elif action=='text':
             result=client.request('text',path=q['source'])
-            if Path(q['source']).suffix.lower() in ('.htm', '.html') and result['text'] is not None:
-                result['html'] = HtmlPreview.render(result['text'])
-            rev=result['revision'] if q.get('on') else result['revision'][:3]
+            if Path(q['source']).suffix.lower() in ('.htm', '.html'):
+                if result['text'] is not None:result['html']=HtmlPreview.render(result['text'])
+                if isinstance(q.get('noteKey'),str):result['hasAnnotations']=has_annotations(root,q['noteKey'])
+            rev=result['revision']
             result['revision']=[str(number) for number in rev]
         elif action=='upload':
             sweep_jobs(jobs)
@@ -1210,7 +1280,7 @@ def main():
         elif action in ('preview','image'):
             if q.get('on'):
                 # The cached copy is named after the file's revision, so opening it again hashes neither side.
-                info=client.request('stat',path=q['source'],hash_limit=0)
+                info=client.request('stat',path=q['source'],hash_limit=0,viewer=True)
                 limit=128*1024**2 if action=='image' else PDF_CACHE_BYTES
                 if info['size']>limit:
                     raise Failure('size',f'Remote preview limit is {limit//1024**2} MiB. Download the file to open it locally.')
@@ -1238,6 +1308,8 @@ def main():
                 result=render_request(q,local,root/'pages',args.home)
             if not q.get('on') and revision!=file_revision(local):raise Failure('changed','File changed while opening')
             result['revision']=[str(number) for number in revision]
+            if action=='preview' and isinstance(q.get('noteKey'),str):
+                result['hasAnnotations']=has_annotations(root,q['noteKey'])
         elif action=='render':
             if mac_preview:
                 pdf_directory=root/'pdf'

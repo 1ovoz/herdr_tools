@@ -38,13 +38,21 @@ const db=new Map(),fileStore=new Map();
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 let next=0,focused=0,copied='',stopped=0;
 const bindings=[],alerts=[];
+let revision='r1',digest='a'.repeat(64),hashes=0,failDigest=false,owner;
+async function noteBridge(q) {
+  if (q.action!=='annotation-store') return {path:"/cache/crop.png"};
+  if (failDigest || (q.revision && q.revision!==revision)) return {ok:false,error:'changed'};
+  if (!q.verifyOnly) hashes++;
+  return {ok:true,path:"/profile/annotations/"+Buffer.from(q.key).toString("hex")+".json",
+    owner,variantPath:owner?'/profile/annotations/'+owner+'.json':undefined,revision,digest:q.verifyOnly?undefined:digest};
+}
 const cx={spawn(fn){return fn(cx);},notify(){},stop_propagation(){stopped++;},
   timer:{after(_delay,fn){fn(cx);}},write_to_clipboard(s){copied=s;},
   bind_keys(keys){bindings.push(...keys);return keys.length;},focus_handle:()=>({focus(){}})};
 const doc={source:'/docs/보고서.pdf',on:'lab',mode:'pdf'};
 const Notes=load('./document-annotations.js','DocumentAnnotations',{
   ...widgets,shared:k=>db.get(k),setShared:(k,v)=>db.set(k,v),jobId:()=>String(++next),
-  bridge:async q=>q.action==="annotation-store"?{path:"/profile/annotations/"+Buffer.from(q.key).toString("hex")+".json"}:{path:"/cache/crop.png"},
+  bridge:noteBridge,
   readTextFile:async path=>fileStore.get(path) ?? null,
   writeTextFile:async (path,text,expected)=>{
     assert.equal(fileStore.get(path) ?? null,expected);
@@ -96,15 +104,53 @@ notes.removeNote(second,cx);await tick();
 assert.equal(notes.draft.id,first.id,'Removing another note keeps the open draft');
 assert.equal(notes.input.value(),'저장하지 않은 문구');
 const newer={...first,text:'다른 창에서 수정한 문구'};
-fileStore.set(notes.path,JSON.stringify([newer]));
+fileStore.set(notes.path,JSON.stringify({digest,items:[newer]}));
 byId(card(),'annotation-delete').calls.on_click[0]({},cx);await tick();
-assert.equal(JSON.parse(fileStore.get(notes.path))[0].text,newer.text);
+assert.equal(JSON.parse(fileStore.get(notes.path)).items[0].text,newer.text);
 assert.match(alerts.at(-1).body,/다른 창에서 수정/);
 assert.equal(notes.input.value(),'저장하지 않은 문구');
 notes.edit(newer,true,cx);
 byId(card(),'annotation-delete').calls.on_click[0]({},cx);await tick();
 assert.equal(notes.draft,null);
 assert.equal(notes.all().length,0);
+
+// Adopt existing unversioned notes once. Never discard on a mere timestamp change.
+const oldPath=legacy.path;
+assert.equal(JSON.parse(fileStore.get(oldPath)).digest,digest);
+const initialHashes=hashes;
+legacy.open(cx,revision);await tick();
+assert.equal(hashes,initialHashes,'No rescan of a known revision');
+revision='r2';
+legacy.open(cx,revision);await tick();
+assert.equal(legacy.all()[0].text,'이전 메모');
+const beforeFailure=fileStore.get(oldPath);
+revision='r3';failDigest=true;
+legacy.open(cx,revision);await tick();
+assert.equal(fileStore.get(oldPath),beforeFailure);
+assert.equal(legacy.ready,false);
+failDigest=false;digest='b'.repeat(64);
+legacy.open(cx,revision);await tick();
+assert.equal(legacy.all().length,0);
+assert.equal(fileStore.get(oldPath),'[]','Content changed while open');
+const oldDisk=new Notes({...doc,source:'/before-upgrade.pdf'});
+oldDisk.open(cx,revision);await tick();
+const legacyRows=[{...first,text:'이전 파일'}];
+fileStore.set(oldDisk.path,JSON.stringify(legacyRows));
+const adopted=new Notes(oldDisk.doc);adopted.open(cx,revision);await tick();
+assert.equal(adopted.all()[0].text,'이전 파일');
+const snap=adopted.all().slice();
+fileStore.set(oldDisk.path,JSON.stringify({digest,items:[...legacyRows,second]}));
+adopted.clearAll(snap,cx);await tick();
+assert.equal(JSON.parse(fileStore.get(oldDisk.path)).items.length,2,'Protect concurrent edits');
+revision='r4';digest='c'.repeat(64);
+const changed=new Notes(oldDisk.doc);changed.open(cx,revision);await tick();
+assert.equal(changed.all().length,0,'Changed between viewer sessions');
+adopted.edit({...second,text:''},false,cx);
+adopted.input.set_value('stale');
+adopted.save(cx);await tick();
+assert.equal(fileStore.get(oldDisk.path),'[]','A stale window cannot restore old notes');
+assert.equal(adopted.input.value(),'stale');
+console.log('Content changes, legacy migration, metadata changes, stale writes and read failures passed');
 
 const Play=load('./document-play.js','DocumentPlay',{});
 const sent=[],pending=[],jobs=[];
@@ -135,6 +181,55 @@ const GroupPage=load('./document-view.js','GroupPage',{
   ScrollHandle:{new:()=>({scroll_to_item(){}})}
 });
 const ui={...cx,focus_handle:()=>({focus(){}}),timer:{...cx.timer,every(){}},spawn:fn=>fn(ui)};
+// A successful new preview reconciles annotations even when the toolbar is closed.
+// Distinct files on a case-sensitive Windows volume share an old lower-case key.
+owner='1'.repeat(64);
+const upper=new Notes({...doc,source:'C:/Work/Report.pdf'});
+upper.open(cx,revision);await tick();
+upper.edit({...first,text:''},false,cx);
+upper.input.set_value('대문자');upper.save(cx);await tick();
+const upperBytes=fileStore.get(upper.path);
+owner='2'.repeat(64);digest='8'.repeat(64);
+const lower=new Notes({...doc,source:'C:/Work/report.pdf'});
+lower.open(cx,revision);await tick();
+assert.notEqual(upper.path,lower.path);
+assert.equal(fileStore.get(upper.path),upperBytes);
+assert.equal(lower.all().length,0);
+owner=undefined;
+const observed=new GroupPage();
+observed.initPage({source:'/observed.pdf',mode:'pdf'},ui);
+observed.queuePages=()=>{};
+observed.request=async (action,fields)=>({revision:[revision],page:0,sizes:[[600,800]],chars:[],hasAnnotations:true});
+await observed.readPdf(ui);await tick();
+assert.ok(observed.notes?.ready);
+const savedPath=observed.notes.path;
+fileStore.set(savedPath,JSON.stringify({digest,items:[first]}));
+observed.notes.edit({...second,text:''},false,ui);
+observed.notes.input.set_value('임시 내용');
+observed.noteClearSnapshot=[first];
+revision='r5';digest='d'.repeat(64);
+await observed.readPdf(ui);await tick();
+assert.equal(observed.noteClearSnapshot,null);
+assert.equal(observed.notes.detachedText,'임시 내용');
+assert.equal(observed.notes.draft,null);
+assert.equal(fileStore.get(savedPath),'[]');
+// A single failed comparison should recover with the ordinary change poll.
+fileStore.set(savedPath,JSON.stringify({digest,items:[first]}));
+revision='r6';digest='e'.repeat(64);failDigest=true;
+await observed.readPdf(ui);await tick();
+assert.equal(observed.notes.ready,false);
+failDigest=false;
+observed.checkForChanges(ui);await tick();
+assert.equal(fileStore.get(savedPath),'[]');
+assert.equal(observed.notes.ready,true);
+const nearlyFull=new Notes({...doc,source:'large.pdf'});
+nearlyFull.open(cx);await tick();
+const minimal=JSON.stringify([{id:'large',text:''}]);
+fileStore.set(nearlyFull.path,minimal.replace('""','"'+ 'x'.repeat(1048576-minimal.length) +'"'));
+const large=new Notes(nearlyFull.doc);large.open(cx);await tick();
+assert.equal(large.ready,true,'A valid 1 MiB legacy array must remain readable');
+large.clearAll(large.all(),cx);await tick();
+assert.equal(fileStore.get(large.path),'[]');
 const html=new GroupPage();
 html.initPage({source:'/site/페이지.html',on:'remote',mode:'document'},ui);
 html.width=1200;html.height=900;
@@ -195,6 +290,21 @@ editorKey(html,'escape');
 click(html,'html-play');await tick();
 assert.equal(commands.filter(q=>q.op==='start').length,1,'Leaving annotations reuses the live document');
 assert.ok(byId(html.renderPage(ui),'html-play-surface'));
+click(html,'document-annotate');await tick();
+html.revision=revision;
+html.pausedFrame=html.play.frame;
+revision='r7';digest='f'.repeat(64);
+html.request=async (action,q)=>{
+  if(action==='revision')return {revision:[revision]};
+  if(action==='text')return {revision:[revision],text:null,hasAnnotations:true};
+  commands.push(q);
+  return {...live,revision:[revision],image:'changed.png'};
+};
+html.checkForChanges(ui);await tick();await tick();
+assert.equal(html.htmlFrame,null,'No previous static frame after replacement');
+assert.equal((html.pausedFrame || html.play.frame)?.image,'changed.png');
+assert.equal(html.notes.all().length,0);
+click(html,'document-annotate');
 html.update({closing:true});await tick();
 assert.equal(commands.at(-1).op,'close');
 const pdf=new GroupPage();
@@ -267,3 +377,102 @@ assert.equal(pdf.notes.draft.id,note.id);
 click(pdf,'annotation-delete');await tick();
 assert.equal(JSON.parse(fileStore.get(pdf.notes.path)).length,0);
 console.log('Annotation list, persisted add/edit/delete, offscreen jump and draft protection passed');
+
+function checkToolbar(view, bodyId) {
+  const root=view.renderPage(ui);
+  const toolbar=byId(root,'annotation-toolbar');
+  assert.ok(toolbar);
+  const headerIndex=root.nodes.findIndex(el=>byId(el,'document-annotate'));
+  const toolbarIndex=root.nodes.indexOf(toolbar);
+  const bodyIndex=root.nodes.findIndex(el=>byId(el,bodyId));
+  assert.equal(toolbarIndex,headerIndex+1,'Annotation controls sit directly below the document header');
+  assert.ok(bodyIndex>toolbarIndex,'The document starts after the annotation controls');
+  for (const id of ['annotation-list-toggle','annotation-copy-all','annotation-path-option']) {
+    const button=byId(toolbar,id);
+    const row=toolbar.nodes.find(el=>byId(el,id));
+    assert.equal(row.nodes.includes(button),true);
+    assert.ok(row.calls.items_center);
+    assert.equal(button.calls.h[0],26);
+    assert.ok(toolbar.calls.h[0]/toolbar.nodes.length>button.calls.h[0]);
+  }
+  return root;
+}
+
+for (const width of [1200,420]) {
+  pdf.width=width;
+  const root=checkToolbar(pdf,'pdf-scroll');
+  assert.equal(root.nodes.reduce((height,el)=>height+el.calls.h[0],0),pdf.height/2,
+    'The PDF viewport and toolbar use the measured pane height');
+}
+pdf.moveTo(0,pdf.flow().maxY,ui);
+click(pdf,'document-annotate');
+assert.equal(byId(pdf.renderPage(ui),'annotation-toolbar'),undefined);
+assert.equal(pdf.scroll.y,pdf.flow().maxY,'Closing the annotation toolbar clamps the PDF scroll position');
+pdf.width=1200;
+pdf.moveTo(0,0,ui);
+click(pdf,'document-annotate');await tick();
+
+html.queueHtmlPreview=()=>{};
+click(html,'document-annotate');await tick();
+checkToolbar(html,'html-preview');
+click(html,'html-toggle');
+assert.equal(byId(html.renderPage(ui),'annotation-toolbar'),undefined);
+click(html,'html-toggle');
+checkToolbar(html,'html-preview');
+const isolatedNotes=fileStore.get(html.notes.path);
+
+pdf.notes.detachedText='문서 변경 전 작성하던 초안\n다음 줄';
+click(pdf,'annotation-copy-detached');
+assert.equal(copied,'문서 변경 전 작성하던 초안\n다음 줄');
+assert.equal(byId(pdf.renderPage(ui),'annotation-copy-detached'),undefined);
+
+for (const [id,text] of [['first-clear','삭제 확인 하나'],['second-clear','삭제 확인 둘']]) {
+  pdf.notes.edit({...note,id},false,ui);
+  pdf.notes.input.set_value(text);
+  editorKey(pdf,'enter');
+  await tick();
+}
+const beforeClear=fileStore.get(pdf.notes.path);
+click(pdf,'annotation-list-toggle');
+click(pdf,'annotation-row-first-clear');
+pdf.notes.input.set_value('저장되지 않은 초안');
+click(pdf,'annotation-clear-all');
+assert.equal(byId(pdf.renderPage(ui),'annotation-clear-confirmation'),undefined);
+assert.equal(pdf.notes.input.value(),'저장되지 않은 초안');
+editorKey(pdf,'escape');
+
+click(pdf,'annotation-clear-all');
+const confirmation=byId(pdf.renderPage(ui),'annotation-clear-confirmation');
+assert.match(confirmation.nodes[0].nodes[0],/현재 문서.*2개/);
+assert.equal(fileStore.get(pdf.notes.path),beforeClear,'Opening confirmation leaves notes intact');
+click(pdf,'annotation-clear-cancel');
+assert.equal(byId(pdf.renderPage(ui),'annotation-clear-confirmation'),undefined);
+assert.equal(fileStore.get(pdf.notes.path),beforeClear);
+
+click(pdf,'annotation-clear-all');
+pdf.renderPage(ui).calls.on_key_down[0]({key:'Escape'},ui);
+assert.equal(byId(pdf.renderPage(ui),'annotation-clear-confirmation'),undefined);
+assert.equal(fileStore.get(pdf.notes.path),beforeClear);
+
+click(pdf,'annotation-clear-all');
+pdf.notes.edit(pdf.notes.all()[0],true,ui);
+pdf.notes.input.set_value('확인 도중 변경한 초안');
+click(pdf,'annotation-clear-confirm');
+assert.equal(pdf.notes.input.value(),'확인 도중 변경한 초안');
+assert.equal(fileStore.get(pdf.notes.path),beforeClear);
+click(pdf,'annotation-clear-cancel');
+editorKey(pdf,'escape');
+
+click(pdf,'annotation-row-first-clear');
+click(pdf,'annotation-clear-all');
+click(pdf,'annotation-clear-confirm');
+assert.equal(pdf.notes.draft,null,'A clean editor closes before the asynchronous deletion');
+await tick();
+assert.ok(byId(pdf.renderPage(ui),'annotation-list'));
+assert.equal(byId(pdf.renderPage(ui),'annotation-clear-confirmation'),undefined);
+assert.equal(pdf.notes.all().length,0);
+assert.deepEqual(JSON.parse(fileStore.get(pdf.notes.path)),[]);
+assert.equal(fileStore.get(html.notes.path),isolatedNotes);
+click(pdf,'annotation-clear-all');
+assert.equal(byId(pdf.renderPage(ui),'annotation-clear-confirmation'),undefined);
+console.log('Top annotation toolbar, narrow layout, clipboard recovery, and scoped bulk-delete confirmation passed');

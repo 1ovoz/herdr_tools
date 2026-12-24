@@ -617,7 +617,7 @@ def render(client, source, width, height, directory):
     path = store_image(data, width, pixels_high, directory)
     return dict(image=path, width=width, height=pixels_high, truncated=natural_height > pixels_high,
                 documentWidth=max(width, layout['width']), documentHeight=natural_height,
-                revision=[str(v) for v in (revision if client.on else revision[:3])])
+                revision=[str(v) for v in revision])
 
 
 def reserve_frame_space(directory, path, size, previous):
@@ -809,7 +809,7 @@ class PlayPage:
         path = store_image(base64.b64decode(screenshot['data'], validate=True), self.width, self.height,
                            self.directory, play=True, previous=self.last_image)
         self.last_image = path
-        revision = self.site.revision if self.site.client.on else self.site.revision[:3]
+        revision = self.site.revision
         viewport = layout['cssVisualViewport']
         return dict(image=str(path), width=self.width, height=self.height, pagePath=page_path,
                     documentWidth=layout['cssContentSize']['width'], documentHeight=layout['cssContentSize']['height'],
