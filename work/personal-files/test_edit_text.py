@@ -282,7 +282,7 @@ class TextEdits(unittest.TestCase):
         result = subprocess.run(
             ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
              "$ErrorActionPreference='Stop'; "
-             "$owner=(Get-Acl -LiteralPath $env:HERDR_FIXTURE_PATH).GetOwner([Security.Principal.SecurityIdentifier]); "
+             "$owner=[IO.File]::GetAccessControl($env:HERDR_FIXTURE_PATH).GetOwner([Security.Principal.SecurityIdentifier]); "
              "if ($owner -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) { exit 0 }; "
              "if ($owner.Value -eq 'S-1-5-32-544') { exit 10 }; exit 11"],
             env=dict(os.environ, HERDR_FIXTURE_PATH=str(path)), timeout=30)

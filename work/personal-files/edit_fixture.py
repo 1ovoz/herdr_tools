@@ -17,12 +17,13 @@ def create_document(path, data):
 $ErrorActionPreference = 'Stop'
 $file = $env:HERDR_FIXTURE_PATH
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$owner = (Get-Acl -LiteralPath $file).GetOwner([Security.Principal.SecurityIdentifier]).Value
+# Windows PowerShell can inherit a PowerShell 7 module path on hosted runners.
+$owner = [IO.File]::GetAccessControl($file).GetOwner([Security.Principal.SecurityIdentifier]).Value
 if ($owner -eq $user) { exit 0 }
 if ($owner -ne 'S-1-5-32-544') { throw 'Unexpected owner for a new test file' }
 & "$env:SystemRoot\System32\icacls.exe" $file /setowner "*$user" /q | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not set fixture owner' }
-if ((Get-Acl -LiteralPath $file).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user) {
+if ([IO.File]::GetAccessControl($file).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user) {
     throw 'Test document is not owned by the current account'
 }
 """
