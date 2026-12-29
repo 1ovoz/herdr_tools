@@ -71,6 +71,18 @@ jobs:
           }
           $zip = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'herdr-checks') -Filter '*.zip')
           if ($zip.Count -ne 1) { throw 'Expected one Windows test archive' }
-          & $scanner -Scan -ScanType 3 -File $zip[0].FullName
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zip[0].FullName)) { throw 'Defender scan failed' }
+          $file = Join-Path $env:USERPROFILE ("Herdr-test-" + [guid]::NewGuid() + ".zip")
+          Copy-Item -LiteralPath $zip[0].FullName -Destination $file
+          $result = & $scanner -Scan -ScanType 3 -File $file 2>&1
+          $exitCode = $LASTEXITCODE
+          $result | Write-Output
+          if ($exitCode -ne 0 -or -not (Test-Path -LiteralPath $file)) { throw 'Defender scan failed' }
+          if ((Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $zip[0].FullName).Hash) {
+            throw 'Archive changed during scan'
+          }
+          if ($result -match 'skipped' -or -not ($result -match 'found no threats|no threats found')) {
+            Write-Output '::warning::Defender did not confirm a clean scan. Check the output above.'
+            'Defender ZIP scan **unconfirmed**.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
           "Defender ZIP scan completed with definitions $($status.AntivirusSignatureVersion)." >> $env:GITHUB_STEP_SUMMARY

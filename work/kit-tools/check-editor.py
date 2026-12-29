@@ -49,6 +49,7 @@ def bridge_worker(bridge, args):
 
 
 def check_transport(bridge, root, remote):
+    from edit_fixture import create_document
     root.mkdir()
     temp = root / 'temp'
     temp.mkdir()
@@ -79,7 +80,7 @@ def check_transport(bridge, root, remote):
                                        ('note.md', '# ', '\n', b'\xef\xbb\xbf')):
         source = root / name
         versions = [f'{prefix}{MARKERS[0]} {MARKERS[1]} {index}\n' for index in range(4)]
-        source.write_bytes(bom + versions[0].replace('\n', newline).encode('utf-8'))
+        create_document(source, bom + versions[0].replace('\n', newline).encode('utf-8'))
         opened = call('text', source)
         require(opened.get('text') == versions[0] and bool(opened.get('editToken')),
                 f'{name} did not open with the expected text and edit token')
@@ -142,4 +143,5 @@ if __name__ == '__main__':
     if len(sys.argv) > 2 and sys.argv[1] == '--bridge':
         bridge_worker(Path(sys.argv[2]), sys.argv[3:])
     else:
+        sys.path.insert(0, str(SCRIPT.parents[1] / 'personal-files'))
         main()

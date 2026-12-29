@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import file_host
+from edit_fixture import create_document
 
 
 class TextEdits(unittest.TestCase):
@@ -18,7 +19,7 @@ class TextEdits(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
         self.path = self.root / '.env'
-        self.path.write_bytes(b'KEY=original\n')
+        create_document(self.path, b'KEY=original\n')
 
     def request(self, action, path=None, **fields):
         with mock.patch.object(file_host, 'archive_maintenance'):
@@ -38,7 +39,9 @@ class TextEdits(unittest.TestCase):
                                     ('메모.TXT', b'', b'\n')):
             with self.subTest(name=name):
                 path = self.root / name
-                path.write_bytes(bom + b'KEY=one' + newline + b'END')
+                if path == self.path:
+                    path.unlink()
+                create_document(path, bom + b'KEY=one' + newline + b'END')
                 opened = self.read(path)
                 self.assertEqual(opened['text'], 'KEY=one\nEND')
                 token = opened['editToken']
@@ -127,7 +130,7 @@ class TextEdits(unittest.TestCase):
         before = self.path.stat()
         token = self.read()['editToken']
         replacement = self.root / 'replacement'
-        replacement.write_bytes(self.path.read_bytes())
+        create_document(replacement, self.path.read_bytes())
         os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
         os.replace(replacement, self.path)
         with self.assertRaisesRegex(ValueError, '^edit_conflict$'):
@@ -137,7 +140,7 @@ class TextEdits(unittest.TestCase):
     def test_token_is_bound_to_document_and_retired_after_save(self):
         token = self.read()['editToken']
         other = self.path.with_name('.env.other')
-        other.write_bytes(self.path.read_bytes())
+        create_document(other, self.path.read_bytes())
         with self.assertRaisesRegex(ValueError, '^edit_conflict$'):
             self.save(token, 'replacement', other)
         self.save(token, 'first save')
@@ -271,6 +274,27 @@ class TextEdits(unittest.TestCase):
         after = subprocess.check_output(['/bin/ls', '-le', str(self.path)]).splitlines()[1:]
         self.assertEqual(before, after)
         self.assertEqual(file_host.mac_quarantine(self.path), b'0081;12345678;test;')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows default file ownership')
+    def test_windows_default_owner_policy(self):
+        path = self.root / 'default.txt'
+        path.write_bytes(b'default owner')
+        result = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
+             "$ErrorActionPreference='Stop'; "
+             "$owner=(Get-Acl -LiteralPath $env:HERDR_FIXTURE_PATH).GetOwner([Security.Principal.SecurityIdentifier]); "
+             "if ($owner -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) { exit 0 }; "
+             "if ($owner.Value -eq 'S-1-5-32-544') { exit 10 }; exit 11"],
+            env=dict(os.environ, HERDR_FIXTURE_PATH=str(path)), timeout=30)
+        self.assertIn(result.returncode, (0, 10))
+        if result.returncode == 10:
+            print('Default owner is Administrators. Verifying read-only behavior.')
+            self.assertNotIn('editToken', self.read(path))
+            with self.assertRaises(ValueError):
+                self.save(self.read()['editToken'], 'changed', path)
+        else:
+            self.assertIn('editToken', self.read(path))
+        self.assertEqual(path.read_bytes(), b'default owner')
 
     @unittest.skipUnless(os.name == 'nt', 'Windows access list')
     def test_save_retains_windows_acl(self):

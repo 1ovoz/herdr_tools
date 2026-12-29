@@ -40,7 +40,14 @@ def build():
         with ZipFile(archive) as package:
             package.extractall(TEMP)
     else:
-        python('stage.py', '--macos-dir', KIT)
+        stage = TEMP / 'build' / KIT.name
+        python('stage.py', '--macos-dir', stage)
+        archive = TEMP / 'Herdr-Mod-Kit-macOS.zip'
+        run('/usr/bin/ditto', '-c', '-k', '--keepParent', '--norsrc', stage, archive)
+        run('/usr/bin/ditto', '-x', '-k', archive, TEMP)
+        for name in ('Install-macOS.command', 'Diagnose-macOS.command', 'common/macos_decoder'):
+            if not os.access(KIT / name, os.X_OK):
+                raise RuntimeError(f'Archive did not preserve executable bit on {name}')
     sys.path.insert(0, str(KIT))
     import kit
     if not kit.PAYLOAD_SHA256 or kit.PACKAGE_TARGET != ('windows-x64' if WINDOWS else 'macos-arm64'):
@@ -70,6 +77,7 @@ def tests():
     if WINDOWS:
         required.update({
             'test_edit_text.TextEdits.test_save_retains_windows_acl',
+            'test_edit_text.TextEdits.test_windows_default_owner_policy',
             'test_edit_text.TextEdits.test_save_retains_windows_alternate_data_streams',
             'test_folder_edits.FolderEdits.test_delete_removes_junction_without_visiting_its_target',
             'test_bridge.Transfers.test_zone_preserved_on_local_download_and_files_copy',
@@ -116,17 +124,23 @@ def ui():
     for name in ('main.js', 'unread.js', 'toast.js'):
         if (WORK / 'kit-version' / name).read_bytes() != (mods / 'herdr-kit-version' / name).read_bytes():
             raise RuntimeError('The packaged notification module differs from the tested source')
+    sys.path.insert(0, str(KIT))
+    import kit
+    profile = TEMP / 'link-profile'
+    for mod in (kit.MODS['transfer'], kit.LINKS_MOD):
+        kit.stage_mod(kit.payload_records(), mod, profile / 'mods' / mod)
+    run('node', TOOLS / 'check-tabs-and-links.cjs', profile)
 
 
 def smoke():
     python('check-file-actions.py', KIT / 'common/bridge.py')
-    python('check-editor.py', KIT)
     sys.path.insert(0, str(KIT))
     import kit
     kit.check_package(kit.payload_records())
     if not kit.renderer_check(KIT / 'mods/herdr-kit-pdf', KIT / 'common'):
         raise RuntimeError('Native renderer did not produce expected pixels and selectable text')
     print('Native renderer passed the packaged PDF probe')
+    python('check-editor.py', KIT)
 
 
 if __name__ == '__main__':

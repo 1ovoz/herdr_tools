@@ -1653,6 +1653,13 @@ def finish_upload(q,target):
     fd=open_stage(part,q['identity'],os.O_RDWR if split else os.O_RDONLY,q.get('birth',0),exclusive=split)
     try:
         before=os.fstat(fd)
+        if os.name=='nt':
+            # Windows path and descriptor stats can report different ctime clocks.
+            # Bind the name to the open file, then compare each clock to itself.
+            named=part.lstat()
+            if archive_link(named) or named.st_nlink!=1 or stage_identity(named)!=stage_identity(before):
+                raise ValueError('Temporary file was replaced')
+            named_version=document_revision(part,named)
         if before.st_size!=q['size']:raise ValueError('Upload verification failed')
         if action!='publish-upload':
             with os.fdopen(fd,'rb',closefd=False) as original:
@@ -1672,8 +1679,12 @@ def finish_upload(q,target):
         if os.name=='nt':
             os.close(fd)
             fd=None
+        else:
+            named=staged
         current=part.lstat()
-        if stage_identity(current)!=stage_identity(before) or current.st_ctime_ns!=staged.st_ctime_ns or current.st_nlink!=1:
+        if (archive_link(current) or current.st_nlink!=1 or stage_identity(current)!=stage_identity(before)
+                or current.st_ctime_ns!=named.st_ctime_ns
+                or (os.name=='nt' and document_revision(part,current)!=named_version)):
             raise ValueError('Temporary file was replaced')
         publish_file(part,target,q['overwrite'],previous,staged)
     finally:

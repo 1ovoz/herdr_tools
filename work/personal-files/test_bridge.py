@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import struct
 import zlib
 import unittest
@@ -419,6 +420,35 @@ class Transfers(unittest.TestCase):
         with patch.object(bridge,'CHUNK_STEPS',((bridge.CHUNK,1),)):
             with self.assertRaises(bridge.Failure):bridge.upload(self.client,str(source),str(self.remote))
         self.assertFalse((self.remote/source.name).exists())
+
+    def test_windows_upload_compares_change_times_from_the_same_source(self):
+        host=bridge.file_host
+        target=self.remote/'finished.bin'
+        data=b'verified upload'
+        for changed in (False,True):
+            with self.subTest(changed=changed):
+                part=self.remote/'.herdr-upload-fixture.part'
+                part.write_bytes(data)
+                info=part.lstat()
+                fields={key:getattr(info,key) for key in dir(info) if key.startswith('st_')}
+                fields.update(st_birthtime_ns=host.creation_time(info) or 1,st_ctime_ns=info.st_ctime_ns-100)
+                named=SimpleNamespace(**{**fields,'st_ctime_ns':info.st_ctime_ns})
+                opened=SimpleNamespace(**fields)
+                request=dict(action='finish',part=str(part),identity=host.stage_identity(opened),
+                             size=len(data),sha256=hashlib.sha256(data).hexdigest(),overwrite=False)
+                windows_os=SimpleNamespace(**{**vars(os),'name':'nt','fstat':lambda fd:opened})
+                revision=host.document_revision(part,info)
+                final=revision[:-1]+[revision[-1]+100] if changed else revision
+                with (patch.object(host,'os',windows_os), patch.object(type(part),'lstat',return_value=named),
+                      patch.object(host,'document_revision',side_effect=[revision,final]),
+                      patch.object(host,'publish_file') as publish, patch.object(host,'finish_stage')):
+                    if changed:
+                        with self.assertRaisesRegex(ValueError,'Temporary file was replaced'):
+                            host.finish_upload(request,target)
+                        publish.assert_not_called()
+                    else:
+                        self.assertEqual(host.finish_upload(request,target)['sha256'],request['sha256'])
+                        publish.assert_called_once()
 
     def small_chunks(self):
         return patch.object(bridge,'CHUNK_STEPS',((64*1024,4),(16*1024,1)))
