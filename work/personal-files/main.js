@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Button, Editor, EditorState, Input, InputState, Progress, ProgressTrack, ProgressIndicator } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, checking, appHome, openOverlay, closeOverlay, shared, setShared, run, layout, notify } from "herdr";
+import { spaces, panes, focused, machines, exec, readTextFile, writeTextFile, watchFolder, theme, settings, window, props, checking, appHome, openOverlay, closeOverlay, shared, setShared, run, layout, notify } from "herdr";
 import { bridge, jobId, uploadRequests } from "./actions.js";
 import { gitProgram } from "./git-program.js";
 import { DocumentView } from "./document-view.js";
@@ -11,14 +11,17 @@ import { fileDocument, openDocument, movement, startDocumentDrag, splitDocument,
 function location() {
   if (props()?.folder) return { cwd: props().folder, on: props().on ?? null, space: "pinned" };
   const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+  const allPanes = f?.pane ? panes() : [];
+  const pane = allPanes.find(p => p.pane === f.pane);
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  const nearby = pane?.mod ? panes().find(candidate=>candidate.tab===pane.tab && candidate.terminal && candidate.cwd) : null;
+  const nearby = pane?.mod ? allPanes.find(candidate=>candidate.tab===pane.tab && candidate.terminal && candidate.cwd) : null;
   return { cwd: pane?.cwd || f?.cwd || nearby?.cwd || space?.folder, on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000, LIST_TIMEOUT = 15000;
+// Recent trees make returning to a folder instant while its listing is verified again.
+const RECENT_LIST_MS = 30000, RECENT_LISTS = 3, RECENT_LIST_BUDGET = TOTAL * 2;
 // Listing starts programs, so reported changes wait this long after the last listing.
 const MIN_REFRESH_MS = 2000;
 // The whole tree is read again at these intervals: on another machine, while its listing keeps changing or
@@ -110,9 +113,10 @@ function findNode(node,id) {
 
 let systemPowerShell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
 
-async function windowsDirectories(paths, on) {
+async function windowsDirectories(paths, on, needed) {
   const output = [];
   for (let i=0; i<paths.length;) {
+    if (!needed()) return null;
     const batch = [paths[i++]];
     const encode = rows => encodeURIComponent(JSON.stringify(rows)).replace(/'/g, "%27");
     while (i<paths.length && batch.length<40 && encode([...batch,paths[i]]).length<24000)
@@ -136,7 +140,9 @@ ConvertTo-Json -InputObject $rows -Depth 5 -Compress`;
     if (!on && systemPowerShell) {
       try { result=await exec(systemPowerShell,args,{timeout:LIST_TIMEOUT}); } catch { systemPowerShell=null; }
     }
+    if (!needed()) return null;
     result ??= await exec("powershell",args,{on,timeout:LIST_TIMEOUT});
+    if (!needed()) return null;
     if (result.code!==0) throw new Error(result.stderr || "Cannot list these folders");
     const rows=JSON.parse(result.stdout);
     if (!Array.isArray(rows) || rows.length!==batch.length) throw new Error("Incomplete folder listing");
@@ -147,8 +153,8 @@ ConvertTo-Json -InputObject $rows -Depth 5 -Compress`;
 
 // Lists several folders in one program. Each answer is the folder's entries, null when it is not a folder,
 // or the error that stopped its listing.
-async function listFolders(paths, on) {
-  if (!on && window()?.platform === "windows") return windowsDirectories(paths,on);
+async function listFolders(paths, on, needed) {
+  if (!on && window()?.platform === "windows") return windowsDirectories(paths,on,needed);
   // Perl streams directory entries on macOS and many remote hosts. Keep a POSIX
   // find/awk fallback for hosts that only provide basic system tools.
   const script = `if command -v perl >/dev/null 2>&1; then
@@ -241,13 +247,16 @@ for d do
 done`;
   const out = [];
   for (let first = 0; first < paths.length; first += 40) {
+    if (!needed()) return null;
     const group = paths.slice(first, first + 40);
     let r;
     try { r = await exec("sh", ["-c", script, "files", ...group], { on, timeout: LIST_TIMEOUT }); }
     catch (e) {
-      if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectories(paths,on);
+      if (!needed()) return null;
+      if (on && String(e).includes("cannot start sh: program not found")) return windowsDirectories(paths,on,needed);
       throw e;
     }
+    if (!needed()) return null;
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const fields = r.stdout.split("\0"), found = [];
     let escapedNames;
@@ -293,7 +302,7 @@ function changedFolders(paths, root, expanded) {
 
 // A repository's config can name programs that `git status` would run. Listing a folder must not run what the
 // folder supplies, so its marks are skipped. Config from the account and the system is the person's own.
-async function repositoryRunsPrograms(git, cwd, on) {
+async function repositoryRunsPrograms(git, cwd, on, needed) {
   const ask = flags => exec(git, ["config", ...flags, "-z", "--get-regexp", GIT_COMMAND_KEYS], { cwd, on });
   try {
     const scoped = await ask(["--show-scope"]);
@@ -305,7 +314,7 @@ async function repositoryRunsPrograms(git, cwd, on) {
     if (scoped.code === 1) return false;
     if (scoped.code !== 129) return true;
     // Git before 2.26 cannot report scopes: ask for the repository's own config instead.
-    return (await ask(["--local", "--includes"])).code !== 1;
+    return !needed() || (await ask(["--local", "--includes"])).code !== 1;
   } catch { return true; }
 }
 
@@ -358,6 +367,7 @@ export default class Files extends DocumentView {
       return;
     }
     this.saved = new Map();
+    this.recentListings = new Map();
     this.treeFocus = cx.focus_handle();
     const bindings = this.shortcuts().map(a=>({
       keystroke:window()?.platform === "macos" ? a.key.replace(/ctrl-/g, "cmd-") : a.key, action:"personal-files-" + a.id, context:this.keyContext()
@@ -373,6 +383,7 @@ export default class Files extends DocumentView {
 
   // False while the Files block is hidden, or another panel is in front of it.
   shown() {
+    if (window()?.visible === false) return false;
     try {
       if (props()?.folder) return true;
       const path = nodePath(layout(), "files");
@@ -382,9 +393,19 @@ export default class Files extends DocumentView {
     } catch { return true; }
   }
 
+  deferRefresh() {
+    if (this.shown()) return false;
+    this.stale = true;
+    this.stopWatching();
+    this.changeTimer?.cancel?.();
+    this.changeTimer = null;
+    return true;
+  }
+
   // The fallback for changes no watch reports. Nothing is read while the panel is out of sight.
   tick(cx) {
-    if (!this.shown()) { this.stale = true; return; }
+    this.trimListings(Date.now());
+    if (this.deferRefresh()) return;
     if (key() !== this.context?.key) { this.refresh(cx); return; }
     let every = this.on ? (this.quiet >= 6 ? REMOTE_QUIET_MS : REMOTE_MS) : (this.watched ? WATCHED_MS : UNWATCHED_MS);
     if (window()?.active === false) every = Math.max(every, INACTIVE_MS);
@@ -920,18 +941,27 @@ export default class Files extends DocumentView {
     return this.renderDialog(JOB_DIALOG_HEIGHT, cancelled ? "Cancelled" : done ? "Completed" : askReplace ? "Replace existing file?" : title, body, actions);
   }
 
+  stopWatching() {
+    this.watchRun = null;
+    this.watched = null;
+    this.watching?.cancel?.();
+    this.watching = null;
+  }
+
   watch(root, cx) {
     if (this.on || this.watched === root) return;
     this.watched = root;
-    const context = this.context;
+    const context = this.context, run = {};
+    this.watchRun = run;
     cx.spawn(async cx => {
+      const current = () => this.watchRun === run && this.current(context) && !this.deferRefresh();
       try {
-        while (this.context === context) {
+        while (current()) {
           const paths = await (this.watching = watchFolder(root));
-          if (this.current(context)) this.noteChanges(paths, context, cx);
+          if (current()) this.noteChanges(paths, context, cx);
         }
-      }
-      catch { if (this.context === context) this.watched = null; }
+      } catch {}
+      finally { if (this.watchRun === run) this.stopWatching(); }
     });
   }
 
@@ -939,22 +969,24 @@ export default class Files extends DocumentView {
   noteChanges(paths, context, cx) {
     const folders = changedFolders(paths, context.cwd, this.folders);
     if (folders && !folders.size) return;
+    if (!folders || [...folders].some(path => path !== GIT_ONLY)) this.treeListedAt = null;
     this.touched = !folders || this.touched === "all" ? "all" : new Set([...(this.touched || []), ...folders]);
     this.scheduleChanges(cx);
   }
 
   scheduleChanges(cx) {
-    if (!this.touched || this.changeTimer || this.loading) return;
+    if (this.deferRefresh() || !this.touched || this.changeTimer || this.loading) return;
     const apart = window()?.active === false ? UNWATCHED_MS : MIN_REFRESH_MS;
     const wait = Math.max(50, apart - (Date.now() - (this.refreshedAt || 0)));
-    this.changeTimer = cx.timer.after(wait, cx => {
+    const timer = cx.timer.after(wait, cx => {
+      if (this.changeTimer !== timer) return;
       this.changeTimer = null;
-      if (this.loading) return;
+      if (this.deferRefresh() || this.loading) return;
       const touched = this.touched;
       this.touched = null;
-      if (!this.shown()) { this.stale = true; return; }
       this.refresh(cx, false, touched === "all" ? null : touched);
     });
+    this.changeTimer = timer;
   }
 
   current(context) {
@@ -972,8 +1004,11 @@ export default class Files extends DocumentView {
 
   async loadFolder(path, context) {
     const { on, cwd: root } = context;
-    const [entries] = await listFolders([path ? `${root}/${path}` : root], on);
-    if (!this.current(context) || (path && !this.folders.has(path))) return;
+    const needed = () => this.current(context) && (!path || this.folders.has(path)) && !this.deferRefresh();
+    if (!needed()) return;
+    const result = await listFolders([path ? `${root}/${path}` : root], on, needed);
+    if (!result || !needed()) return;
+    const [entries] = result;
     if (!Array.isArray(entries)) throw entries || new Error("Cannot list this folder");
     this.applyFolder(path, entries);
   }
@@ -996,20 +1031,75 @@ export default class Files extends DocumentView {
     this.requestRefresh(cx);
   }
 
+  rememberListing(now) {
+    if (this.treeListedAt == null || now - this.treeListedAt >= RECENT_LIST_MS || this.error || this.touched) return;
+    // Count both directory slots and rows, including empty expanded folders.
+    let size = this.entries.size;
+    for (const entries of this.entries.values()) size += entries.length;
+    if (size > RECENT_LIST_BUDGET) return;
+    this.recentListings.set(this.context.key, {
+      on: this.on, at: this.treeListedAt, entries: this.entries, limited: this.limited, size,
+    });
+    this.trimListings(now);
+  }
+
+  trimListings(now) {
+    let count = 0, size = 0, ready;
+    for (const [id, listing] of [...this.recentListings].reverse()) {
+      if (listing.on) ready ??= new Set(machines().filter(machine => machine.layout === "ready").map(machine => machine.name));
+      if (now - listing.at >= RECENT_LIST_MS || count >= RECENT_LISTS || size + listing.size > RECENT_LIST_BUDGET ||
+        (listing.on && !ready.has(listing.on))) {
+        this.recentListings.delete(id);
+      } else {
+        count++;
+        size += listing.size;
+      }
+    }
+  }
+
+  dropCachedListing() {
+    if (!this.cachedListing) return;
+    this.cachedListing = false;
+    this.entries = new Map();
+    this.limited = false;
+  }
+
+  invalidateListings(change) {
+    const affects = on => change?.on === undefined || change.on === on;
+    for (const [id, listing] of this.recentListings) {
+      if (affects(listing.on)) this.recentListings.delete(id);
+    }
+    if (affects(this.on)) {
+      this.treeListedAt = null;
+      this.listingChange = {};
+      this.dropCachedListing();
+    }
+  }
+
   // Reads the tree again. `only` names the shown folders a watch reported; without it everything is read.
   refresh(cx, queueIfBusy = false, only = null) {
-    const { cwd, on } = location(), next = key();
+    if (this.deferRefresh()) return;
+    const place = location(), { cwd, on } = place, next = JSON.stringify(place);
     if (next !== this.context?.key) {
+      const now = Date.now(), recent = this.recentListings.get(next);
+      this.recentListings.delete(next);
+      this.rememberListing(now);
+      const restored = recent && now - recent.at < RECENT_LIST_MS &&
+        (!on || machines().some(machine => machine.name === on && machine.layout === "ready"));
       this.clearFileDrag(cx);
       this.selected = null;
       if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file });
       if (this.saved.size > 50) this.saved.delete(this.saved.keys().next().value);
       const saved = this.saved.get(next);
-      this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
-      this.pending = new Set(); this.marks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false;
+      this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.folders = new Set(saved?.folders);
+      this.entries = restored ? recent.entries : new Map();
+      this.cachedListing = Boolean(restored);
+      this.treeListedAt = restored ? recent.at : null;
+      this.limited = restored && recent.limited;
+      this.pending = new Set(); this.marks = {}; this.show(null); this.watched = null; this.error = null;
       this.loading = false; this.refreshAgain = false;
       // The folder that was shown is no longer watched.
-      this.watching?.cancel?.(); this.watching = null;
+      this.stopWatching();
       this.changeTimer?.cancel?.(); this.changeTimer = null;
       this.touched = null; this.quiet = 0; this.listed = null; this.gitNote = null;
       only = null;
@@ -1020,15 +1110,28 @@ export default class Files extends DocumentView {
       if (queueIfBusy) this.refreshAgain = true;
       return;
     }
-    const context = this.context;
+    const context = this.context, listingChange = this.listingChange;
+    const current = () => this.current(context) && this.listingChange === listingChange && !this.deferRefresh();
     this.loading = true;
-    if (!only) { this.limited = false; this.stale = false; }
+    if (!only) {
+      this.stale = false;
+      this.touched = null;
+      this.changeTimer?.cancel?.();
+      this.changeTimer = null;
+    }
     cx.spawn(async cx => {
       try {
+        if (!current()) return;
         const wanted = only ? [...only].filter(path => path !== GIT_ONLY && (path === "" || this.folders.has(path))) : ["", ...this.folders];
-        // One program lists every folder that is read.
-        const listed = wanted.length ? await listFolders(wanted.map(path => path ? `${cwd}/${path}` : cwd), on) : [];
-        if (!this.current(context)) return;
+        const listed = wanted.length ? await listFolders(wanted.map(path => path ? `${cwd}/${path}` : cwd), on, current) : [];
+        if (!listed || !current()) return;
+        const read = new Set(wanted);
+        if (!only) {
+          // A complete read replaces the cached tree in one render. Its old rows cannot affect the limits.
+          if (this.cachedListing) this.entries = new Map();
+          this.limited = false;
+        }
+        let listingError = null;
         wanted.forEach((path, i) => {
           const entries = listed[i];
           if (path && (!this.folders.has(path) || !this.entryAt(path)?.dir || entries === null)) {
@@ -1036,25 +1139,45 @@ export default class Files extends DocumentView {
             this.entries.delete(path);
             return;
           }
-          if (!Array.isArray(entries)) throw entries || new Error("Cannot list this folder");
+          if (!Array.isArray(entries)) {
+            const error = entries || new Error("Cannot list this folder");
+            if (!path) throw error;
+            this.entries.delete(path);
+            listingError ??= String(error);
+            return;
+          }
           this.applyFolder(path, entries);
         });
         // An open folder is dropped once its parent's new listing no longer has it.
         for (const folder of only ? [...this.folders] : []) {
           const slash = folder.lastIndexOf("/"), parent = slash < 0 ? "" : folder.slice(0, slash);
-          if ((parent && !this.folders.has(parent)) || (wanted.includes(parent) && !this.entryAt(folder)?.dir)) {
+          if ((parent && !this.folders.has(parent)) || (read.has(parent) && !this.entryAt(folder)?.dir)) {
             this.folders.delete(folder);
             this.entries.delete(folder);
           }
         }
         if (this.selected?.path && this.entryAt(this.selected.path)?.dir !== this.selected.dir) this.selected = null;
+        if (!only) this.cachedListing = false;
+        if (listingError || this.touched) this.treeListedAt = null;
+        else if (read.has("") && [...this.folders].every(folder => read.has(folder) && this.entries.has(folder))) {
+          this.treeListedAt = Date.now();
+        }
+        if (wanted.length) {
+          this.error = listingError;
+          this.watch(cwd, cx);
+          cx.notify();
+        }
         const git = await gitProgram(on);
+        if (!current()) return;
         const top = git ? await exec(git, ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null) : null;
+        if (!current()) return;
         const marks = {};
         let gitNote = null;
         if (top?.code === 0) {
           const repository = `${on ?? ""}\n${top.stdout.trim()}`;
-          if (!(shared(TRUSTED) || []).includes(repository) && await repositoryRunsPrograms(git, cwd, on)) gitNote = repository;
+          const off = !(shared(TRUSTED) || []).includes(repository) && await repositoryRunsPrograms(git, cwd, on, current);
+          if (!current()) return;
+          if (off) gitNote = repository;
           else {
             // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
             // A submodule is compared by its commit only, so no status runs inside it under its own config.
@@ -1065,16 +1188,21 @@ export default class Files extends DocumentView {
             }
           }
         }
-        if (!this.current(context)) return;
-        this.marks = marks; this.gitNote = gitNote; this.error = null; this.watch(cwd, cx);
+        if (!current()) return;
+        this.marks = marks; this.gitNote = gitNote;
         if (on && !only) {
           // Another machine reports no changes: read less often while its listing stays the same.
           const now = JSON.stringify([[...this.entries], marks]);
           this.quiet = now === this.listed ? (this.quiet || 0) + 1 : 0;
           this.listed = now;
         }
-      } catch (e) { if (this.current(context)) this.error = String(e); }
-      finally {
+      } catch (e) {
+        if (current()) {
+          this.treeListedAt = null;
+          this.dropCachedListing();
+          this.error = String(e);
+        }
+      } finally {
         if (this.context === context) {
           this.loading = false;
           this.refreshedAt = Date.now();
@@ -1137,21 +1265,24 @@ export default class Files extends DocumentView {
   }
 
   rows(prefix, depth, out, t, linked = false) {
-    const root=this.root,on=this.on;
+    const root=this.root,on=this.on,context=this.context,cached=this.cachedListing;
+    const interactive = () => !cached && this.current(context);
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
       const target = menuTarget(root,on,path,entry.dir,entry.name,linked || entry.link);
-      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(this.dropFolder === path ? t.selected : t.hover))
+      out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7)
+        .when(!cached,el=>el.cursor_pointer().hover(s => s.bg(this.dropFolder === path ? t.selected : t.hover)))
         .when(this.selected?.source === target.source && this.selected?.on === on,el=>el.bg(t.selected))
         .on_click((event, cx) => {
-          if (this.fileDragged || this.root !== root || this.on !== on) return;
+          if (!interactive() || this.fileDragged || this.root !== root || this.on !== on) return;
           if (entry.dir && event.click_count === 1) this.toggle(path,cx);
           if (!entry.dir && event.click_count === 2) this.openFile(target,cx);
         })
         .on_mouse_down("left",(event,cx)=>{
           cx.stop_propagation();
+          if (!interactive()) return;
           this.openPane = focused()?.pane ?? this.openPane;
           this.selected = target;
           this.treeFocus.focus();
@@ -1159,9 +1290,15 @@ export default class Files extends DocumentView {
           this.fileDragged=false;
           this.documentPress=entry.dir || (!this.transfer && !this.pdf) ? null : {point:event.position,parent:prefix,context:this.context,doc:fileDocument(target.source,target.on)};
         })
-        .when(this.transfer && entry.dir,el=>this.fileDropTarget(el,path,t))
-        .when(this.transfer || (this.pdf && !entry.dir),el=>el.on_mouse_down("right",(_e,cx)=>this.showMenu(target,cx)))
-        .when(this.transfer && entry.dir,el=>el.on_drop((event,cx)=>{cx.stop_propagation();this.upload(event.paths,`${root}/${path}`,on);}))
+        .when(!cached && this.transfer && entry.dir,el=>this.fileDropTarget(el,path,t))
+        .when(this.transfer || (this.pdf && !entry.dir),el=>el.on_mouse_down("right",(_e,cx)=>{
+          if (interactive()) this.showMenu(target,cx);
+          else cx.stop_propagation();
+        }))
+        .when(this.transfer && entry.dir,el=>el.on_drop((event,cx)=>{
+          cx.stop_propagation();
+          if (interactive()) this.upload(event.paths,`${root}/${path}`,on);
+        }))
         .child(entry.dir ? svg(`mods/files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .when(Boolean(entry.link), el => el.tooltip("Symbolic link"))
@@ -1179,11 +1316,13 @@ export default class Files extends DocumentView {
     if(this.mode==="pdf" || this.mode==="document" || this.mode==="group") return this.renderDocument(cx);
     if(this.mode==="drop") return this.renderDrop();
     if(this.mode==="lift") return this.renderLift();
+    if (!checking()) this.deferRefresh();
     const changed=shared("personal-files.changed");
     const changeId = changed?.id ?? changed;
     const newContext = !checking() && key() !== this.context?.key;
     const newChange = changeId !== this.changed;
     if (!checking() && (newContext || newChange)) {
+      if (newChange) this.invalidateListings(changed);
       if (newChange && changed?.source && changed.on === this.on) {
         const source = pathKey(changed.source,this.on);
         const affected = path => path && (changed.isDirectory
@@ -1264,9 +1403,10 @@ export default class Files extends DocumentView {
           }
         })
         .when(this.transfer && rootTarget,tree=>tree.on_mouse_down("right",(_e,cx)=>this.showMenu(rootTarget,cx)))
+        .when(this.cachedListing,tree=>tree.child(div().id("files-cached-status").px(8).py(4).text_size(11).text_color(t.dim).child("Refreshing…")))
         .on_drop((event,cx)=>{cx.stop_propagation();if(root)this.upload(event.paths,root,on);})
         .children(this.rows("", 0, [], t))
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading && !this.entries.has("") ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))
         .when(Boolean(this.gitNote), el => el.child(div().id("git-marks-off").p(8).text_size(11).text_color(t.dim).cursor_pointer()
           .tooltip("Git would run programs named in this repository's own config to compare files. Click if you trust this repository.")

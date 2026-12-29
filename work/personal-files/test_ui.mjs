@@ -9,7 +9,7 @@ const ids = new Map(), overlays = [], closed = [], jobs = [], shared = new Map()
 const splits = [], tasks = [], copied = [], opened = [];
 const destinations = [], listed = [], listings = new Map();
 const timers = [], written = [], bridgeReplies = [], gitCalls = [];
-let focusedPane = null, listingRuns = 0, gitMock = null, layoutValue = null, windowActive = true;
+let focusedPane = null, listingRuns = 0, gitMock = null, layoutValue = null, windowActive = true, windowVisible = true;
 let activeFocus = null;
 let propsValue = {}, bridgeResult = {ok:true,path:'/download'}, stopped = 0, tid = 0, paints = 0, zoom = 1;
 function element() {
@@ -54,7 +54,8 @@ const context = {
     set_selected_range(range) { this.selection = range; }})},
   Button: {new: id => element().id(id)}, Input: {new:element}, EditorState:{}, Editor:{}, notify() {},
   Progress: {new: id => element().id(id)}, ProgressTrack: {new:element}, ProgressIndicator: {new:element},
-  spaces:() => [], panes:() => [], focused:() => focusedPane, window:() => ({platform:'windows',active:windowActive}),
+  spaces:() => [], panes:() => [], focused:() => focusedPane, window:() => ({platform:'windows',active:windowActive,visible:windowVisible}),
+  machines:() => [{name:'lab',layout:'ready'},{name:'elsewhere',layout:'ready'}],
   exec: async (program,args,options) => {
     if (program === 'git') { gitCalls.push(args); return gitMock ? gitMock(args,options) : {code:1}; }
     assert.equal(program,'sh');
@@ -64,7 +65,8 @@ const context = {
     for (const path of args.slice(3)) {
       listed.push([options.on,path]);
       const entries = listings.get(path);
-      stdout += 'D\0' + (entries ? 1 : 0) + '\0' + (entries || []).map(e => (e.dir?'d':'f') + '\0' + e.name + '\0').join('');
+      stdout += 'D\0' + (entries ? 1 : 0) + '\0' + (entries instanceof Error ? `E\0${entries.message}\0` :
+        (entries || []).map(e => (e.dir?'d':'f') + '\0' + e.name + '\0').join(''));
     }
     return {code:0,stdout};
   }
@@ -638,6 +640,268 @@ paced.file.refreshedAt -= 20_000;
 paced.file.tick(cx); await finish();
 assert.equal(listingRuns,runs+3);
 assert.equal(paced.file.quiet,7);
+
+// Only the first of three listing batches may start if the tab changes while it is running.
+for (const {root, on, program} of [
+  {root:'/batch-a',on:'lab',program:'sh'},
+  {root:'C:/batch-a',on:null,program:'powershell'},
+]) {
+  const scan = panel(root,on);
+  const folders = Array.from({length:81},(_,i)=>({name:`dir-${i}`,dir:true}));
+  scan.file.folders = new Set(folders.map(folder=>folder.name));
+  listings.set(root,folders);
+  const beforeSwitch = [], gitRoots = [], originalExec = context.exec;
+  let unblock, started;
+  const firstBatch = new Promise(resolve=>{ started = resolve; });
+  context.exec = async (name,args,options) => {
+    if (name === 'git') { gitRoots.push(options.cwd); return {code:1}; }
+    const paths = program === 'sh' ? args.slice(3) :
+      JSON.parse(decodeURIComponent(args[3].match(/unescapeDataString\('([^']+)'\)/i)[1]));
+    const reply = program === 'sh' ? await originalExec(name,args,options) :
+      {code:0,stdout:JSON.stringify(paths.map(folder=>({entries:listings.get(folder) ?? []})))};
+    if (!paths[0].startsWith(root)) return reply;
+    beforeSwitch.push(paths.length);
+    if (beforeSwitch.length === 1) await new Promise(resolve=>{ unblock = resolve; started(); });
+    return reply;
+  };
+  context.checking = () => false;
+  scan.file.requestRefresh(cx);
+  const abandoned = tasks.shift()(cx);
+  await Promise.race([firstBatch,abandoned.then(()=>assert.fail(`First ${program} batch did not start: ${scan.file.error}`))]);
+  const nextRoot = root.replace(/batch-a$/,'batch-b');
+  listings.set(nextRoot,[{name:'next.txt',dir:false}]);
+  render(scan.file,{...scan.props,folder:nextRoot});
+  await finish();
+  unblock();
+  await abandoned;
+  assert.deepEqual(beforeSwitch,[40],`${program} skips later batches after the tab switches`);
+  assert.ok(!gitRoots.includes(root),`${program} skips Git on the abandoned tab`);
+  context.exec = originalExec;
+  context.checking = () => true;
+}
+
+// Hidden windows defer both scheduled folder updates and polling until restored.
+{
+  const background = panel('/hidden-window');
+  propsValue = background.props;
+  listings.set('/hidden-window',[{name:'visible-again.txt',dir:false}]);
+  background.file.noteChanges(['/hidden-window/new.txt'],background.file.context,cx);
+  windowVisible = false;
+  const beforeHidden = listingRuns;
+  timers.shift().fn(cx);
+  background.file.noteChanges(['/hidden-window/other.txt'],background.file.context,cx);
+  background.file.refreshedAt -= 100_000;
+  background.file.tick(cx);
+  await finish();
+  assert.equal(listingRuns,beforeHidden,'A hidden window does not start background folder reads');
+  assert.equal(timers.length,0,'A hidden window does not arm new watch refreshes');
+  windowVisible = true;
+  context.checking = () => false;
+  render(background.file,background.props);
+  await finish();
+  render(background.file,background.props);
+  assert.ok(ids.has('file-visible-again.txt'),'Showing the window catches up on skipped changes');
+  context.checking = () => true;
+}
+
+// Return to a recently shown tree before the reread has even started.
+{
+  const originalChecking = context.checking;
+  const originalSpaces = context.spaces;
+  const originalMachines = context.machines;
+  const realClock = context.Date;
+  let now = Date.now();
+  context.Date = {now: () => now};
+  let space;
+  context.spaces = () => [space];
+  function focus(tab, cwd, machine = 'lab', id = 'file-session') {
+    space = {id,machine,active:true};
+    focusedPane = {space:id,tab,pane:`${tab}-pane`,terminal:`${machine}/${tab}`,cwd};
+  }
+  const p = {transfer:true,pdf:true};
+  listings.set('/tab-a',[{name:'src',dir:true},{name:'first.txt',dir:false}]);
+  listings.set('/tab-a/src',[{name:'child.txt',dir:false}]);
+  listings.set('/tab-b',[{name:'second.txt',dir:false}]);
+  focus('a','/tab-a');
+  context.checking = () => false;
+  const file = view(p);
+  await finish();
+  render(file,p);
+  click('file-src');
+  await finish();
+  render(file,p);
+  assert.ok(ids.has('file-src/child.txt'));
+
+  focus('b','/tab-b');
+  render(file,p);
+  assert.ok(!ids.has('file-first.txt'),'A tab with a different folder starts with no rows from the previous tab');
+  await finish();
+  render(file,p);
+  assert.ok(ids.has('file-second.txt'));
+
+  listings.set('/tab-a',[{name:'src',dir:true},{name:'new.txt',dir:false}]);
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(ids.has('file-first.txt') && ids.has('file-src/child.txt'),'Returning to a recent tab draws its previous tree immediately');
+  assert.ok(!ids.has('file-second.txt'));
+  assert.ok(ids.has('files-cached-status'),'A temporary listing indicates it is being refreshed');
+  const warmRow = ids.get('file-first.txt');
+  const previousOverlays = overlays.length;
+  warmRow.handlers['on_mouse_down:right']?.({},cx);
+  assert.equal(overlays.length,previousOverlays,'Unverified rows cannot open file actions');
+  warmRow.handlers['on_mouse_down:left']?.({position:{x:0,y:0}},cx);
+  runKey(ids.get('files-tree'),'f2');
+  assert.equal(overlays.length,previousOverlays,'An unverified file cannot be selected for renaming');
+  const drop = {paths:['C:/example/item.txt']}, beforeDrop = stopped;
+  ids.get('file-src').handlers.on_drop?.(drop,cx);
+  if (stopped === beforeDrop) ids.get('files-tree').handlers.on_drop(drop,cx);
+  assert.equal(overlays.length,previousOverlays,'Dropping onto an unverified folder cannot upload to it or the root');
+  await finish();
+  warmRow.handlers['on_mouse_down:right']?.({},cx);
+  assert.equal(overlays.length,previousOverlays,'An event queued on an unverified row stays inert after refresh');
+  render(file,p);
+  assert.ok(ids.has('file-new.txt') && !ids.has('file-first.txt'),'The reread replaces the previous rows');
+  assert.ok(!ids.has('files-cached-status'));
+
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  listings.set('/tab-a',[{name:'src',dir:true},{name:'partial.txt',dir:false}]);
+  listings.set('/tab-a/src',new Error('The subfolder is unreadable'));
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(ids.has('file-src/child.txt'));
+  await finish();
+  const partial = render(file,p);
+  assert.ok(ids.has('file-partial.txt') && !ids.has('file-src/child.txt'),'A child failure keeps the verified root and removes old child rows');
+  assert.match(dialogText(partial),/The subfolder is unreadable/);
+  listings.set('/tab-a/src',[{name:'child.txt',dir:false}]);
+
+  // Let a listing outlive two switches and finish after the latest listing for the same tab.
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  listings.set('/tab-a',[{name:'late.txt',dir:false}]);
+  const run = context.exec;
+  let releaseOldListing, oldListingStarted;
+  const waitingForOldListing = new Promise(resolve=>{ oldListingStarted = resolve; });
+  context.exec = async (...args) => {
+    const reply = await run(...args);
+    if (args[0] !== 'sh' || args[1][3] !== '/tab-a' || releaseOldListing) return reply;
+    return new Promise(resolve=>{
+      releaseOldListing = () => resolve(reply);
+      oldListingStarted();
+    });
+  };
+  focus('a','/tab-a');
+  render(file,p);
+  const oldListing = tasks.shift()(cx);
+  await waitingForOldListing;
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  listings.set('/tab-a',[{name:'new.txt',dir:false}]);
+  focus('a','/tab-a');
+  render(file,p);
+  await finish();
+  releaseOldListing();
+  await oldListing;
+  render(file,p);
+  assert.ok(ids.has('file-new.txt') && !ids.has('file-late.txt'),'A delayed listing from the previous visit cannot replace the current tree');
+  context.exec = run;
+
+  // Only the root is open, so a root-only watch update verifies the whole visible tree.
+  listings.set('/tab-a',[{name:'root-watch.txt',dir:false}]);
+  file.noteChanges(['/tab-a/root-watch.txt'],file.context,cx);
+  timers.shift().fn(cx);
+  await finish();
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(ids.has('file-root-watch.txt'),'A watch that refreshed the entire open tree allows immediate return');
+  listings.set('/tab-a',[{name:'new.txt',dir:false}]);
+  await finish();
+
+  focus('other','/tab-a','elsewhere','file-session');
+  render(file,p);
+  assert.ok(!ids.has('file-new.txt'),'The same path on another machine cannot use those rows');
+  await finish();
+  focus('other','/tab-a','lab','different-space');
+  render(file,p);
+  assert.ok(!ids.has('file-new.txt'),'The same path in another space starts without a saved listing');
+  await finish();
+
+  now += 61_000;
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(!ids.has('file-new.txt'),'The saved tree expires while away');
+  await finish();
+
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  listings.delete('/tab-a');
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(ids.has('file-new.txt'));
+  await finish();
+  render(file,p);
+  assert.ok(!ids.has('file-new.txt'),'A failed reread removes the temporary rows');
+  listings.set('/tab-a',[{name:'delete-me.txt',dir:false}]);
+  click('files-refresh');
+  await finish();
+  focus('b','/tab-b');
+  render(file,p);
+  await finish();
+  listings.set('/tab-a',[{name:'after-delete.txt',dir:false}]);
+  shared.set(staged ? 'herdr-kit-files.changed' : 'personal-files.changed',
+    {id:'known-file-deletion',source:'/tab-a/delete-me.txt',on:'lab',isDirectory:false});
+  render(file,p);
+  await finish();
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(!ids.has('file-delete-me.txt'),'An observed change invalidates temporary rows for the affected machine');
+  await finish();
+  shared.clear();
+  render(file,p);
+  await finish();
+
+  focus('b','/tab-b','elsewhere');
+  render(file,p);
+  await finish();
+  context.machines = () => [{name:'lab',layout:'unavailable'},{name:'elsewhere',layout:'ready'}];
+  focus('a','/tab-a');
+  render(file,p);
+  assert.ok(!ids.has('file-after-delete.txt'),'An unavailable machine cannot display previously listed filenames');
+  await finish();
+
+  context.checking = originalChecking;
+  context.spaces = originalSpaces;
+  context.machines = originalMachines;
+  context.Date = realClock;
+  focusedPane = null;
+}
+
+// A cold listing can paint while the repository check is still running.
+const slowGit = panel('/waiting-for-git');
+slowGit.file.entries.clear();
+slowGit.file.folders.clear();
+listings.set('/waiting-for-git',[{name:'ready.txt',dir:false}]);
+let finishGit, gitStarted;
+const waitingForGit = new Promise(resolve=>{ gitStarted = resolve; });
+gitMock = () => new Promise(resolve=>{ finishGit = resolve; gitStarted(); });
+slowGit.file.refresh(cx);
+const beforeListingPaint = paints;
+const scanning = tasks.shift()(cx);
+await waitingForGit;
+assert.ok(paints > beforeListingPaint,'A ready file list is painted without waiting on Git');
+render(slowGit.file,slowGit.props);
+assert.ok(ids.has('file-ready.txt'));
+finishGit({code:1});
+await scanning;
+gitMock = null;
 
 // A long transfer continues across helper runs, can be cancelled, and resumes after an interruption.
 const jobPath = staged ? '/data/herdr-mod-kit/files/jobs/' : '/data/personal-files/jobs/';

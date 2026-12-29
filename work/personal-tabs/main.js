@@ -2,7 +2,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, props, run, openOverlay, closeOverlay, theme, window, shared, layout, settings } from "herdr";
 import * as herdr from "herdr";
-import { attachGroup } from "../personal-files/document-drag.js";
+import { attachGroup, hasDocumentDraft } from "../personal-files/document-drag.js";
 import { jobId } from "../personal-files/actions.js";
 
 function find(node, id) {
@@ -188,10 +188,22 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
+    // A host read copies every pane. Share the snapshot only within this render.
+    const byTab = new Map();
+    for (const pane of panes()) {
+      const list = byTab.get(pane.tab);
+      if (list) list.push(pane);
+      else byTab.set(pane.tab, [pane]);
+    }
+    let documents;
     const item = (c, i) => {
-      const tabPanes=panes().filter(p=>p.tab===c.id);
+      const tabPanes = byTab.get(c.id) ?? [];
       const lead = tabPanes.find(p => p.program?.agent) ?? tabPanes[0];
-      const doc=tabPanes.length===1 && lead?.mod==='personal-files' ? shared('personal-files.document-tabs')?.[c.id] : null;
+      let doc;
+      if (tabPanes.length === 1 && lead?.mod === "personal-files") {
+        documents ??= shared("personal-files.document-tabs") ?? {};
+        doc = documents[c.id];
+      }
       const drag=()=>{
         if (this.documentPress?.id!==c.id) return;
         this.documentPress=null;
@@ -227,12 +239,19 @@ export default class Tabs extends View {
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
-        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
+        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (panes().some(pane => pane.tab === c.id && pane.mod === "personal-files" && hasDocumentDraft(pane.pane))) {
+            herdr.notify({title:"Save or discard file drafts before closing this tab",level:"warning"});
+            return;
+          }
+          run("tab.close", { id: c.id });
+        }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();
     const sheetSidebar = sidebar && find(root, "sheet-left-margin");
     if (sheetSidebar) this.syncSheetSidebar(sidebar, w);
-    const currentPanes = panes().filter(p => p.tab === selected);
+    const currentPanes = byTab.get(selected) ?? [];
     const target = currentPanes.find(p => p.zoomed) ?? currentPanes.find(p => p.focused)
       ?? currentPanes.find(p => p.pane === this.layoutPane) ?? currentPanes[0];
     this.layoutPane = target?.pane;

@@ -5,9 +5,50 @@ const TAB_DOCS = "personal-files.document-tabs";
 const PANE_DOCS = "personal-files.document-panes";
 const DOCUMENTS_AT_PANE = "personal-files.pane-documents";
 const GROUPS = "personal-files.file-groups";
+const DOCUMENT_DRAFTS = "personal-files.document-drafts";
 
 function groups() { return shared(GROUPS) || {}; }
 export function groupState(id) { return groups()[id]; }
+
+export function hasDocumentDraft(pane,id) {
+  const ids=shared(DOCUMENT_DRAFTS)?.[pane];
+  return id==null ? Boolean(ids?.length) : Boolean(ids?.includes(id));
+}
+
+export function setDocumentDraft(pane,id,protectedDraft) {
+  const all={...shared(DOCUMENT_DRAFTS)};
+  const ids=all[pane] || [];
+  if (id==null) {
+    if (!ids.length) return;
+    delete all[pane];
+  } else {
+    if (protectedDraft===ids.includes(id)) return;
+    const next=protectedDraft?[...ids,id]:ids.filter(item=>item!==id);
+    if (next.length) all[pane]=next;
+    else delete all[pane];
+  }
+  setShared(DOCUMENT_DRAFTS,all);
+}
+
+function blockDraftMove(pane,id,opened=false) {
+  if (!hasDocumentDraft(pane,id)) return false;
+  notify({title:opened?"Original file kept open with its draft":"Save or discard the draft before moving this file",
+    level:"warning"});
+  return true;
+}
+
+function closeMovedDocument(pane,doc,close) {
+  const entry=Object.entries(groups()).find(([,group])=>group.pane===pane);
+  const group=entry?.[1];
+  const item=group?.docs.find(candidate=>doc.id?candidate.id===doc.id:sameFile(candidate,doc));
+  if (group && !item) return;
+  if (!group && !sameFile(shared(DOCUMENTS_AT_PANE)?.[pane],doc)) return;
+  const hasOtherFiles=group?.docs.length>1;
+  // The user can edit the original while Herdr is creating the destination.
+  if (blockDraftMove(pane,hasOtherFiles?item.id:null,true)) return;
+  if (hasOtherFiles) closePage(entry[0],item.id);
+  else close();
+}
 
 function writeGroup(id, group) {
   const all = {...groups()};
@@ -211,10 +252,9 @@ export async function liftPane(paneId,cx) {
 
   if (source.mod==="personal-files") {
     const doc=shared(DOCUMENTS_AT_PANE)?.[paneId];
-    if (!doc || !await newDocumentTab(doc,space,source.tab,cx)) return false;
-    const entry=Object.entries(groups()).find(([,group])=>group.pane===paneId);
-    if (entry && entry[1].docs.length>1) closePage(entry[0],doc.id);
-    else if (panes().some(p=>p.pane===paneId && p.tab===source.tab)) run("pane.close",{pane:paneId});
+    if (!doc || blockDraftMove(paneId,doc.id) || !await newDocumentTab(doc,space,source.tab,cx)) return false;
+    if (panes().some(p=>p.pane===paneId && p.tab===source.tab))
+      closeMovedDocument(paneId,doc,()=>run("pane.close",{pane:paneId}));
     return true;
   }
 
@@ -250,6 +290,7 @@ export async function splitDocument(doc,side,cx) {
   if (!space) return false;
   const sourcePanes=doc.tab?panes().filter(p=>p.tab===doc.tab):[];
   const canMove=sourcePanes.length===1 && sourcePanes[0].mod==="personal-files";
+  if (canMove && blockDraftMove(sourcePanes[0].pane,doc.id)) return false;
   const listed=space.tabs.filter(tab=>tab.id!==doc.tab);
   const target=listed.find(tab=>tab.active)||listed.find(tab=>tab.id===doc.anchorTab)||[...listed].reverse().find(tab=>panes().some(p=>p.tab===tab.id && p.terminal))||listed.at(-1);
   if (!target) {
@@ -262,6 +303,7 @@ export async function splitDocument(doc,side,cx) {
   const list=panes().filter(p=>p.tab===target.id);
   const anchor=side==="left"?list[0]:list.at(-1);
   if (!anchor || current?.tab!==target.id) return false;
+  if (canMove && blockDraftMove(sourcePanes[0].pane,doc.id)) return false;
   const seen=new Set(list.map(p=>p.pane));
   const next={source:doc.source,on:doc.on,mode:doc.mode,name:doc.name,split:true,id:jobId(),position:doc.position};
   run("pane.split",{pane:anchor.pane,direction:"right",mod:"personal-files",props:next});
@@ -276,9 +318,7 @@ export async function splitDocument(doc,side,cx) {
   if (side==="left") run("pane.swap",{pane:created.pane,target:anchor.pane});
   const remaining=canMove?panes().filter(p=>p.tab===doc.tab):[];
   if (remaining.length===1 && remaining[0].pane===sourcePanes[0].pane && remaining[0].mod==="personal-files") {
-    const entry=Object.entries(groups()).find(([,g])=>g.pane===remaining[0].pane);
-    if (entry && entry[1].docs.length>1) closePage(entry[0],doc.id);
-    else run("tab.close",{id:doc.tab,confirmed:true});
+    closeMovedDocument(remaining[0].pane,doc,()=>run("tab.close",{id:doc.tab,confirmed:true}));
   }
   run("pane.focus",{pane:created.pane});
   return true;

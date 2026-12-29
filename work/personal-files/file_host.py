@@ -2,6 +2,7 @@ import base64,ctypes,errno,hashlib,json,os,re,shutil,sys,tempfile,stat,time
 import zipfile
 import zlib
 import unicodedata
+import uuid
 from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -52,7 +53,7 @@ def private_state_directory():
 def host_program(source):
     # hc passes the command through the Windows process command line. Keep source and paths
     # off that command line as plain text and stay well below its 32K-character limit.
-    packed=base64.b64encode(zlib.compress(source.encode('utf8'))).decode('ascii')
+    packed=base64.b64encode(zlib.compress(source.encode('utf8'),9)).decode('ascii')
     return f"import base64,zlib\nexec(zlib.decompress(base64.b64decode('{packed}')))"
 
 def archive_link(info):
@@ -576,14 +577,19 @@ def html_text(path):
             return text.read(400001)
 
 def preview_text(path):
-    try:
-        with path.open(encoding='utf-8-sig') as stream:
+    def read(encoding):
+        flags=os.O_RDONLY|getattr(os,'O_NONBLOCK',0)|getattr(os,'O_BINARY',0)
+        with os.fdopen(os.open(path,flags),encoding=encoding) as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError('Select an individual file')
             return stream.read(400001)
+
+    try:
+        return read('utf-8-sig')
     except UnicodeDecodeError:
         if not mac_client():raise
     try:
-        with path.open(encoding='cp949') as stream:
-            text=stream.read(400001)
+        text=read('cp949')
     except UnicodeDecodeError:
         return None
     return None if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]',text) else text
@@ -696,6 +702,40 @@ def check_destination(target, expected, directory=None):
     if expected.st_ctime_ns!=current.st_ctime_ns or not os.path.samestat(expected,current):
         raise ValueError('Destination changed; retry.')
 
+def copy_file_access(fd, original, old, *, editing=False):
+    mac=sys.platform=='darwin'
+    if not mac and (not sys.platform.startswith('linux') or not hasattr(os,'listxattr')):
+        raise ValueError('Cannot verify the existing access controls on this host.')
+    existing=set() if mac else set(os.listxattr(original))
+    if 'security.capability' in existing:
+        raise ValueError('Cannot replace a file with Linux capabilities.')
+    if (mac or editing) and old.st_mode&(stat.S_ISUID|stat.S_ISGID):
+        raise ValueError('Cannot replace a file with set-user-ID or set-group-ID permissions.')
+    staged=os.fstat(fd)
+    if (staged.st_uid,staged.st_gid)!=(old.st_uid,old.st_gid):
+        try:
+            os.fchown(fd,old.st_uid,old.st_gid)
+        except PermissionError as error:
+            if not mac_client():raise
+            raise ValueError('Cannot preserve the original file owner or group. Choose a different name.') from error
+    mode=stat.S_IMODE(old.st_mode) if mac or editing else old.st_mode & 0o777
+    if not editing:os.fchmod(fd,mode)
+    if mac:
+        copy_mac_acl(original,fd)
+    else:
+        if editing and existing.intersection(('security.ima','security.evm')):
+            raise ValueError('Cannot preserve content-bound file signatures.')
+        inherited=set(os.listxattr(fd))
+        for name in existing|inherited:
+            if editing or name=='security.selinux' or ('acl' in name.lower() and name.startswith(('system.','security.','trusted.'))):
+                if name in existing:
+                    value=os.getxattr(original,name)
+                    if name not in inherited or os.getxattr(fd,name)!=value:
+                        os.setxattr(fd,name,value)
+                else:
+                    os.removexattr(fd,name)
+    if editing:os.fchmod(fd,mode)
+
 def prepare_publish(fd, target, overwrite):
     """Apply access metadata to the new inode before it becomes visible."""
     if os.name=='nt':
@@ -708,41 +748,13 @@ def prepare_publish(fd, target, overwrite):
         if old is not None:
             if not stat.S_ISREG(old.st_mode):
                 raise ValueError('Only a regular file can be replaced.')
-            mac=sys.platform=='darwin'
-            if not mac and (not sys.platform.startswith('linux') or not hasattr(os,'listxattr')):
-                raise ValueError('Cannot verify the existing access controls on this host.')
             with os.fdopen(os.open(target,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as current:
                 original=current.fileno()
                 if not os.path.samestat(old,os.fstat(original)):
                     raise ValueError('Destination changed; retry.')
-                existing=[] if mac else os.listxattr(original)
-                if 'security.capability' in existing:
-                    raise ValueError('Cannot replace a file with Linux capabilities.')
-                if mac and old.st_mode&(stat.S_ISUID|stat.S_ISGID):
-                    raise ValueError('Cannot replace a file with set-user-ID or set-group-ID permissions.')
-                staged=os.fstat(fd)
-                if (staged.st_uid,staged.st_gid)!=(old.st_uid,old.st_gid):
-                    try:
-                        os.fchown(fd,old.st_uid,old.st_gid)
-                    except PermissionError as error:
-                        if not mac_client():raise
-                        raise ValueError('Cannot preserve the original file owner or group. Choose a different name.') from error
-                os.fchmod(fd,stat.S_IMODE(old.st_mode) if mac else old.st_mode & 0o777)
-                if mac:
-                    copy_mac_acl(original,fd)
-                    check_destination(target,old)
-                    return old
-                attrs=set(existing)|set(os.listxattr(fd))
-                for name in attrs:
-                    if name=='security.selinux' or ('acl' in name.lower() and name.startswith(('system.','security.','trusted.'))):
-                        if name in existing:
-                            value=os.getxattr(original,name)
-                            if name not in os.listxattr(fd) or os.getxattr(fd,name)!=value:
-                                os.setxattr(fd,name,value)
-                        else:
-                            os.removexattr(fd,name)
+                copy_file_access(fd,original,old)
                 check_destination(target,old)
-            return
+            return old if sys.platform=='darwin' else None
     os.fchmod(fd,default_mode())
 
 def legacy_records_directory():
@@ -1239,6 +1251,308 @@ def pin_folder(dirs, path, forbidden=None, allow_missing=False):
                                                    parent,info,FOLDER_CHANGED))
     return parent,info
 
+EDIT_LIMIT = 256 * 1024
+EDIT_BOM = b'\xef\xbb\xbf'
+EDIT_CONTROLS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]')
+EDIT_NEWLINES = re.compile(r'\r\n|\r|\n')
+
+
+class TextEditError(ValueError):
+    pass
+
+
+def editable_name(path):
+    name=path.name.lower()
+    return name=='.env' or name.startswith('.env.') or path.suffix.lower() in ('.md','.markdown','.txt')
+
+
+def edit_path(path):
+    if (not isinstance(path,str) or not path or '\0' in path):
+        raise TextEditError('edit_failed')
+    p=Path(path)
+    if not p.is_absolute() or '..' in p.parts or not editable_name(p):
+        raise TextEditError('edit_failed')
+    if os.name=='nt' and any(re.search(WINDOWS_INVALID_LEAF,part) for part in p.parts[1:]):
+        raise TextEditError('edit_failed')
+    return p
+
+
+def edit_file_info(info):
+    return (stat.S_ISREG(info.st_mode) and not archive_link(info) and info.st_nlink==1
+            and bool(info.st_mode&0o222) and not info.st_mode&(stat.S_ISUID|stat.S_ISGID)
+            and not getattr(info,'st_flags',0)
+            and (os.name=='nt' or info.st_uid==os.geteuid()))
+
+
+def windows_edit_open(path, access, sharing, creation, security=None):
+    import msvcrt
+    from ctypes import wintypes as win
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    create=kernel.CreateFileW
+    create.argtypes=(win.LPCWSTR,win.DWORD,win.DWORD,ctypes.c_void_p,win.DWORD,win.DWORD,win.HANDLE)
+    create.restype=win.HANDLE
+    # OPEN_REPARSE_POINT keeps the initial open from following a replaced leaf.
+    handle=create(str(path),access,sharing,security,creation,0x00200080,None)
+    if handle==win.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle,os.O_RDWR|os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle.argtypes=(win.HANDLE,)
+        kernel.CloseHandle(handle)
+        raise
+
+
+def windows_edit_owner(fd):
+    import msvcrt
+    from ctypes import wintypes as win
+    adv=ctypes.WinDLL('advapi32',use_last_error=True)
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.GetCurrentProcess.restype=win.HANDLE
+    kernel.CloseHandle.argtypes=(win.HANDLE,)
+    kernel.LocalFree.argtypes=(ctypes.c_void_p,)
+    adv.OpenProcessToken.argtypes=(win.HANDLE,win.DWORD,ctypes.POINTER(win.HANDLE))
+    adv.GetTokenInformation.argtypes=(win.HANDLE,ctypes.c_int,ctypes.c_void_p,win.DWORD,ctypes.POINTER(win.DWORD))
+    adv.GetSecurityInfo.argtypes=(win.HANDLE,ctypes.c_int,win.DWORD,*([ctypes.c_void_p]*5))
+    adv.EqualSid.argtypes=(ctypes.c_void_p,ctypes.c_void_p)
+    adv.ConvertSidToStringSidW.argtypes=(ctypes.c_void_p,ctypes.POINTER(win.LPWSTR))
+    token=win.HANDLE()
+    if not adv.OpenProcessToken(kernel.GetCurrentProcess(),8,ctypes.byref(token)):
+        raise TextEditError('edit_failed')
+    descriptor=ctypes.c_void_p()
+    sid=ctypes.c_void_p()
+    owner=win.LPWSTR()
+    try:
+        size=win.DWORD()
+        adv.GetTokenInformation(token,1,None,0,ctypes.byref(size))  # TokenUser
+        if not size.value:
+            raise TextEditError('edit_failed')
+        data=ctypes.create_string_buffer(size.value)
+        if not adv.GetTokenInformation(token,1,data,size,ctypes.byref(size)):
+            raise TextEditError('edit_failed')
+        if adv.GetSecurityInfo(msvcrt.get_osfhandle(fd),1,1,ctypes.byref(sid),None,None,None,ctypes.byref(descriptor)):
+            raise TextEditError('edit_failed')
+        user=ctypes.c_void_p.from_buffer(data)
+        if not adv.EqualSid(user,sid) or not adv.ConvertSidToStringSidW(user,ctypes.byref(owner)):
+            raise TextEditError('edit_failed')
+        return owner.value
+    finally:
+        if owner:kernel.LocalFree(owner)
+        if descriptor:kernel.LocalFree(descriptor)
+        kernel.CloseHandle(token)
+
+
+def windows_edit_stage(path, owner):
+    from ctypes import wintypes as win
+    class SecurityAttributes(ctypes.Structure):
+        _fields_=[('length',win.DWORD),('descriptor',ctypes.c_void_p),('inherit',win.BOOL)]
+
+    adv=ctypes.WinDLL('advapi32',use_last_error=True)
+    convert=adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes=(win.LPCWSTR,win.DWORD,ctypes.POINTER(ctypes.c_void_p),ctypes.c_void_p)
+    kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+    kernel.LocalFree.argtypes=(ctypes.c_void_p,)
+    descriptor=ctypes.c_void_p()
+    # A protected owner-only DACL avoids the destination folder's inherited access rules.
+    if not convert(f'O:{owner}D:P(A;;FA;;;{owner})',1,ctypes.byref(descriptor),None):
+        raise TextEditError('edit_failed')
+    try:
+        attributes=SecurityAttributes(ctypes.sizeof(SecurityAttributes),descriptor,False)
+        return windows_edit_open(path,0xc0000000,0,1,ctypes.byref(attributes))  # CREATE_NEW
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def windows_edit_replace(stage, path, original):
+    from ctypes import wintypes as win
+    replace=ctypes.WinDLL('kernel32',use_last_error=True).ReplaceFileW
+    replace.argtypes=(win.LPCWSTR,win.LPCWSTR,win.LPCWSTR,win.DWORD,ctypes.c_void_p,ctypes.c_void_p)
+    replace.restype=win.BOOL
+    backup=stage.with_name('.herdr-edit-'+uuid.uuid4().hex+'.bak')
+    # ReplaceFileW merges the original DACL and alternate streams. A backup gives us
+    # the original name to restore if the filesystem aborts after moving the original.
+    if not replace(str(path),str(stage),str(backup),0,None,None):
+        error=ctypes.WinError(ctypes.get_last_error())
+        with suppress(OSError):
+            if os.path.samestat(backup.lstat(),original):rename_no_replace(backup,path)
+        raise error
+    if os.path.samestat(backup.lstat(),original):backup.unlink()
+
+
+@contextmanager
+def edit_open(p, saving=False):
+    with ExitStack() as parents:
+        directory,_=pin_folder(parents,p.parent)
+        if not os.access(p.parent,os.W_OK|os.X_OK):
+            raise TextEditError('edit_failed')
+        initial=folder_info(p,directory)
+        if not edit_file_info(initial):
+            code='edit_conflict' if saving and (archive_link(initial) or initial.st_nlink!=1) else 'edit_failed'
+            raise TextEditError(code)
+        if initial.st_size>EDIT_LIMIT:
+            raise TextEditError('edit_conflict' if saving else 'edit_limit')
+        if os.name=='nt':
+            try:
+                # Sharing deletion lets ReplaceFileW drain the original while write sharing
+                # is withheld so another writer cannot change its data during the save.
+                fd=windows_edit_open(p,0xc0000000,5,3)
+            except OSError as error:
+                if saving and getattr(error,'winerror',None) in (32,33):
+                    raise TextEditError('edit_conflict') from None
+                raise
+        else:
+            fd=os.open(p.name,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+        try:
+            if not os.path.samestat(initial,os.fstat(fd)):
+                raise TextEditError('edit_conflict')
+            owner=windows_edit_owner(fd) if os.name=='nt' else None
+            if saving and os.name!='nt':
+                import fcntl
+                try:
+                    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise TextEditError('edit_conflict') from None
+            yield directory,fd,owner
+        finally:
+            os.close(fd)
+
+
+def edit_token(p, info, fd, data, revision):
+    snapshot=[os.path.normcase(str(p)),revision,info.st_mode,info.st_uid,info.st_gid,
+              creation_time(info,fd),hashlib.sha256(data).hexdigest()]
+    return hashlib.sha256(json.dumps(snapshot).encode('ascii')).hexdigest()
+
+
+def edit_snapshot(p, directory, fd):
+    original=os.fstat(fd)
+    selected=folder_info(p,directory)
+    if (not edit_file_info(original) or not edit_file_info(selected) or original.st_size>EDIT_LIMIT
+            or not os.path.samestat(original,selected)):
+        raise TextEditError('edit_conflict')
+    revision=document_revision(p,selected)
+    with os.fdopen(fd,'rb',closefd=False) as reader:
+        reader.seek(0)
+        data=reader.read(EDIT_LIMIT+1)
+    current=folder_info(p,directory)
+    final=os.fstat(fd)
+    if (not os.path.samestat(current,selected) or not edit_file_info(current)
+            or (original.st_ctime_ns,original.st_mtime_ns)!=(final.st_ctime_ns,final.st_mtime_ns)
+            or len(data)!=original.st_size or document_revision(p,current)!=revision):
+        raise TextEditError('edit_conflict')
+    return data,edit_token(p,selected,fd,data,revision),revision,selected
+
+
+def edit_encoding(data):
+    bom=data.startswith(EDIT_BOM)
+    text=data.decode('utf-8-sig' if bom else 'utf-8')
+    styles=set(EDIT_NEWLINES.findall(text))
+    if EDIT_CONTROLS.search(text) or len(styles)>1:
+        raise TextEditError('edit_failed')
+    return text,bom,styles.pop() if styles else '\n'
+
+
+def edit_preview(p):
+    try:
+        p=edit_path(str(p))
+        with edit_open(p) as (directory,fd,_):
+            data,token,revision,_=edit_snapshot(p,directory,fd)
+            text,_,newline=edit_encoding(data)
+        return dict(text=text.replace(newline,'\n'),editToken=token,revision=revision)
+    except (OSError,ValueError):
+        return None
+
+
+def write_edited_text(p, directory, fd, owner, data, token):
+    part=p.with_name('.herdr-edit-'+uuid.uuid4().hex+'.part')
+    name=part if directory is None else part.name
+    if os.name=='nt':
+        staged=windows_edit_stage(part,owner)
+    else:
+        staged=os.open(name,os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_RDWR,0o600,dir_fd=directory)
+    stage_info=None
+    try:
+        stage_info=os.fstat(staged)
+        if sys.platform=='darwin':copy_mac_acl(None,staged)
+        with os.fdopen(staged,'wb',closefd=False) as output:
+            output.write(data)
+        if os.name!='nt':
+            if sys.platform=='darwin':copy_mac_forks(fd,staged)
+            copy_file_access(staged,fd,os.fstat(fd),editing=True)
+        os.fsync(staged)
+        stage_info=os.fstat(staged)
+        if directory is None:
+            os.close(staged)
+            staged=None
+            # Windows may finalize the last write time when the writer closes.
+            closed=folder_info(part,directory)
+            if not os.path.samestat(stage_info,closed) or closed.st_size!=len(data):
+                raise TextEditError('edit_failed')
+            stage_info=closed
+        if directory is not None and not os.path.samestat(os.fstat(directory),p.parent.lstat()):
+            raise TextEditError('edit_conflict')
+        _,current_token,_,original=edit_snapshot(p,directory,fd)
+        if current_token!=token:
+            raise TextEditError('edit_conflict')
+        current=folder_info(part,directory)
+        if (not os.path.samestat(stage_info,current) or current.st_nlink!=1 or archive_link(current)
+                or (stage_info.st_size,stage_info.st_mtime_ns)!=(current.st_size,current.st_mtime_ns)):
+            raise TextEditError('edit_failed')
+        if os.name=='nt':
+            windows_edit_replace(part,p,original)
+        else:
+            os.replace(name,p.name,src_dir_fd=directory,dst_dir_fd=directory)
+        published=folder_info(p,directory)
+        if not os.path.samestat(stage_info,published):
+            raise TextEditError('edit_conflict')
+        revision=document_revision(p,published)
+        return dict(editToken=edit_token(p,published,staged,data,revision),revision=revision)
+    finally:
+        try:
+            # Windows creates the stage with share mode zero, including on failed writes.
+            # Close it before deleting and use the captured identity to guard cleanup.
+            if directory is None and staged is not None:
+                os.close(staged)
+                staged=None
+            current=folder_info(part,directory)
+            if stage_info is not None and os.path.samestat(current,stage_info) and current.st_nlink==1:
+                try:
+                    os.unlink(name,dir_fd=directory)
+                except PermissionError:
+                    if sys.platform!='darwin':raise
+                    copy_mac_acl(None,staged)
+                    os.unlink(name,dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        finally:
+            if staged is not None:os.close(staged)
+
+
+def save_text(q):
+    p=edit_path(q.get('path'))
+    token=q.get('editToken')
+    text=q.get('text')
+    if not isinstance(token,str) or not re.fullmatch(r'[0-9a-f]{64}',token):
+        raise TextEditError('edit_conflict')
+    if not isinstance(text,str):raise TextEditError('edit_failed')
+    if len(text)>2*EDIT_LIMIT:raise TextEditError('edit_limit')
+    if EDIT_CONTROLS.search(text):raise TextEditError('edit_failed')
+    try:
+        with edit_open(p,saving=True) as (directory,fd,owner):
+            data,current,_,_=edit_snapshot(p,directory,fd)
+            if current!=token:raise TextEditError('edit_conflict')
+            _,bom,newline=edit_encoding(data)
+            raw=EDIT_NEWLINES.sub(newline,text).encode('utf-8')
+            if bom:raw=EDIT_BOM+raw
+            elif raw.startswith(EDIT_BOM):raise TextEditError('edit_failed')
+            if len(raw)>EDIT_LIMIT:raise TextEditError('edit_limit')
+            return write_edited_text(p,directory,fd,owner,raw,token)
+    except TextEditError:
+        raise
+    except FileNotFoundError:
+        raise TextEditError('edit_conflict') from None
+    except (OSError,ValueError):
+        raise TextEditError('edit_failed') from None
+
 def remove_folder(path, parent, expected):
     # Each directory is opened without following links and remains pinned while its children
     # are removed. Windows directory reparse points are removed with rmdir itself.
@@ -1370,6 +1684,7 @@ def finish_upload(q,target):
 def go(q):
     if q['action'] in ('archive-start','archive-next','archive-drop'):return archive_request(q)
     a=q['action']
+    if a=='save-text':return save_text(q)
     if mac_client() and a in ARCHIVE_MAINTENANCE_ACTIONS:archive_maintenance()
     if a in ('begin','finish','verify-upload','publish-upload') and 'directory' in q:p=Path(q['directory'])/checked_name(q['name'])
     else:p=Path(q['path'])
@@ -1385,7 +1700,17 @@ def go(q):
     if a=='text':
         before=document_revision(p)
         if not p.is_file():raise ValueError('Select an individual file')
-        if p.suffix.lower() in ('.htm', '.html'):
+        if editable_name(p):
+            result=edit_preview(p)
+            if result is not None:
+                if before!=result['revision']:raise ValueError('The file changed while opening. Retry.')
+                return result
+            try:
+                text=preview_text(p)
+            except UnicodeDecodeError:
+                raise ValueError('Text preview requires valid UTF-8.') from None
+            if text is not None and EDIT_CONTROLS.search(text):text=None
+        elif p.suffix.lower() in ('.htm', '.html'):
             text = html_text(p)
         else:
             text=preview_text(p)
@@ -1467,6 +1792,8 @@ def reply(request):
     platform=MAC_CLIENT.set(request['mac_client'] is True if 'mac_client' in request else None)
     try:
         return dict(ok=True,**go(request))
+    except TextEditError as error:
+        return dict(ok=False,code=str(error),error=str(error))
     except FileExistsError:
         message='The destination already contains an item with this name.' if request['action'] in ('copy','move','rename','new-file','new-folder') else 'A file with this name already exists. Replace it?'
         return dict(ok=False,code='exists',error=message)

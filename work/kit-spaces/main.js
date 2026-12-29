@@ -480,15 +480,15 @@ export default class Spaces extends View {
     openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
 
-  orderingDue(now) {
-    return this.ordering && now - this.ordering.at >= 1000
-      && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
+  orderingDue(now, hosts) {
+    if (!this.ordering || now - this.ordering.at < 1000) return false;
+    const current = hosts ?? machines();
+    return this.ordering.machines.every(name => current.some(m => m.name === name && m.layout === "ready"));
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
-    const at = locations(sp, ps);
+  ordered(sp, hosts) {
+    const at = locations(sp, panes());
     const ready = (w) => this.shown.has(w.id) || at[w.id] in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[at[w.id]] ?? null }));
@@ -508,10 +508,11 @@ export default class Spaces extends View {
     // write can lose a sync conflict: allow the echo to settle before retrying.
     const order = sp.map(w => w.id);
     const target = out.map(r => r.w.id);
-    const key = JSON.stringify([order, target, machines()]);
-    if (order.every((id, i) => id === target[i])) {
+    const inOrder = order.every((id, i) => id === target[i]);
+    const key = inOrder ? null : JSON.stringify([order, target, hosts]);
+    if (inOrder) {
       this.ordering = null;
-    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
+    } else if (this.ordering?.key !== key || this.orderingDue(Date.now(), hosts)) {
       const moved = new Set();
       this.ordering = { key, at: Date.now(), machines: [] };
       for (let i = 0; i < out.length; i++) {
@@ -527,9 +528,11 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, marks) {
-    const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t, marks) : this.row(r, t, marks));
+  grouped(t, collapsed, marks, sp, colors) {
+    const hosts = machines();
+    const rows = this.ordered(sp, hosts);
+    const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
+    const draw = r => collapsed ? this.compact(r, t, marks, colors) : this.row(r, t, marks, colors, fromIndex);
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
@@ -538,9 +541,9 @@ export default class Spaces extends View {
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])]
       .filter(name => !backups.has(name)).sort();
     const loading = m => {
-      const layout = machines().find(k => k.name === m)?.layout;
+      const layout = hosts.find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
@@ -665,10 +668,8 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, marks) {
+  row({ w, i, g, tree }, t, marks, colors, fromIndex) {
     const on = w.active;
-    const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const tail = g ? this.gitTail(g, tree, w.name, t) : null;
@@ -694,6 +695,7 @@ export default class Spaces extends View {
         this.over = w.id;
       })
       .on_mouse_move((_e, cx) => {
+        if (this.pressed === null) return;
         const source = spaces().find(s => s.id === this.pressed);
         const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
         if (this.pressed !== null && this.over !== over) {
@@ -725,8 +727,8 @@ export default class Spaces extends View {
       );
   }
 
-  compact({ w, i }, t, marks) {
-    const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
+  compact({ w, i }, t, marks, colors) {
+    const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     return railCell(h_flex()
       .id(`space-${w.id}`)
@@ -749,8 +751,9 @@ export default class Spaces extends View {
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const stored = shared("space.colors") ?? {};
+    const kept = Object.fromEntries(Object.entries(stored).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(stored).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = c => Object.values(kept).filter(v => v === c).length;
@@ -758,7 +761,7 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const list = this.grouped(t, collapsed, herdr.layoutOptions?.()?.space_marks);
+    const list = this.grouped(t, collapsed, herdr.layoutOptions?.()?.space_marks, sp, kept);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {

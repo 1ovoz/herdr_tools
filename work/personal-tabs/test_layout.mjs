@@ -109,3 +109,53 @@ assert.equal(calls.length, 0, "A closed pane cannot be replaced with a different
 popup(); choose("layout-single");
 assert.equal(calls.length, 0, "An already single-pane tab stays as it is");
 console.log("Layout chooser preserves panes, targets the selected pane and honors installed features.");
+
+// panes() copies all sessions, including panes in other workspaces.
+const many = Array.from({length: 32}, (_, i) => ({id: "work/t" + i, active: i === 2}));
+const all = many.map((t, i) => ({tab: t.id, pane: "work/p" + i, mod: documentMod}));
+all.push({tab: "other/t", pane: "other/p", focused: true});
+let paneReads = 0, docReads = 0;
+props = {};
+context.spaces = () => [{id: "work", active: true, tabs: many}];
+context.panes = () => { paneReads++; return all.slice(); };
+context.shared = key => {
+  if (key !== documentMod + ".document-tabs") return null;
+  docReads++;
+  return {"work/t2": {name: "report.pdf"}};
+};
+ids.clear();
+toolbar.render(cx);
+assert.equal(paneReads, 1, "Copy the pane list once per tab bar render");
+assert.equal(docReads, 1, "Read document metadata once when rendering document tabs");
+assert.equal("on_mouse_moveHandler" in ids.get("tab-work/t2"), true);
+assert.equal("on_mouse_moveHandler" in ids.get("tab-work/t3"), false);
+ids.get("pane-layout").on_clickHandler({}, cx);
+assert.equal(overlays.at(-1).props.pane, "work/p2");
+many[2].active = false;
+many[3].active = true;
+all.push({tab: "work/t3", pane: "work/split", focused: true});
+ids.clear();
+toolbar.render(cx);
+ids.get("pane-layout").on_clickHandler({}, cx);
+assert.equal(overlays.at(-1).props.pane, "work/split", "Refresh pane state on the very next render");
+assert.equal(paneReads, 2);
+assert.equal(docReads, 2);
+for (const p of all) delete p.mod;
+toolbar.render(cx);
+assert.equal(docReads, 2, "Terminal-only sessions need no document metadata");
+console.log("Tab switching reads a fresh, single pane snapshot and only needed document metadata.");
+
+let guardReads = 0, drafts = true;
+const alerts = [];
+context.herdr = { notify: item => alerts.push(item) };
+context.hasDocumentDraft = pane => { guardReads++; return drafts && pane === "work/p3"; };
+all.find(pane => pane.pane === "work/p3").mod = documentMod;
+ids.clear(); toolbar.render(cx);
+assert.equal(guardReads, 0, "Draft metadata is consulted on close, after rendering");
+choose("close-work/t3");
+assert.equal(guardReads, 1);
+assert.match(alerts.at(-1).title, /draft/);
+assert.equal(calls.length, 0, "The Kit tab close button preserves an editor draft in a split pane");
+drafts = false;
+choose("close-work/t3");
+assert.deepEqual(calls.pop(), {name:"tab.close",args:{id:"work/t3"}});

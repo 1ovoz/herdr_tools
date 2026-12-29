@@ -22,6 +22,7 @@ let props = {};
 let agentRows = [];
 let terminalRows = [];
 let rooms = [];
+let spaceReads = 0, colorReads = 0, machineReads = 0;
 let active = true;
 let platform = "windows";
 let windowPresent = true;
@@ -62,7 +63,10 @@ function loadView(name, source) {
     Date: Clock, layout: () => layout, window: () => windowPresent ? { platform, active } : null, props: () => props,
     hc: args => machineCommand([...args]),
     exec: (program,args,options) => execCommand(program,args,options),
-    theme: () => ({}), shared: key => sharedValues.get(key), setShared: (key, value) => sharedValues.set(key, value),
+    theme: () => ({}), shared: key => {
+      if (key === "space.colors") colorReads++;
+      return sharedValues.get(key);
+    }, setShared: (key, value) => sharedValues.set(key, value),
     run: (command, args) => calls.push([command, { ...args }]),
     localStorage: {
       getItem: key => stored.get(key),
@@ -70,7 +74,8 @@ function loadView(name, source) {
       setItem: (key, value) => stored.set(key, value),
     },
     herdr: { layoutOptions: () => options, setShared: (key, value) => sharedValues.set(key, value) },
-    spaces: () => rooms, panes: () => [], machines: () => [], agents: () => agentRows, terminals: () => terminalRows,
+    spaces: () => { spaceReads++; return rooms; }, panes: () => [],
+    machines: () => { machineReads++; return []; }, agents: () => agentRows, terminals: () => terminalRows,
     focused: () => null, setAgentOrder() {},
   };
   const Type = vm.runInNewContext((name === "spaces" ? gitSource + "\n" : "") + code + "\nTestView", context);
@@ -163,6 +168,22 @@ if (!staged || stagedRoot) {
   assert.equal(delay,1000,"An idle Mac Spaces view checks once per second");
   platform = "windows";
 }
+const manySpaces = loadView("spaces", "kit-spaces");
+manySpaces.refreshMachines = () => {};
+rooms = Array.from({ length: 24 }, (_, i) => ({id:"local/"+i, name:"Space "+i, tabs:[]}));
+manySpaces.init(props, cx);
+manySpaces.machines = [{ name: "lab", state: "connected" }];
+for (const width of [268, 44]) {
+  sidebar.size.px = width;
+  manySpaces.pressed = rooms[0].id;
+  rooms[2].active = width === 268;
+  rooms[4].active = width === 44;
+  spaceReads = colorReads = machineReads = 0;
+  paint(manySpaces);
+  assert.deepEqual([spaceReads, colorReads, machineReads], [1, 1, 1], "One host snapshot per Spaces render");
+  assert.equal(manySpaces.activeAt, width === 268 ? 3 : 5, "Focus changes still reach the sidebar");
+}
+sidebar.size.px = 268;
 const room = { id: "local/a", active: true, name: "Project", tabs: [] };
 rooms = [room];
 spaces.refreshMachines = () => {};
@@ -204,6 +225,64 @@ terminalRows[0].status = "error";
 paint(reopened);
 assert.ok(ids.has("sub-helper"), "A blocked helper remains visible independently of the fold decision.");
 assert.equal(ids.get("fold-parent").click, undefined);
+
+function checkAgentTree() {
+  agentRows = Array.from({length: 24}, (_, i) => ({
+    address: `root${i}`, tab: `t${i}`, space_name: "Project", status: "idle",
+  }));
+  let parentReads = 0;
+  terminalRows = agentRows.flatMap(({address}) => [null, address, address + "-child"].map((parent, i) => ({
+    address: [address, address + "-child", address + "-leaf"][i],
+    get parent() { parentReads++; return parent; },
+    state: "live", status: "idle",
+  })));
+  paint(reopened);
+  assert.equal([...ids.keys()].filter(id => id.startsWith("sub-")).length, 48);
+  console.log(`Agent tree: ${parentReads} parent reads for ${terminalRows.length} terminals and ${agentRows.length} agent rows.`);
+  assert.ok(parentReads <= terminalRows.length * 2, "Rendering many agent trees must use bounded reads per terminal");
+
+  agentRows = [{address: "a", status: "idle"}, {address: "b", status: "idle"}];
+  terminalRows = [
+    {address: "a", parent: "b", state: "live", status: "idle"},
+    {address: "b", parent: "a", state: "live", status: "idle"},
+    {address: "c", parent: "b", state: "live", status: "working"},
+  ];
+  paint(reopened);
+  assert.ok(ids.has("ag-a") && ids.has("sub-b") && ids.has("sub-c"), "A cyclic link leaves the first listed agent and its helpers accessible");
+  assert.ok(!ids.has("ag-b") && !ids.has("sub-a"), "A tree never includes its own root");
+  sidebar.size.px = 44;
+  paint(reopened);
+  assert.ok(ids.has("ag-a") && ids.has("ag-b") && !ids.has("sub-c"), "The rail shows both listed agents individually");
+  sidebar.size.px = 268;
+  terminalRows[0].parent = "a";
+  terminalRows[1].parent = null;
+  terminalRows[2].state = "ended";
+  paint(reopened);
+  assert.ok(ids.has("ag-a") && ids.has("ag-b") && !ids.has("sub-a") && !ids.has("sub-c"),
+    "The next render reflects changed parents and ended helpers, including a self-link");
+
+  // Every kept helper has a row in the rail. A blocked leaf raises the
+  // priority of each ancestor without materializing the same long branch for each.
+  sidebar.size.px = 44;
+  agentRows = Array.from({length: 48}, (_, i) => ({address: `kept${i}`, status: "idle"}));
+  agentRows.unshift({address: "unrelated", status: "working"});
+  let addressReads = 0;
+  terminalRows = agentRows.slice(1).map(({address}, i) => ({
+    get address() { addressReads++; return address; },
+    parent: i ? `kept${i - 1}` : null,
+    state: "live", status: "idle",
+  }));
+  terminalRows.push({address: "issue", parent: "kept47", state: "live", status: "error"});
+  paint(reopened);
+  assert.ok([...ids.keys()].indexOf("ag-unrelated") > [...ids.keys()].indexOf("ag-kept47"));
+  console.log(`Agent rail: ${addressReads} terminal address reads for a 48-agent chain.`);
+  assert.ok(addressReads <= terminalRows.length * 12, "Ranking a chain of kept helpers in the rail requires linear work");
+  sidebar.size.px = 268;
+  agentRows[2].pinned = true;
+  paint(reopened);
+  assert.ok(ids.has("ag-kept1") && ids.has("sub-kept1"), "A pinned helper keeps both its top-level row and tree position");
+}
+checkAgentTree();
 
 if (!staged || stagedRoot) await checkReconnect();
 

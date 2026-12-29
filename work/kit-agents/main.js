@@ -48,6 +48,32 @@ function leadPanes(all) {
   return leads;
 }
 
+// Walk in terminal order, with tree lines relative to the displayed parent.
+function helperRows(children, address) {
+  const rows = [];
+  const seen = new Set([address]);
+  const pending = [];
+  function pushChildren(parent, prefix) {
+    const kids = children.get(parent);
+    if (!kids) return;
+    let last = true;
+    for (let i = kids.length - 1; i >= 0; i--) {
+      const t = kids[i];
+      if (seen.has(t.address)) continue;
+      seen.add(t.address);
+      pending.push({t, prefix, last});
+      last = false;
+    }
+  }
+  pushChildren(address, []);
+  while (pending.length) {
+    const {t, prefix, last} = pending.pop();
+    rows.push({t, lines: [...prefix, last ? "└" : "├"]});
+    pushChildren(t.address, [...prefix, last ? "" : "│"]);
+  }
+  return rows;
+}
+
 function title(tab, l) {
   const prog = l?.program?.name;
   const live = clean(l?.title);
@@ -65,6 +91,31 @@ const kidStatus = (k, listed) => {
   const s = k.status;
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
+
+function helperIndex(terminals, listed) {
+  const children = new Map(), parents = new Map(), urgency = new Map();
+  for (const terminal of terminals) {
+    const parent = terminal.parent;
+    if (!parent || terminal.state !== "live") continue;
+    parents.set(terminal.address, parent);
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(terminal);
+    // A kept helper's done is news for its own row; it does not promote the parent.
+    const status = kidStatus(terminal, listed);
+    const rank = RANK[status === "done" ? "idle" : status] ?? 0;
+    if (rank > (urgency.get(parent) ?? 0)) urgency.set(parent, rank);
+  }
+  // A parent's inherited urgency can rise at most once per rank, even on a cycle.
+  for (const [address, rank] of urgency) {
+    let parent = parents.get(address);
+    while (parent && rank > (urgency.get(parent) ?? 0)) {
+      urgency.set(parent, rank);
+      parent = parents.get(parent);
+    }
+  }
+  return {children, urgency};
+}
+
 const SORTS = [
   { id: "priority", label: "Priority", icon: "clock" },
   { id: "grouped", label: "Grouped by space", icon: "layers" },
@@ -186,18 +237,6 @@ export default class Agents extends View {
     run("terminal.peek", { terminal: addr });
   }
 
-  // Live sub-agents of `addr`, depth first, each with the tree lines in front of it.
-  tree(all, addr, lead = []) {
-    const kids = all.filter((k) => k.parent === addr && k.state === "live");
-    return kids.flatMap((k, i) => {
-      const last = i === kids.length - 1;
-      return [
-        { t: k, lines: [...lead, last ? "└" : "├"] },
-        ...this.tree(all, k.address, [...lead, last ? "" : "│"]),
-      ];
-    });
-  }
-
   subRow(t, s, shown, compact) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
@@ -251,15 +290,24 @@ export default class Agents extends View {
     this.track(list, now);
     // A kept sub-agent (one with a pane) is in agents() too: where a tree shows
     // it, it gets no row of its own, unless it's pinned.
-    const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
+    const {children, urgency} = helperIndex(all, this.listed);
+    const nested = new Set();
+    if (!collapsed) for (const {address} of list) {
+      if (nested.has(address)) continue;
+      const pending = [address];
+      while (pending.length) {
+        for (const child of children.get(pending.pop()) ?? []) {
+          if (child.address === address || nested.has(child.address)) continue;
+          nested.add(child.address);
+          pending.push(child.address);
+        }
+      }
+    }
     list = list.filter((a) => a.pinned || !nested.has(a.address));
     const tabCounts = new Map();
     for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
-    // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
-    const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(all, a.address).map((s) => kidRank(s.t)))]));
-    const rankOf = (a) => urgency.get(a.address);
+    const rankOf = (a) => Math.max(this.rank(a), urgency.get(a.address) ?? 0);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const pinned = list.filter((a) => a.pinned);
     const rest = list.filter((a) => !a.pinned);
@@ -285,7 +333,7 @@ export default class Agents extends View {
     };
 
     const withKids = (a, i) => {
-      const subs = collapsed ? [] : this.tree(all, a.address);
+      const subs = collapsed ? [] : helperRows(children, a.address);
       const r = row(a, i, subs);
       if (helpersFolded(a, subs)) return [r];
       return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];

@@ -1221,6 +1221,95 @@ def note_location(root, client, request):
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     return data
 
+EDIT_DROP = re.compile(r'herdr-edit-[a-f0-9]{32}')
+
+
+def make_edit_drop(folder):
+    # Never expose the editor body through a command line. Only the current
+    # user and the system should be able to access this temporary handoff.
+    if os.name != 'nt' or sys.version_info >= (3, 13):
+        folder.mkdir(mode=0o700)
+    else:
+        # On earlier Windows Python versions mkdir ignores the permission bits.
+        from ctypes import wintypes as win
+        class SecurityAttributes(ctypes.Structure):
+            _fields_ = [('length', win.DWORD), ('descriptor', ctypes.c_void_p), ('inherit', win.BOOL)]
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+        descriptor = ctypes.c_void_p()
+        convert = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.argtypes = (win.LPCWSTR, win.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p)
+        if not convert('D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)', 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+            kernel.CreateDirectoryW.argtypes = (win.LPCWSTR, ctypes.POINTER(SecurityAttributes))
+            if not kernel.CreateDirectoryW(str(folder), ctypes.byref(attrs)):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            kernel.LocalFree(descriptor)
+    if not file_host.archive_owned(folder):
+        raise PermissionError('Cannot protect the editor handoff.')
+
+
+def remove_edit_drop(folder):
+    if not EDIT_DROP.fullmatch(folder.name) or not file_host.archive_owned(folder):
+        raise PermissionError('Unexpected editor handoff.')
+    (folder/'body').unlink(missing_ok=True)
+    folder.rmdir()
+
+
+def edit_request(client, request):
+    temp = Path(tempfile.gettempdir()).resolve()
+    try:
+        if request['action'] == 'edit-prepare':
+            # Only a crash between delivery and consumption can leave a handoff.
+            for old in temp.glob('herdr-edit-*'):
+                with suppress(OSError):
+                    if old.lstat().st_mtime < time.time()-600:
+                        remove_edit_drop(old)
+            ticket = uuid.uuid4().hex
+            folder = temp/('herdr-edit-'+ticket)
+            make_edit_drop(folder)
+            return {'ticket':ticket, 'path':str(folder/'body')}
+        ticket = request.get('ticket')
+        if not isinstance(ticket, str) or not re.fullmatch('[a-f0-9]{32}', ticket):
+            raise ValueError('Invalid ticket')
+        folder = temp/('herdr-edit-'+ticket)
+        if request['action'] == 'edit-discard':
+            with suppress(FileNotFoundError):
+                remove_edit_drop(folder)
+            return {}
+        if not file_host.archive_owned(folder):
+            raise PermissionError('Unexpected editor handoff.')
+        body = folder/'body'
+        try:
+            info = body.lstat()
+            if file_host.archive_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError('Invalid editor handoff')
+            with body.open('rb') as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    raise ValueError('Editor handoff changed')
+                raw = stream.read(2*1024*1024+1)
+        finally:
+            remove_edit_drop(folder)
+        if len(raw)>2*1024*1024:
+            raise Failure('edit_limit','File too large.')
+        data = json.loads(raw)
+        if not isinstance(data['text'],str) or not isinstance(data['editToken'],str):
+            raise ValueError('Invalid editor handoff')
+        if len(data['text'].encode('utf8'))>256*1024:
+            raise Failure('edit_limit','File too large.')
+        saved = client.request('save-text',path=request['source'],text=data['text'],editToken=data['editToken'])
+        return {'revision':list(map(str,saved['revision'])), 'editToken':saved['editToken']}
+    except Exception as exc:
+        if isinstance(exc,Failure) and exc.code=='edit_conflict':
+            raise Failure('edit_conflict','The file changed. Your edits are still open.') from None
+        if isinstance(exc,Failure) and exc.code=='edit_limit':
+            raise Failure('edit_limit','File too large.') from None
+        raise Failure('edit_failed','Could not save the file. Check the file before retrying.') from None
+
+
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--hc',required=True);parser.add_argument('--home',required=True);parser.add_argument('--request',required=True)
@@ -1256,6 +1345,8 @@ def main():
         if action=='revision':
             result=client.request('revision',path=q['source']) if q.get('on') else {'revision':list(file_revision(Path(q['source'])))}
             result['revision']=[str(number) for number in result['revision']]
+        elif action in ('edit-prepare','edit-discard','save-text'):
+            result=edit_request(client,q)
         elif action=='annotation-store':
             result=note_location(root,client,q)
         elif action=='annotation-clip':

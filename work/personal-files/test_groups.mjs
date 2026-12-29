@@ -63,7 +63,7 @@ function element() {
 }
 const DocumentView=vm.runInNewContext(viewSource.replace(/^import .*;$/gm,'')
   .replace('export default class DocumentView','class DocumentView').replace('export class DocumentView','class DocumentView')
-  +'\nDocumentView',{View:class{},groupState:api.groupState,theme:()=>({}),checking:()=>false,
+  +'\nDocumentView',{View:class{},groupState:api.groupState,setDocumentDraft(){},theme:()=>({}),checking:()=>false,
     h_flex:element,v_flex:element,div:element});
 const view=new DocumentView();
 Object.assign(view,{groupId:'right',openViews:new Map(),tabScroll:{scroll_to_item(){}}});
@@ -103,6 +103,52 @@ assert.equal(view.openViews.size,4);
 assert.ok(released.includes(a.id));
 assert.ok(api.groupState('right').docs.some(d=>d.id===a.id));
 console.log('Independent pane tabs, path identity, legacy focus and terminal preservation passed');
+
+for (const move of ['lift','split']) {
+  for (const when of ['before','during','none']) {
+    const cache=new Map(), actions=[], alerts=[];
+    const moving=file('/work/.env');
+    const other={pane:'workspace-pane',tab:'workspace',terminal:'term'};
+    const movingPane={pane:'source-pane',tab:move==='lift'?'workspace':'source',mod};
+    const layoutPanes=[movingPane,other];
+    const workspaces=[{id:'workspace',active:true,name:'Workspace'}];
+    if (move==='split') workspaces.push({id:'source',active:false,name:'Source'});
+    let ready;
+    const drag=vm.runInNewContext(source.replace(/^import .*;$/gm,'').replace(/^export /gm,'')+
+      '\n({attachGroup,groupState,registerDocument,liftPane,splitDocument})',{
+      shared:key=>cache.get(key),setShared:(key,value)=>cache.set(key,value),jobId:()=>String(++seq),
+      panes:()=>layoutPanes,spaces:()=>[{id:'space',active:true,tabs:workspaces}],
+      focused:()=>({tab:workspaces.find(t=>t.active).id,pane:other.pane}),notify:alert=>alerts.push(alert),
+      run:(name,args)=>{
+        actions.push(name);
+        if (name==='pane.split') ready=()=>layoutPanes.push({pane:'destination',tab:'workspace',mod});
+        if (name==='tab.new') ready=()=>{
+          workspaces.forEach(tab=>{tab.active=false;});
+          workspaces.push({id:'destination',active:true,name:args.name});
+          layoutPanes.push({pane:'destination',tab:'destination',mod});
+        };
+      }
+    });
+    drag.attachGroup({...moving,id:'file',groupId:'original'},movingPane);
+    const guard=()=>cache.set(source.includes('herdr-kit-pdf')?'herdr-kit-pdf.document-drafts':'personal-files.document-drafts',
+      {[movingPane.pane]:['file']});
+    if (when==='before') guard();
+    const context={sleep:async()=>{if (when==='during') guard();ready?.();ready=null;}};
+    const result=await (move==='lift'?drag.liftPane(movingPane.pane,context):
+      drag.splitDocument({...moving,id:'file',tab:movingPane.tab},'right',context));
+    const close=move==='lift'?'pane.close':'tab.close';
+    if (when==='none') assert.ok(actions.includes(close),'A clean document can move');
+    else {
+      assert.ok(!actions.includes(close),'The source survives a draft created '+when+' '+move);
+      assert.ok(alerts.at(-1)?.title.includes('draft'));
+    }
+    if (when==='before') {
+      assert.equal(result,false);
+      assert.equal(actions.length,0,'A protected document cannot create another view at drag start');
+    }
+  }
+}
+console.log('Drafts protect the source of document moves before and during destination creation');
 
 // A retained hidden view renews its worker without requesting images. Release
 // uses the last known marker even if the startup screen has not arrived yet.

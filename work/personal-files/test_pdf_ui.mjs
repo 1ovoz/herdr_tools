@@ -556,3 +556,262 @@ function loader(pageCount, charsPerPage = 1) {
   assert.equal(state.timers.length,1,'It is retried, and the change poll reloads the document');
 }
 console.log('PDF scrolling, pointer-anchored Ctrl+wheel zoom, raster sizing, text selection and page loading passed');
+
+// Exercise the native editor's documented value/change/focus API and the tab strip.
+{
+  const requests=[], jobs=[], warnings=[], persisted=[];
+  const files=new Map();
+  let platform='macos', clock=1_000_000, stopped=0, copied, activeEditor;
+  let revisionReply, textReply, saveReply;
+  function node(kind, value) {
+    const state={kind,value,nodes:[],calls:{}};
+    const el=new Proxy(state,{get(target,key) {
+      if (key in target) return target[key];
+      return (...args)=>{
+        if (key==='when') { if (args[0]) args[1](el); }
+        else if (key==='child') state.nodes.push(args[0]);
+        else if (key==='children') state.nodes.push(...args[0]);
+        else state.calls[key]=args;
+        return el;
+      };
+    }});
+    return el;
+  }
+  function walk(el, predicate) {
+    if (!el || typeof el!=='object' || !el.nodes) return;
+    if (predicate(el)) return el;
+    for (const child of el.nodes) {
+      const match=walk(child,predicate);
+      if (match) return match;
+    }
+  }
+  const byId=(tree,id)=>walk(tree,el=>el.calls.id?.[0]===id);
+  const editor=tree=>walk(tree,el=>el.kind==='editor')?.value;
+  const status=tree=>byId(tree,'document-edit-status')?.nodes.join('');
+  const click=(tree,id)=>byId(tree,id).calls.on_click[0]({},cx);
+  const key=(tree,stroke,is_held=false)=>byId(tree,'document-editor').calls.on_key_down[0]({keystroke:stroke,is_held},cx);
+  const file=(path,editToken='capability-fixture',text='VALUE=initial\n')=>{
+    files.set(path,{text,revision:['1'],editToken});
+    return {id:path,source:path,name:path,mode:'document'};
+  };
+  const group={pane:'pane',tab:'tab',docs:[],active:null};
+  const bridge=async query=>{
+    requests.push(query);
+    const current=files.get(query.source);
+    if (query.action==='revision') return revisionReply ?? {ok:true,revision:current.revision};
+    if (query.action==='text') return textReply ?? {ok:true,...current};
+    if (query.action==='save-text') return saveReply ?? {ok:true,editToken:'next-capability',revision:['2']};
+    throw Error('Unexpected request '+query.action);
+  };
+  const [Document,Page]=vm.runInNewContext(source+'\n[DocumentView,GroupPage]',{
+    View:class{},jobId:()=>'fixture-job',bridge,checking:()=>false,focused:()=>({tab:'tab',pane:'pane'}),
+    props:()=>({}),groupState:()=>group,attachGroup:()=>'group',groupPaneFor:()=>group.pane,
+    setDocumentDraft:(pane,id,protectedDraft)=>persisted.push({pane,id,protectedDraft}),
+    choosePage:(_group,id)=>{group.active=id;persisted.push({active:id});},
+    closePage:(_group,id)=>{group.docs=group.docs.filter(doc=>doc.id!==id);persisted.push({closed:id});},
+    notify:warning=>warnings.push(warning),run(){},appWindow:()=>({platform}),Date:{now:()=>clock},
+    theme:()=>({}),settings:()=>({zoom:1}),...flowApi,
+    v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
+    Button:{new:id=>node('button').id(id)},
+    TextView:{markdown:(_id,text)=>node('markdown',text)},
+    ScrollHandle:{new:()=>({scroll_to_item(){}})},Editor:{new:model=>node('editor',model)},
+    EditorState:{new:({value,readonly,language})=>{
+      const handlers=new Map();
+      const model={readonly,language,value:()=>value,released:false,
+        on:(event,callback)=>{handlers.set(event,callback);return true;},
+        type(next){assert.ok(!readonly && !model.released);value=next;handlers.get('change')?.({},cx);},
+        focus(){activeEditor?.blur();activeEditor=model;handlers.get('focus')?.({},cx);},
+        blur(){if (activeEditor===model) activeEditor=null;handlers.get('blur')?.({},cx);},
+        release(){model.released=true;return true;}};
+      return model;
+    }}
+  });
+  const cx={notify(){},stop_propagation(){stopped++;},write_to_clipboard(text){copied=text;},
+    focus_handle:()=>({focus(){activeEditor?.blur();}}),spawn(fn){jobs.push(fn(cx));},
+    timer:{every(){return {cancel(){}};},after(){return {cancel(){}};}},
+    new(Type,fields){
+      const page=new Type();page.init(fields,cx);
+      return {page,set_props(p){page.update(p);},release(){this.released=true;return true;}};
+    }};
+  const flush=async()=>{while(jobs.length) await jobs.shift();};
+  const load=async doc=>{
+    group.active=doc.id;
+    const page=new Page();page.init({...doc,groupId:'group',tab:'tab',pane:'pane'},cx);
+    await flush();return page;
+  };
+  const renders=page=>page.renderPage(cx);
+  for (const name of ['.env','.env.local','notes.MD','notes.markdown','notes.txt']) {
+    const page=await load(file(name));
+    const tree=renders(page);
+    assert.equal(editor(tree)?.readonly,false,'An eligible bridge reply opens directly as a native editor for '+name);
+    assert.ok(byId(tree,'document-save'),'An editable document has an explicit Save button');
+    assert.ok(byId(tree,'document-editor'),'Only the editable source wraps keyboard saving');
+    page.update({closing:true});
+  }
+  for (const doc of [file('large.txt',null),file('.env.',null),file('app.json')]) {
+    const page=await load(doc);
+    const tree=renders(page);
+    assert.equal(editor(tree)?.readonly,true);
+    assert.equal(byId(tree,'document-save'),undefined);
+    assert.equal(byId(tree,'document-editor'),undefined);
+    page.update({closing:true});
+  }
+  {
+    const draft=await load(file('notes.md'));
+    const sourceView=renders(draft);
+    editor(sourceView).type('# unsaved 한글');
+    click(sourceView,'markdown-toggle');
+    assert.deepEqual([...draft.markdown],['# unsaved 한글'],'Preview uses the unsaved text');
+    click(renders(draft),'markdown-toggle');
+    assert.equal(editor(renders(draft)).value(),'# unsaved 한글');
+    draft.update({closing:true});
+  }
+  const page=await load(file('secrets/.env'));
+  let tree=renders(page), code=editor(tree);
+  const actions=()=>requests.filter(q=>q.action==='save-text');
+  const privateDraft='TEST_SECRET=한글\n';
+  code.focus();
+  let count=stopped;
+  key(tree,'s');key(tree,'ctrl-s');key(tree,'cmd-shift-s');key(tree,'alt-s');
+  assert.equal(stopped,count,'Normal typing and alternate shortcuts propagate through the editable wrapper');
+  assert.equal(actions().length,0);
+  code.type(privateDraft);
+  tree=renders(page);
+  assert.match(status(tree),/unsaved/i);
+  let finishSave;
+  saveReply=new Promise(resolve=>{finishSave=resolve;});
+  key(tree,'cmd-s');key(tree,'cmd-s',true);click(tree,'document-save');
+  assert.equal(actions().length,1,'The Mac shortcut, repeats and Save share one in-flight request');
+  assert.deepEqual([actions()[0].editToken,actions()[0].text],['capability-fixture',privateDraft]);
+  assert.match(status(renders(page)),/saving/i);
+  const secondDraft=privateDraft+'CONTINUE=계속\n';
+  code.type(secondDraft);
+  finishSave({ok:true,editToken:'next-capability',revision:['2']});
+  await flush();
+  assert.equal(editor(renders(page)),code,'Saving keeps the native editor instance and its input state');
+  assert.equal(code.value(),secondDraft);
+  assert.match(status(renders(page)),/unsaved/i);
+  platform='windows';
+  saveReply={ok:true,editToken:'last-capability',revision:['3']};
+  tree=renders(page); key(tree,'cmd-s'); key(tree,'ctrl-s'); await flush();
+  assert.equal(actions().length,2,'Windows handles Ctrl+S and leaves the Windows key chord alone');
+  assert.deepEqual([actions()[1].editToken,actions()[1].text],['next-capability',secondDraft]);
+  assert.match(status(renders(page)),/saved/i);
+
+  // A refresh can race a save and must never clear the editor or apply a stale result.
+  let finishRevision;
+  revisionReply=new Promise(resolve=>{finishRevision=resolve;});
+  clock+=20_000;page.checkForChanges(cx);
+  code.type('third draft');
+  saveReply={ok:true,editToken:'new-capability',revision:['4']};
+  click(renders(page),'document-save');
+  await jobs.pop();
+  finishRevision({ok:true,revision:['3']});await flush();
+  assert.equal(code.value(),'third draft');
+  assert.match(status(renders(page)),/saved/i);
+  assert.equal(actions().length,3);
+
+  code.type('new local draft');
+  saveReply={ok:false,code:'edit_limit',error:'private fixture error payload'};
+  click(renders(page),'document-save');await flush();
+  assert.match(status(renders(page)),/256/);
+  assert.ok(!status(renders(page)).includes('private fixture'));
+  saveReply={ok:false,code:'edit_conflict'};
+  click(renders(page),'document-save');await flush();
+  assert.match(status(renders(page)),/changed on disk/i);
+  click(renders(page),'document-copy-draft');
+  assert.equal(copied,'new local draft');
+  key(renders(page),'ctrl-s');
+  assert.equal(actions().length,5,'A conflicted edit cannot try a stale token again');
+  revisionReply=undefined;
+  Object.assign(files.get('secrets/.env'),{text:'other process',editToken:'from-disk',revision:['9']});
+  clock+=20_000;page.checkForChanges(cx);await flush();
+  assert.equal(code.value(),'new local draft','Polling never replaces a conflicting draft');
+  click(renders(page),'document-reload-text');
+  assert.equal(code.value(),'new local draft','Closing a draft requires an explicit second click');
+  textReply={ok:false,code:'unavailable'};
+  click(renders(page),'document-reload-text');await flush();
+  assert.equal(code.value(),'new local draft','A failed reload preserves the draft');
+  textReply=undefined;
+  click(renders(page),'document-reload-text');click(renders(page),'document-reload-text');await flush();
+  assert.equal(editor(renders(page)).value(),'other process');
+  page.update({closing:true});
+
+  const changed=await load(file('poll.txt'));
+  const changedEditor=editor(renders(changed));
+  const disk={text:'external change',editToken:'already-on-disk',revision:['9']};
+  files.set('poll.txt',disk);
+  let finishRead;
+  textReply=new Promise(resolve=>{finishRead=resolve;});
+  clock+=20_000;changed.checkForChanges(cx);
+  await Promise.resolve();await Promise.resolve();await Promise.resolve();
+  assert.equal(requests.at(-1).action,'text','An idle editor can start a refresh after a disk change');
+  changedEditor.focus();changedEditor.type(privateDraft);
+  finishRead({ok:true,...disk});await flush();
+  assert.equal(editor(renders(changed)),changedEditor);
+  assert.equal(changedEditor.value(),privateDraft,'An external read already in flight preserves subsequent input');
+  assert.match(status(renders(changed)),/changed on disk/i);
+  click(renders(changed),'document-reload-text');
+  textReply=new Promise(resolve=>{finishRead=resolve;});
+  click(renders(changed),'document-reload-text');
+  changedEditor.focus();changedEditor.type('계속 작성');
+  finishRead({ok:true,...disk});await flush();
+  assert.equal(changedEditor.value(),'계속 작성','Additional input cancels an earlier explicit reload');
+  textReply=undefined;
+  changed.update({closing:true});
+
+  const pendingView=new Document();
+  const pendingDoc=file('late-pane.md');
+  group.pane=undefined;
+  group.active=pendingDoc.id;
+  group.docs=[pendingDoc];
+  pendingView.initDocument(cx);
+  pendingView.syncOpenViews(cx);await flush();
+  const earlyEditor=editor(renders(pendingView.page.page));
+  earlyEditor.type(privateDraft);
+  group.pane='pane';
+  pendingView.renderDocument(cx);
+  assert.equal(pendingView.mountPending,true,'A late pane assignment schedules another sync');
+  pendingView.syncOpenViews(cx);
+  assert.equal(pendingView.page.page.viewerPane,'pane');
+  assert.equal(editor(renders(pendingView.page.page)).value(),privateDraft);
+  assert.deepEqual(persisted.at(-1),{pane:'pane',id:pendingDoc.id,protectedDraft:true});
+  pendingView.close();
+  assert.deepEqual(persisted.at(-1),{pane:'pane',id:pendingDoc.id,protectedDraft:false});
+  const viewer=new Document();
+  viewer.initDocument(cx);
+  const main=file('personal/.env'), other=Array.from({length:5},(_,i)=>file(`other-${i}.txt`));
+  group.docs=[main,...other];group.active=main.id;
+  viewer.syncOpenViews(cx);await flush();
+  const pageEntity=viewer.page;
+  const draftEditor=editor(renders(pageEntity.page));
+  draftEditor.focus();draftEditor.type(privateDraft);
+  const draftUpdates=persisted.length;
+  assert.deepEqual(persisted.at(-1),{pane:'pane',id:main.id,protectedDraft:true});
+  draftEditor.type(privateDraft+'X');draftEditor.type(privateDraft);
+  assert.equal(persisted.length,draftUpdates,'Typing in an already protected editor does not publish more metadata');
+  click(viewer.renderDocument(cx),'close-file-tab-'+main.id);
+  assert.ok(group.docs.includes(main),'The group × keeps a tab with unsaved text');
+  assert.match(warnings.at(-1).title,/unsaved/i);
+  for (const doc of other) { group.active=doc.id;viewer.syncOpenViews(cx);await flush(); }
+  assert.equal(viewer.openViews.size,4,'Keeping a draft still bounds the cache after four tabs');
+  assert.equal(viewer.openViews.get(main.id),pageEntity);
+  group.active=main.id;viewer.syncOpenViews(cx);await flush();
+  assert.equal(editor(renders(viewer.page.page)).value(),privateDraft);
+  for (const doc of other.slice(0,3)) {
+    group.active=doc.id;viewer.syncOpenViews(cx);await flush();
+    editor(renders(viewer.page.page)).type(privateDraft);
+  }
+  group.active=other[3].id;viewer.syncOpenViews(cx);await flush();
+  assert.equal(viewer.page,undefined,'All four draft slots stay protected when opening another file');
+  assert.equal(viewer.openViews.size,4);
+  group.active=main.id;viewer.syncOpenViews(cx);await flush();
+  click(renders(viewer.page.page),'document-reload-text');
+  click(renders(viewer.page.page),'document-reload-text');await flush();
+  group.active=other[3].id;viewer.syncOpenViews(cx);await flush();
+  assert.equal(viewer.page.page.document.source,other[3].source,'Discarding a draft frees a view slot');
+  assert.ok(!JSON.stringify(persisted).includes(privateDraft));
+  assert.ok(!JSON.stringify(persisted).includes('capability-fixture'));
+  viewer.close();
+  console.log('Native editor contract, scoped Mac/Windows save, conflict recovery and grouped drafts passed');
+}

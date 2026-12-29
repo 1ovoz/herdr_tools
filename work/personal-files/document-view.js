@@ -1,10 +1,10 @@
 import { View, div, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Button, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
 import { theme, settings, props, checking, focused, panes, run, notify, openOverlay, window as appWindow } from "herdr";
 import { bridge, jobId } from "./actions.js";
 import { hitChar, selectedText, selectionRects, wheelPosition } from "./pdf-geometry.js";
 import { pageFlow, visiblePages, pageAt, restorePosition } from "./document-flow.js";
-import { attachGroup, choosePage, closePage, groupState, groupPaneFor, saveDocumentPosition } from "./document-drag.js";
+import { attachGroup, choosePage, closePage, groupState, groupPaneFor, saveDocumentPosition, setDocumentDraft } from "./document-drag.js";
 
 import { DocumentAnnotations, NOTE_HEIGHT } from "./document-annotations.js";
 import { DocumentPlay } from "./document-play.js";
@@ -20,6 +20,9 @@ const PAGE_BATCH = 3, PAGE_AHEAD = 2;
 const PAGE_KEEP = 12, PAGE_KEEP_CHARS = 150000, PAGE_STALE_MS = 480000;
 // A visible page that fails is asked again after these waits, then left until zoom, reload or a click.
 const PAGE_RETRY_MS = [2000, 8000, 30000];
+const RETAINED_VIEWS = 4;
+// The parent can protect a retained page without reading its editor or token.
+const editorPins = new Map();
 
 // Keep fenced code literal. Other blocks use native Markdown without embedded HTML or image requests.
 function markdownBlocks(source) {
@@ -55,6 +58,8 @@ export class DocumentView extends View {
     this.groupProps = props() || {};
     this.tabScroll = ScrollHandle.new();
     this.openViews = new Map();
+    this.editorGroup = jobId();
+    this.tabFocus = cx.focus_handle();
     if (!checking()) this.groupId=attachGroup(this.groupProps,groupPaneFor(this.groupProps));
   }
 
@@ -64,6 +69,14 @@ export class DocumentView extends View {
       this.groupId=attachGroup(this.groupProps,groupPaneFor(this.groupProps));
     }
     const group=groupState(this.groupId);
+    if (group?.pane && this.draftPane!==group.pane) {
+      this.draftPane=group.pane;
+      // A page can be edited before its split pane has been registered.
+      // Clear stale metadata, then attach retained pages without losing input.
+      setDocumentDraft(group.pane,null,false);
+      for (const view of this.openViews.values())
+        view.set_props({pane:group.pane,tab:group.tab});
+    }
     const index=group?.docs.findIndex(doc=>doc.id===group.active) ?? -1;
     const active=group?.docs[index];
     for (const [id,view] of this.openViews) {
@@ -75,19 +88,26 @@ export class DocumentView extends View {
     }
     if ((active?.id ?? null)===this.pageId) return;
     if (active) {
-      this.page=this.openViews.get(active.id) ||
-        cx.new(GroupPage,{...active,groupId:this.groupId,tab:group.tab,pane:group.pane});
-      this.openViews.delete(active.id);
-      this.openViews.set(active.id,this.page);
+      this.page=this.openViews.get(active.id);
+      if (!this.page && this.openViews.size>=RETAINED_VIEWS) {
+        const pins=editorPins.get(this.editorGroup);
+        const oldest=[...this.openViews].find(([id])=>!pins?.has(id));
+        if (oldest) {
+          const [id,view]=oldest;
+          this.openViews.delete(id);
+          view.set_props({closing:true});
+          view.release();
+        }
+      }
+      if (!this.page && this.openViews.size<RETAINED_VIEWS)
+        this.page=cx.new(GroupPage,{...active,groupId:this.groupId,tab:group.tab,pane:group.pane,editorGroup:this.editorGroup});
+      if (this.page) {
+        this.openViews.delete(active.id);
+        this.openViews.set(active.id,this.page);
+      }
       this.tabScroll.scroll_to_item(index);
     } else this.page=null;
     this.pageId=active?.id ?? null;
-    if (this.openViews.size>4) {
-      const [oldest,view]=this.openViews.entries().next().value;
-      this.openViews.delete(oldest);
-      view.set_props({closing:true});
-      view.release();
-    }
     cx.notify();
   }
 
@@ -97,6 +117,7 @@ export class DocumentView extends View {
       view.release();
     }
     this.openViews?.clear();
+    editorPins.delete(this.editorGroup);
   }
 
   renderDocument(cx) {
@@ -104,7 +125,8 @@ export class DocumentView extends View {
     const group=this.groupId && groupState(this.groupId);
     const active=group?.docs.find(doc=>doc.id===group.active);
     const closed=[...(this.openViews?.keys() || [])].some(id=>!group?.docs.some(doc=>doc.id===id));
-    if (!checking() && !this.mountPending && (!group?.pane || closed || (active?.id ?? null)!==this.pageId)) {
+    if (!checking() && !this.mountPending && (!group?.pane || this.draftPane!==group.pane ||
+        closed || (active?.id ?? null)!==this.pageId)) {
       this.mountPending=true;
       // A spawned callback starts synchronously. Mount retained pages after this render.
       cx.timer.after(1,task=>this.syncOpenViews(task));
@@ -112,14 +134,23 @@ export class DocumentView extends View {
     const select=(doc,closing,event)=>{
       event.stop_propagation();
       if (group.pane) run("pane.focus",{pane:group.pane});
+      this.tabFocus?.focus();
       if (closing) {
-        this.openViews.get(doc.id)?.set_props({closing:true});
+        const pin=editorPins.get(this.editorGroup)?.get(doc.id);
+        if (pin) {
+          choosePage(this.groupId,doc.id);
+          const title=pin==="saving"?"File save in progress":pin==="reloading"?"File reload in progress":"Unsaved file changes";
+          notify({title,
+            body:"Save or discard the draft before closing this file.",level:"warning"});
+          return;
+        }
         closePage(this.groupId,doc.id);
       }
       else choosePage(this.groupId,doc.id);
     };
     const strip=h_flex().id("pane-file-tabs").w_full().h(32).flex_none().items_center().gap(2)
       .px(4).bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scroll().track_scroll(this.tabScroll);
+    if (this.tabFocus) strip.track_focus(this.tabFocus);
     for (const doc of group?.docs || []) {
       const selected=doc.id===group.active;
       strip.child(h_flex().id("file-tab-"+doc.id).h(27).flex_none().max_w(210).px(7).gap(5).rounded(4)
@@ -133,6 +164,8 @@ export class DocumentView extends View {
       .on_mouse_down("left",()=>{if (group?.pane && focused()?.pane!==group.pane) run("pane.focus",{pane:group.pane});})
       .child(strip).child(div().flex_1().min_h(0).overflow_hidden()
         .when(Boolean(this.page && active?.id===this.pageId),el=>el.child(this.page))
+        .when(Boolean(active && active.id===this.pageId && !this.page),el=>el.child(div().p(12).text_color(t.muted)
+          .child("Save or discard a draft in another file tab to open this file.")))
         .when(!active,el=>el.child(div().p(12).text_color(t.muted).child("Open a file from Files"))));
   }
 
@@ -141,10 +174,15 @@ export class DocumentView extends View {
     this.transfer = p.transfer ?? true;
     this.documentId = p.id;
     this.groupId = p.groupId;
+    this.editorGroup = p.editorGroup;
     this.viewerPane = p.pane;
     this.viewerTab = p.tab;
     this.isPicture=/\.(?:png|jpe?g)$/i.test(p.source || "");
     this.isHtml=/\.html?$/i.test(p.source || "");
+    const name = (p.source || "").split(/[\\/]/).pop();
+    this.editableType=/^(?:\.env(?:\..*)?|.*\.(?:md|markdown|txt))$/i.test(name);
+    this.editEpoch=0;
+    this.editInputVersion=0;
     if (this.isHtml) this.htmlNoteScroll=ScrollHandle.new();
     this.width = 850;
     this.height = 720;
@@ -184,17 +222,26 @@ export class DocumentView extends View {
 
   checkForChanges(cx) {
     const now=Date.now();
-    if (this.checkingFile || !this.document?.source || now<this.nextPoll) return;
+    if (this.checkingFile || this.editSaving || this.editReloading || !this.document?.source || now<this.nextPoll) return;
     const afterIdle=now-(this.lastPoll || now)>300000;
     this.lastPoll=now;
     this.checkingFile = true;
+    const epoch=this.editEpoch;
     cx.spawn(async task => {
       const previousWarning=this.documentWarning;
       let refreshed=false;
       try {
         if (this.revision || this.isHtml) {
           const revision = (await this.request("revision")).revision.join(":");
+          if (this.closing || epoch!==this.editEpoch) return;
           const unchanged=revision===this.revision;
+          if (!unchanged && this.editToken && (this.editDirty || this.editFocused || this.editConflict)) {
+            if (!this.editConflict) {
+              this.editConflict=true;
+              task.notify();
+            }
+            return;
+          }
           if (!unchanged && (this.isHtml || this.document.mode==="pdf")) {
             this.noteConfirmation=null;
             if (this.isHtml) this.setHtmlRevision(revision,task);
@@ -219,22 +266,25 @@ export class DocumentView extends View {
           this.revision=this.picture.revision.join(":");
         }
         else await this.readText(task);
+        if (this.closing || epoch!==this.editEpoch) return;
         refreshed=true;
         this.pollDelay=POLL_MS;
         this.documentWarning = null;
       } catch (error) {
+        if (this.closing || epoch!==this.editEpoch) return;
         this.pollDelay=16000;
-        this.documentWarning = String(error).replace(/^Error:\s*/, "");
+        this.documentWarning = this.editableType?"Could not read this file.":String(error).replace(/^Error:\s*/, "");
       } finally {
         this.nextPoll=Date.now()+this.pollDelay;
         this.checkingFile = false;
-        if(refreshed || previousWarning!==this.documentWarning) task.notify();
+        if(!this.closing && (refreshed || previousWarning!==this.documentWarning)) task.notify();
       }
     });
   }
 
   async readText(cx) {
-    const {text,revision,html,hasAnnotations}=await this.request("text").catch(error=>{
+    const epoch=this.editEpoch;
+    const result=await this.request("text").catch(error=>{
       if (this.isHtml) {
         this.code?.release();
         this.code=null;
@@ -242,28 +292,179 @@ export class DocumentView extends View {
       }
       throw error;
     });
+    if (this.closing || epoch!==this.editEpoch) return;
+    if (this.editToken && (this.editDirty || this.editFocused || this.editConflict)) {
+      this.editConflict=result.revision.join(":")!==this.revision || this.editConflict;
+      return;
+    }
+    this.applyText(result,cx);
+  }
+
+  applyText({text,revision,html,hasAnnotations,editToken},cx) {
     this.html = html ?? null;
     if (this.isHtml) {
       this.setHtmlRevision(revision.join(":"),cx);
       this.syncNotes(cx,this.revision,{hasAnnotations});
     } else this.revision=revision.join(":");
-    if (text === null || text.includes("\0")) {
+    const firstOpen=!this.code;
+    this.code?.release();
+    this.code=null;
+    this.editToken=null;
+    this.editBaseline=null;
+    this.editDirty=false;
+    this.editFocused=false;
+    this.editConflict=false;
+    this.editError=null;
+    this.editSaved=false;
+    if (typeof text!=="string" || text.includes("\0")) {
       this.markdown=null;
-      this.code?.release();
-      this.code = null;
       this.textStatus = "Preview unavailable for this file. Use Download to open it.";
       return;
     }
     const ext = this.document.source.split('.').pop().toLowerCase();
     const t = theme();
     const displayed=text.length>400000 ? text.slice(0,400000)+"\n… (file truncated)" : text;
-    this.markdown=["md","markdown","mdown"].includes(ext) ? markdownBlocks(displayed) : null;
-    const next = EditorState.new({language:modes[ext] || ext,readonly:true,font_family:settings().font_family,font_size:12,
+    this.updateMarkdown(displayed,ext);
+    const editable=this.editableType && displayed===text && typeof editToken==="string" && editToken.length>0;
+    this.code = EditorState.new({language:modes[ext] || ext,readonly:!editable,font_family:settings().font_family,font_size:12,
       value:displayed,
       syntax:{keyword:t.ansi5,string:t.ansi2,comment:t.dim,function:t.ansi4,type:t.ansi3,number:t.ansi1,constant:t.ansi6}});
-    this.code?.release();
-    this.code = next;
     this.textStatus = null;
+    if (!editable) return;
+    if (firstOpen && this.markdown) this.showSource=true;
+    this.editToken=editToken;
+    this.editBaseline=this.code.value();
+    this.editFocus ??= cx.focus_handle();
+    this.code.on("change",(_event,task)=>{
+      this.editInputVersion++;
+      this.editError=null;
+      this.editSaved=false;
+      this.editDiscardPrompt=false;
+      this.syncEditor(task);
+    });
+    this.code.on("focus",(_event,task)=>{
+      this.editInputVersion++;
+      this.editFocused=true;
+      this.syncEditor(task);
+    });
+    this.code.on("blur",(_event,task)=>{this.editFocused=false;this.syncEditor(task);});
+  }
+
+  updateMarkdown(text,ext=this.document.source.split('.').pop().toLowerCase()) {
+    this.markdown=["md","markdown","mdown"].includes(ext) ? markdownBlocks(text) : null;
+  }
+
+  pinEditor(state) {
+    if (!this.editorGroup) return;
+    const pinned=editorPins.get(this.editorGroup);
+    const previous=pinned?.get(this.documentId);
+    const hasDraft=Boolean(state && state!=="focus");
+    if (this.viewerPane && hasDraft!==Boolean(previous && previous!=="focus"))
+      setDocumentDraft(this.viewerPane,this.documentId,hasDraft);
+    if (state) {
+      if (pinned) pinned.set(this.documentId,state);
+      else editorPins.set(this.editorGroup,new Map([[this.documentId,state]]));
+    } else if (pinned) {
+      pinned.delete(this.documentId);
+      if (!pinned.size) editorPins.delete(this.editorGroup);
+    }
+  }
+
+  syncEditor(cx) {
+    this.editDirty=Boolean(this.editToken && this.code.value()!==this.editBaseline);
+    this.pinEditor(this.editSaving?"saving":this.editReloading?"reloading":this.editDirty?"dirty":this.editFocused?"focus":null);
+    cx.notify();
+  }
+
+  saveText(cx) {
+    if (!this.editToken || this.editSaving || this.editReloading || this.editConflict) return;
+    const text=this.code.value();
+    if (text===this.editBaseline) return;
+    this.editSaving=true;
+    this.editEpoch++;
+    this.editDiscardPrompt=false;
+    this.editError=null;
+    this.syncEditor(cx);
+    cx.spawn(async task=>{
+      try {
+        const result=await this.request("save-text",{editToken:this.editToken,text});
+        if (this.closing) return;
+        this.editToken=result.editToken;
+        this.revision=result.revision.join(":");
+        this.editBaseline=text;
+        this.editSaved=true;
+        if (!this.showSource) this.updateMarkdown(this.code.value());
+      } catch (error) {
+        if (error.code==="edit_conflict") this.editConflict=true;
+        else this.editError=error.code==="edit_limit"?"File exceeds the 256 KiB save limit.":"Save failed. Your draft is still here.";
+      } finally {
+        this.editSaving=false;
+        if (!this.closing) this.syncEditor(task);
+      }
+    });
+  }
+
+  reloadText(cx) {
+    if (this.editSaving || this.editReloading) return;
+    if ((this.editDirty || this.editFocused) && !this.editDiscardPrompt) {
+      this.editDiscardPrompt=true;
+      cx.notify();
+      return;
+    }
+    this.code.blur();
+    const inputVersion=this.editInputVersion;
+    this.editDiscardPrompt=false;
+    this.editReloading=true;
+    this.editEpoch++;
+    this.editError=null;
+    this.syncEditor(cx);
+    cx.spawn(async task=>{
+      try {
+        const result=await this.request("text");
+        if (this.closing || this.editInputVersion!==inputVersion) return;
+        if (typeof result.text!=="string" || result.text.includes("\0"))
+          throw new Error("File is no longer readable as text");
+        this.applyText(result,task);
+      } catch {
+        this.editError="Reload failed. Your draft is still here.";
+      } finally {
+        this.editReloading=false;
+        if (!this.closing) this.syncEditor(task);
+      }
+    });
+  }
+
+  editToolbar(t) {
+    const busy=this.editSaving || this.editReloading;
+    const disabled=busy || !this.editDirty || this.editConflict;
+    const shortcut=appWindow()?.platform==="macos"?"⌘S":"Ctrl+S";
+    const status=this.editSaving?"Saving…":this.editReloading?"Reading file…":this.editError ||
+      (this.editConflict?"File changed on disk. Reload to view the current file.":
+        this.editDirty?"Unsaved changes · Save before closing":this.editSaved?"Saved":"Editable");
+    return h_flex().w_full().min_h(32).flex_none().flex_wrap().gap(5).px(8).items_center().bg(t.surface)
+      .child(Button.new("document-save").accessibility_label("Save").disabled(disabled)
+        .flex_none().px(9).py(5).rounded(5).tooltip("Save · "+shortcut)
+        .bg(disabled?t.chrome:t.solid).text_color(disabled?t.dim:t.solid_foreground)
+        .on_click((_event,cx)=>this.saveText(cx)).child("Save"))
+      .child(div().id("document-edit-status").role("status").min_w(0).max_w_full()
+        .text_color(this.editConflict || this.editError?t.blocked:t.muted).child(status))
+      .when(this.editDirty || this.editConflict,bar=>bar.child(this.button("document-reload-text",
+        this.editDiscardPrompt?"Discard draft and reload":this.editConflict?"Reload file":"Discard changes",
+        cx=>this.reloadText(cx),busy).flex_none()))
+      .when(this.editDirty && this.editConflict,bar=>bar.child(this.button("document-copy-draft","Copy draft",
+        cx=>cx.write_to_clipboard(this.code.value())).flex_none()));
+  }
+
+  textEditor() {
+    const editor=Editor.new(this.code).flex_1().min_h(0);
+    if (!this.editToken) return editor;
+    return v_flex().id("document-editor").flex_1().min_h(0).track_focus(this.editFocus)
+      .on_key_down((event,cx)=>{
+        const chord=appWindow()?.platform==="macos"?"cmd-s":"ctrl-s";
+        if (!this.editFocused || event.keystroke!==chord) return;
+        cx.stop_propagation();
+        if (!event.is_held) this.saveText(cx);
+      }).child(editor);
   }
 
   setHtmlRevision(revision,cx) {
@@ -1028,6 +1229,7 @@ export class DocumentView extends View {
           .flex_none().bg(this.annotating?"#235798":t.chrome).text_color(this.annotating?"#ffffff":t.foreground).tooltip("영역 주석")))
         .when(hasPreview,el=>el.child(this.button(hasHtml?"html-toggle":"markdown-toggle",this.showSource?"Preview":"Source",cx=>{
           this.showSource=!this.showSource;
+          if (!this.showSource && this.markdown && this.editToken) this.updateMarkdown(this.code.value());
           if (!this.showSource && this.htmlError) this.htmlAttemptKey=null;
           cx.notify();
         }).flex_none()))
@@ -1037,6 +1239,9 @@ export class DocumentView extends View {
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
       .when(this.annotating && !this.showSource,el=>el.child(this.noteToolbar(t)))
+      .when(Boolean(this.editToken),el=>el.child(this.editToolbar(t)))
+      .when(this.editableType && Boolean(this.code) && !this.editToken,el=>el.child(div().id("document-edit-status")
+        .px(8).py(4).text_color(t.muted).child("Read only")))
       .when(Boolean(this.notes?.detachedText),el=>el.child(this.noteRecovery(t)))
       .when(this.annotating && this.listOpen && !this.showSource,el=>el.child(this.notePanel(t)))
       .when(hasHtml && !this.showSource,el=>el.child(this.htmlPreview(cx,t)))
@@ -1047,7 +1252,7 @@ export class DocumentView extends View {
       .when(this.isPicture,el=>el.child(div().flex_1().min_h(0).flex().items_center().justify_center()
         .child(picture && !this.documentWarning ? image(picture.image).w(picture.width*scale).h(picture.height*scale)
           : div().text_color(t.dim).child(this.documentWarning||"Loading image…"))))
-      .when(!isPdf && !this.isPicture && (!hasPreview || this.showSource),el=>el.child(this.code ? Editor.new(this.code).flex_1().min_h(0)
+      .when(!isPdf && !this.isPicture && (!hasPreview || this.showSource),el=>el.child(this.code ? this.textEditor()
         : div().p(12).text_color(t.dim).child(this.documentWarning||this.textStatus||"Loading file…")))
       .when(isPdf,el=>el
         .child(h_flex().min_h(40).flex_none().flex_wrap().px(9).gap(4).items_center().bg(t.surface)
@@ -1076,7 +1281,22 @@ export class DocumentView extends View {
 class GroupPage extends DocumentView {
   init(p,cx) { this.initPage(p,cx); }
   update(p) {
+    if (p?.pane && !this.closing) {
+      const pin=editorPins.get(this.editorGroup)?.get(this.documentId);
+      const protectedDraft=Boolean(pin && pin!=="focus");
+      if (protectedDraft && this.viewerPane && this.viewerPane!==p.pane)
+        setDocumentDraft(this.viewerPane,this.documentId,false);
+      this.viewerPane=p.pane;
+      this.viewerTab=p.tab;
+      if (protectedDraft) setDocumentDraft(p.pane,this.documentId,true);
+    }
     if (!p?.closing) return;
+    this.closing=true;
+    this.pinEditor(null);
+    this.code?.release();
+    this.code=null;
+    this.editToken=null;
+    this.editBaseline=null;
     this.playing=false;
     this.play?.close();
     for (const timer of [this.changePoll,this.playPoll,this.retryTimer,this.htmlTimer,this.savePositionTimer])
