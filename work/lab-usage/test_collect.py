@@ -84,6 +84,7 @@ class Limits(unittest.TestCase):
             build.return_value.open.side_effect = urllib.error.HTTPError('fixture', 429, 'limit', {'Retry-After': '90'}, io.BytesIO())
             self.assertEqual(collect.collect('codex')['retry_after'], 90)
 
+    @unittest.skipIf(os.name == 'nt', 'Homebrew paths require a POSIX host')
     def test_macos_uses_apple_silicon_homebrew_agy(self):
         exe = Path('/opt/homebrew/bin/agy')
         with patch.object(collect.sys, 'platform', 'darwin'), \
@@ -96,6 +97,15 @@ class Limits(unittest.TestCase):
             process.returncode = 0
             self.assertEqual(collect.collect_antigravity()['groups']['gemini']['weekly']['used'], 25)
             self.assertEqual(popen.call_args.args[0][0], str(exe))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows LocalAppData executable path')
+    def test_windows_uses_local_app_data_agy(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'LOCALAPPDATA': home}), \
+                patch.object(collect.subprocess, 'run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = 'Gemini Models\tWeekly Limit Remaining\t75%\n'
+            self.assertEqual(collect.collect_antigravity()['groups']['gemini']['weekly']['used'], 25)
+            self.assertEqual(run.call_args.args[0][0], str(Path(home) / 'agy/bin/agy.exe'))
 
     @unittest.skipIf(os.name == 'nt', 'macOS CLI fixture uses a POSIX executable')
     def test_codex_cli_fallback_only_requests_quota(self):

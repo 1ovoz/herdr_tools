@@ -11,6 +11,7 @@ TOOLS = Path(__file__).resolve().parent
 LAUNCHER = TOOLS / 'herdr-qa'
 
 
+@unittest.skipUnless(sys.platform == 'darwin', 'The isolated desktop launcher requires macOS')
 class QALauncher(unittest.TestCase):
     def test_fresh_isolated_profiles_and_failed_install(self):
         self.assertTrue(LAUNCHER.is_file(), 'The fixed QA launcher is missing')

@@ -1,0 +1,76 @@
+name: Herdr checks
+on:
+  push:
+    branches: [main, 'test/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: herdr-checks-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      HERDR_APP_NO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Stage and validate the native package
+        id: stage
+        run: python work/kit-tools/ci.py build
+      - name: Run platform and shared Python suites
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: python work/kit-tools/ci.py tests
+      - name: Test source and packaged UI
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: python work/kit-tools/ci.py ui
+      - name: Check files, editing, simulated remote transport and native rendering
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        run: python work/kit-tools/ci.py smoke
+      - name: Measure Windows renderer memory and handles
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.stage.outcome == 'success' }}
+        run: python work/kit-tools/check-resources.py
+      - name: Scan test ZIP if Microsoft Defender is available
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.stage.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+          $status = if (Get-Command Get-MpComputerStatus -ErrorAction SilentlyContinue) {
+            Get-MpComputerStatus -ErrorAction SilentlyContinue
+          }
+          if (-not $status.AntivirusEnabled -or -not (Test-Path -LiteralPath $scanner)) {
+            Write-Output '::warning::Defender unavailable on this runner. ZIP scan not performed.'
+            'Defender ZIP scan **not run** on this host.' >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $zip = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'herdr-checks') -Filter '*.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one Windows test archive' }
+          & $scanner -Scan -ScanType 3 -File $zip[0].FullName
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zip[0].FullName)) { throw 'Defender scan failed' }
+          "Defender ZIP scan completed with definitions $($status.AntivirusSignatureVersion)." >> $env:GITHUB_STEP_SUMMARY
