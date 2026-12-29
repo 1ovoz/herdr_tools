@@ -1,4 +1,12 @@
-# Herdr Mod Kit 개발 인계 · v1.9.9
+# Herdr Mod Kit 개발 인계 · v2.0.0
+
+Windows x64와 macOS Apple Silicon에 Files 텍스트 편집기, 세션별 알림 정리, 탭과 폴더 재방문 개선을 함께 적용했습니다. [설치 파일과 사용법](README.md)은 두 플랫폼에 공통입니다.
+
+문서 편집은 `work/personal-files/document-view.js`에서 시작합니다. 저장할 내용은 `bridge.py`를 통해 `file_host.py`로 전달합니다. 파일이 바뀌었거나 권한을 보존할 수 없으면 저장을 중단합니다. 작업 중인 초안은 창을 닫기 전에 저장하세요.
+
+`.github/workflows/herdr-checks.yml`과 `work/kit-tools/ci.py`에서 플랫폼별 패키지와 UI, 설치·전송·파일 호스트 검사를 실행합니다. 설치기의 버전과 레이아웃 호환 목록은 `work/herdr-mod-kit/kit.py`에 있습니다. 개발용 ZIP의 `outputs/`에 포함된 설치 ZIP 두 개는 같은 폴더의 `SHA256SUMS`로 확인할 수 있습니다.
+
+## v1.9.9
 
 공개 v1.9.8 커밋 c1aa011에서 Windows와 Mac의 주석 기능을 다시 구현했습니다. 설치 버전은 1.9.9입니다. 같은 버전의 패키지를 구분할 때는 outputs/SHA256SUMS를 사용합니다.
 

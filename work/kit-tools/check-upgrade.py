@@ -1,4 +1,4 @@
-"""Install two real Windows archives into a disposable Herdr profile."""
+"""Install two archives for the current platform into a disposable Herdr profile."""
 import argparse
 import json
 from pathlib import Path
@@ -26,7 +26,7 @@ def main():
     parser.add_argument('--features', help='Install the previous archive with a specific comma-separated feature selection')
     parser.add_argument('--same-version', action='store_true', help='Verify replacement of a published build with the same version')
     parser.add_argument('--current-layout', type=Path, help='Replace the source profile layout before installing the current archive')
-    parser.add_argument('--app', type=Path, help='Use an alternate Windows Herdr executable')
+    parser.add_argument('--app', type=Path, help='Use an alternate Herdr desktop executable')
     parser.add_argument('--resized-layout', action='store_true', help='Verify a locally resized layout survives upgrade and reinstall')
     parser.add_argument('--editor-files', action='store_true', help='Exercise existing Herdr editor metadata in the installed profile')
     args=parser.parse_args()
@@ -37,7 +37,8 @@ def main():
         layout=profile/'layouts'/'main.json'
         shutil.copyfile(Path(__file__).parent/'fixtures/main.json',layout)
         keys=profile/'keys.json'
-        keys.write_bytes(b'{"global":{"ctrl-w":"user.binding"}}')
+        shortcut='cmd-w' if sys.platform=='darwin' else 'ctrl-w'
+        keys.write_text(json.dumps({'global':{shortcut:'user.binding'}}),encoding='utf8')
         settings=profile/'settings.json'
         settings.write_bytes(b'{"fixture":"user settings"}')
         shared=profile/'shared.json'
@@ -61,7 +62,11 @@ def main():
         for label,archive in [('previous',args.previous),('current',args.current)]:
             with ZipFile(archive) as zipped:
                 assert zipped.testzip() is None
-                zipped.extractall(root/label)
+                if sys.platform=='darwin':
+                    # Preserve the decoder and launcher modes from the shipped archive.
+                    subprocess.run(['/usr/bin/ditto','-x','-k',archive,root/label],check=True)
+                else:
+                    zipped.extractall(root/label)
         def run(label,action,*options):
             tool=root/label/'Herdr-Mod-Kit'/'kit.py'
             app=('--herdr-app',str(args.app.resolve())) if args.app else ()
@@ -145,8 +150,11 @@ def main():
         if args.resized_layout:
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
+            migrate_usage=(old['version'] in ('1.9.4','1.9.5')
+                           and new['version'] in ('1.9.6','1.9.7','1.9.8','1.9.9','2.0.0')
+                           and 'usage' in new['features'])
             for node in nodes(prior_layout):
-                if old['version'] in ('1.9.4','1.9.5') and new['version'] in ('1.9.6','1.9.7','1.9.8','1.9.9') and 'usage' in new['features']:
+                if migrate_usage:
                     if node.get('id')=='herdr-kit-status' and node.get('size')=={'px':28}:
                         node['size']={'px':30}
                     if node.get('id')=='herdr-kit-usage':
@@ -164,7 +172,8 @@ def main():
             assert json.loads(new_store.read_text(encoding='utf8'))=={'machines.folded':'[]'}
         if args.resized_layout:
             assert json.loads(installed.read_text(encoding='utf8'))==kit_layout
-        assert all(p.read_bytes()==value for p,value in originals.items())
+        for path,value in originals.items():
+            assert path.read_bytes()==value, path.relative_to(profile)
         print(f"Verified {old['version']} -> {new['version']} -> reinstall ({','.join(new['features'])}); keys, settings, layouts, stock Agents, stock Spaces and usage sources preserved.")
 
 

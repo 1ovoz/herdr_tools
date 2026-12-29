@@ -11,6 +11,7 @@ root = Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(root/'work'/'herdr-mod-kit'))
 from kit import VERSION
 source_files = {
+    '.github/workflows': ['herdr-checks.yml'],
     '': ['HANDOFF.md', 'README.md', '.gitignore', '.gitattributes'],
     'docs': ['remote-work.md', 'changes-v1.7.0.md'],
     'docs/screenshots': ['files-menu.png', 'files-drag.png', 'pdf-split.png', 'local-usage.png', 'antigravity-usage.png', 'antigravity-status-bar.png',

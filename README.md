@@ -1,18 +1,26 @@
 # Herdr Tools
 
-## v1.9.9 다운로드
+## v2.0.0 다운로드
 
 | 다운로드 | 대상 | 압축을 푼 뒤 |
 | --- | --- | --- |
-| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v1.9.9.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
-| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v1.9.9.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
-| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v1.9.9.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
+| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v2.0.0.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
+| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v2.0.0.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
+| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v2.0.0.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
 
-**v1.9.9 재배포본** · 이전에 받은 같은 이름의 파일과 구분하려면 [다운로드 파일의 SHA-256 확인](outputs/SHA256SUMS)
+[다운로드 파일의 SHA-256 확인](outputs/SHA256SUMS) · 기존 설치를 업데이트할 때는 새 폴더에 압축을 풀고 설치하세요.
 
 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
 
-## **v1.9.9** 변경 사항
+## v2.0.0 변경 사항
+
+- **텍스트 편집** · Files에서 기존 `.env`, `.env.*`, `.md`, `.markdown`, `.txt` 파일을 열고 **Save** 또는 Mac **⌘S**와 Windows **Ctrl+S**로 저장하세요. Markdown은 **Preview**에서 저장 전 내용을 확인할 수 있습니다.
+- **저장 보호** · 현재 사용자 소유의 쓰기 가능한 UTF-8 일반 파일을 256 KiB까지 편집할 수 있습니다. 원본이 바뀌면 덮어쓰기를 멈추고 초안을 유지합니다. 자동 저장 기능은 없으므로 창을 닫기 전에 저장하세요.
+- **알림** · 세션에 들어가면 그 세션의 기존 알림과 미확인 표시가 사라집니다. 다른 세션의 알림은 남습니다.
+- **탭과 Files** · 최근에 방문한 폴더를 먼저 보여 주고 목록이 갱신되면 파일 작업을 허용합니다. 탭을 옮긴 뒤 이전 폴더의 불필요한 조회를 줄였습니다.
+- **Windows 전송** · 정상적인 업로드를 파일 교체로 잘못 판단하던 문제를 수정했습니다.
+
+## v1.9.9 변경 사항
 
 PDF와 HTML의 **주석** 아래에 **주석 목록**, 경로 옵션, **CLI용 복사**가 표시됩니다. 좁은 창에서는 버튼이 다음 줄로 이동합니다. 주석 목록에서 **전체 삭제**를 누르면 현재 문서의 주석 개수를 확인한 뒤 삭제하거나 취소할 수 있습니다.
 

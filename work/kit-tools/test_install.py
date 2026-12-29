@@ -298,13 +298,28 @@ class Reinstall(unittest.TestCase):
             self.assertEqual(kit.read_json(layout_path), layout)
 
     def test_199_upgrade_preserves_user_layout_and_only_migrates_old_usage_defaults(self):
-        self.assertEqual(kit.VERSION,'1.9.9')
+        with patch.object(kit, 'VERSION', '1.9.9'):
+            self.check_layout_upgrade(('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8'))
+
+    def test_200_upgrade_preserves_user_layout_settings_and_updates_version_label(self):
+        self.assertEqual(kit.VERSION, '2.0.0')
+        self.check_layout_upgrade(('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8', '1.9.9'))
+
+    def check_layout_upgrade(self, previous_versions):
         self.install(('usage', 'transfer'))
         path = self.profile/'layouts/herdr-mod-kit.json'
         original = kit.read_json(path)
         state = kit.read_json(self.state_file)
         state['usage_machine'] = 'my-machine'
-        for previous in ('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8'):
+        user_files = {
+            self.profile/'keys.json': b'{"global":{"ctrl-w":"user.binding"}}',
+            self.profile/'settings.json': b'{"fixture":"user settings"}',
+            self.profile/'shared.json': b'{"herdr-kit-usage.source.claude":{"host":"lab"}}',
+        }
+        for file, data in user_files.items():
+            file.write_bytes(data)
+        user_files[kit.system_layout(self.profile)] = kit.system_layout(self.profile).read_bytes()
+        for previous in previous_versions:
             with self.subTest(previous=previous):
                 layout = copy.deepcopy(original)
                 blocks = {node['id']: node for node in kit.nodes(layout)}
@@ -326,6 +341,7 @@ class Reinstall(unittest.TestCase):
                         status['size'], usage['size'], usage['min'] = {'px': 30}, {'weight': 6}, 80
                     self.assertEqual(kit.read_json(path), layout)
                     result = kit.read_json(self.state_file)
+                    self.assertEqual(result['version'], kit.VERSION)
                     self.assertEqual(result['features'], state['features'])
                     self.assertEqual(result['usage_machine'], 'my-machine')
                     self.assertTrue(result['layout_customized'])
@@ -334,6 +350,8 @@ class Reinstall(unittest.TestCase):
                     upgraded = path.read_bytes()
                     self.install(None)
                     self.assertEqual(path.read_bytes(), upgraded)
+                    for file, data in user_files.items():
+                        self.assertEqual(file.read_bytes(), data)
 
     def test_copy_stock_machine_folding_only_to_new_spaces_stores(self):
         stock = self.profile/'data/spaces'
