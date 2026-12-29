@@ -67,6 +67,24 @@ class Verified(unittest.TextTestResult):
         self.passed.add(test.id())
 
 
+def host():
+    # Test host-side behavior with synthetic files, without a configured SSH account.
+    os.environ['XDG_STATE_HOME'] = str(TEMP / 'host-state')
+    sys.path.insert(0, str(WORK / 'personal-files'))
+    required = {
+        'test_archive.FolderDownload.test_case_colliding_siblings_return_an_error_before_publication',
+        'test_bridge.Transfers.test_overwrite_preserves_owner_and_named_access_acl',
+        'test_bridge.Transfers.test_remote_upload_verifies_and_publishes_across_hosts',
+        'test_bridge.Transfers.test_remote_source_mutation_does_not_publish',
+        'test_edit_text.TextEdits.test_embedded_host_accepts_multiline_edits_via_stdin',
+        'test_edit_text.TextEdits.test_external_write_during_staging_is_not_published',
+    }
+    suite = unittest.TestLoader().loadTestsFromNames(sorted(required))
+    result = unittest.TextTestRunner(verbosity=2, resultclass=Verified).run(suite)
+    if not result.wasSuccessful() or required != result.passed:
+        raise RuntimeError(f'File host checks not passed: {sorted(required - result.passed)}')
+
+
 def tests():
     # A platform-specific check silently skipped on its intended host must fail CI.
     required = {
@@ -144,7 +162,7 @@ def smoke():
 
 
 if __name__ == '__main__':
-    commands = {'build': build, 'tests': tests, 'ui': ui, 'smoke': smoke}
+    commands = {'build': build, 'tests': tests, 'ui': ui, 'smoke': smoke, 'host': host}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('step', choices=commands)
     options = parser.parse_args()
