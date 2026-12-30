@@ -86,6 +86,8 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
     refresh() {}
     all() { return this.items; }
     cancel() { this.draft=null; }
+    edit(note) { this.opened=note; }
+    removeNote(note) { this.items=this.items.filter(item=>item.id!==note.id); }
     clearAll(snapshot) { this.clearRequests.push(snapshot); }
     copyOptions() { return node('button').id('annotation-path-option'); }
     copy(notes) { this.copied=notes; }
@@ -97,7 +99,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
     View:class {}, checking:()=>checkingViewer, focused:()=>({tab:'work'}),groupState:()=>({active:'doc'}),appWindow:()=>windowState,
     theme:()=>({}),settings:()=>({zoom:1.25}),jobId:()=>'job',bridge,pageAt,pageFlow,restorePosition,visiblePages,
     DocumentAnnotations:Annotations,NOTE_HEIGHT:116,notify() {},
-    ScrollHandle:{new:()=>({})},Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
+    ScrollHandle:{new:()=>({scroll_to_item(){}})},Date:{now:()=>clock},v_flex:()=>node('column'),h_flex:()=>node('row'),div:()=>node('div'),
     image:path=>node('image',path),EditorState:{new:opts=>({...opts,release(){}})},
     Editor:{new:code=>node('editor',code.value)},TextView:{html:(_id,html)=>node('text',html)}
   });
@@ -183,6 +185,26 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
       assert.ok(tree.nodes.slice(1,body).some(el=>byId(el,id)),id+' is below the header and above the document');
     }
   };
+  const checkLongNoteList=(viewer,render,click,page)=>{
+    const saved=[viewer.width,viewer.height,viewer.notes.items];
+    byId(render(),'file-document').calls.on_size_change[0]({width:220,height:220},cx);
+    viewer.notes.items=Array.from({length:40},(_,index)=>({id:'many-'+index,number:index+1,page,
+      rect:{x:.1,y:.2,w:.3,h:.4},text:'주석 '+(index+1)}));
+    const tree=render(), tools=byId(tree,'annotation-tools'), panel=byId(tree,'annotation-list');
+    assert.equal(tree.nodes[tree.nodes.indexOf(tools)+1],panel,'The list opens immediately below the annotation tools');
+    const rows=byId(panel,'annotation-rows'), height=panel.calls.h?.[0];
+    assert.ok(height>0 && height<=90,'At 125% zoom the short pane gives the list a definite, bounded height');
+    assert.ok(rows.calls.flex_1 && rows.calls.overflow_y_scrollbar,'Native wheel and thumb scrolling use the allotted height');
+    assert.ok(byId(rows,'annotation-clear-all'),'The controls remain reachable inside the scroll area');
+    assert.ok(byId(rows,'annotation-row-many-39'),'The scroll area contains the final row');
+    click('annotation-row-many-39');
+    assert.equal(viewer.notes.opened.id,'many-39');
+    click('annotation-remove-many-39');
+    assert.equal(viewer.notes.items.length,39);
+    assert.equal(byId(render(),'annotation-row-many-39'),undefined);
+    viewer.notes.items=saved[2];
+    byId(render(),'file-document').calls.on_size_change[0]({width:saved[0],height:saved[1]},cx);
+  };
   click('document-annotate');
   actionsAbove(render(),'html-preview');
   assert.deepEqual(openedNotes,['5'],'Entering annotation mode opens the displayed revision');
@@ -195,6 +217,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   assert.deepEqual(doc.notes.copied,[firstNote]);
   click('annotation-list-toggle');
   assert.ok(byId(render(),'html-preview'),'Opening the list leaves the document accessible');
+  checkLongNoteList(doc,render,click,'보고서.HTM');
   resize(500,240); runTimers();
   assert.equal(captureCount(),7,'Opening the list scrolls the existing HTML image without reflowing its viewport');
   click('annotation-clear-all');
@@ -249,6 +272,7 @@ assert.deepEqual([...blocks('~~~js\nconst x="<img>";\n~~~')],['~~~js\nconst x="<
   assert.equal(byId(body,'pdf-scroll-track').calls.h[0],114,'The scrollbar and annotation surface use the same available height');
   assert.deepEqual(Array.from(pdf.anchor()),position,'Toggling the list preserves the visible page anchor');
   assert.ok(byId(pdfRender(),'annotation-rows').calls.overflow_y_scrollbar,'The list can scroll independently');
+  checkLongNoteList(pdf,pdfRender,pdfClick,1);
   revision='6';
   await pdf.readPdf(cx);
   assert.deepEqual(openedNotes,['5','5','6'],'A new document revision reopens annotations once');
@@ -605,7 +629,7 @@ console.log('PDF scrolling, pointer-anchored Ctrl+wheel zoom, raster sizing, tex
   };
   const [Document,Page]=vm.runInNewContext(source+'\n[DocumentView,GroupPage]',{
     View:class{},jobId:()=>'fixture-job',bridge,checking:()=>false,focused:()=>({tab:'tab',pane:'pane'}),
-    props:()=>({}),groupState:()=>group,attachGroup:()=>'group',groupPaneFor:()=>group.pane,
+    props:()=>({}),groupState:()=>group,fileDrag:()=>null,attachGroup:()=>'group',groupPaneFor:()=>group.pane,
     setDocumentDraft:(pane,id,protectedDraft)=>persisted.push({pane,id,protectedDraft}),
     choosePage:(_group,id)=>{group.active=id;persisted.push({active:id});},
     closePage:(_group,id)=>{group.docs=group.docs.filter(doc=>doc.id!==id);persisted.push({closed:id});},
@@ -814,4 +838,120 @@ console.log('PDF scrolling, pointer-anchored Ctrl+wheel zoom, raster sizing, tex
   assert.ok(!JSON.stringify(persisted).includes('capability-fixture'));
   viewer.close();
   console.log('Native editor contract, scoped Mac/Windows save, conflict recovery and grouped drafts passed');
+}
+
+// Two independent pane runtimes share only the Herdr metadata store.
+{
+  const dragPath=process.argv[2] ? new URL('../../common/document-drag.js', (await import('node:url')).pathToFileURL(process.argv[2])) : new URL('./document-drag.js',import.meta.url);
+  const dragCode=readFileSync(dragPath,'utf8').replace(/^import .*;$/gm,'').replace(/^export /gm,'');
+  const mod=dragCode.includes('herdr-kit-pdf')?'herdr-kit-pdf':'personal-files';
+  const state=new Map(),commands=[],timers=[],bodies=new Map(),panels=['a','b'].map(pane=>({pane,mod,tab:'tab'}));
+  let serial=0;
+  function el() {
+    const node={childrenList:[],handlers:{}};
+    const value=new Proxy(node,{get(o,k){
+      if(k in o)return o[k];
+      return (...args)=>{
+        if(k==='when'){if(args[0])args[1](value);}
+        else if(k==='child')o.childrenList.push(args[0]);
+        else if(k==='id')o.name=args[0];
+        else o.handlers[k]=args.at(-1);
+        return value;
+      };
+    }});
+    return value;
+  }
+  const find=(root,id)=>root?.name===id?root:root?.childrenList?.map(n=>find(n,id)).find(Boolean);
+  const cx={stop_propagation(){},notify(){},focus_handle:()=>({focus(){}}),timer:{
+    after(ms,fn){if(ms<=10)timers.push(fn);return {cancel(){}};},every(){return {cancel(){}};}},
+    new(Type,p){
+      const page=new Type();
+      if(p.incoming)timers.push(()=>page.init(p,cx));
+      else page.init(p,cx);
+      return {page,set_props(p){page.update(p);},release(){}};
+    },
+    spawn(fn){jobs.push(fn(cx));},sleep:async()=>{await paint();}};
+  const jobs=[],views=[];
+  async function paint(){
+    for(const v of views)v.renderDocument(cx);
+    for(const task of timers.splice(0))task(cx);
+    await Promise.resolve();
+  }
+  async function flush(){
+    for(let i=0;i<18;i++){await paint();await Promise.resolve();}
+    while(jobs.length)await jobs.shift();
+    await paint();
+  }
+  function paneView(pane){
+    const props={groupId:pane,mode:'group'};
+    const context={View:class{},Date, checking:()=>false,jobId:()=>String(++serial),props:()=>props,
+      shared:k=>structuredClone(state.get(k)),setShared:(k,v)=>state.set(k,structuredClone(v)),
+      focused:()=>({tab:'tab',pane}),panes:()=>panels,spaces:()=>[{id:'space',active:true,tabs:[{active:true,id:'tab'}]}],
+      run:(cmd,opts)=>commands.push([cmd,opts]),notify(){},settings:()=>({zoom:1}),theme:()=>({}),
+      v_flex:el,h_flex:el,div:el,ScrollHandle:{new:()=>({scroll_to_item(){}})},
+      bridge:async req=>req.action==='text'?{ok:true,text:'base',revision:['1'],editToken:'test-token'}:{ok:true,revision:['1']},
+      prepareTabDraft:async data=>{bodies.set('ticket',structuredClone(data));return 'ticket';},
+      takeTabDraft:async ticket=>{const v=bodies.get(ticket);bodies.delete(ticket);return v;},
+      EditorState:{new:({value})=>{const h={};return {on:(k,f)=>h[k]=f,value:()=>value,
+        type(v){value=v;h.change({},cx);},release(){}};}}};
+    const api=vm.runInNewContext(dragCode+'\n'+source+'\n({DocumentView,attachGroup,groupState,routeDocument})',context);
+    api.attachGroup(props,panels.find(p=>p.pane===pane));
+    const v=new api.DocumentView();v.initDocument(cx);views.push(v);return {v,...api};
+  }
+  const a=paneView('a'),b=paneView('b');
+  const file=name=>({mode:'document',source:'/tmp/'+name,name,on:null});
+  for(const name of ['first.txt','second.txt'])a.routeDocument(file(name),'space','tab','a');
+  b.routeDocument(file('third.txt'),'space','tab','b');
+  await flush();
+  const [first,second]=a.groupState('a').docs;
+  const draft='local unsaved draft';
+  a.v.page.page.code.type(draft);
+  async function begin(legacy=false){
+    const item=find(a.v.renderDocument(cx),'file-tab-'+second.id);
+    assert.equal(typeof item.handlers.on_mouse_down,'function','Inner document tabs need a drag source');
+    item.handlers.on_mouse_down({position:{x:30,y:4},click_count:1},cx);
+    const handlers=a.v.renderDocument(cx).handlers;
+    if(legacy)handlers.on_mouse_move({position:{x:80,y:5}},cx);
+    else handlers.on_window_mouse_move({position:{x:80,y:5},pressed_button:'left'},cx);
+    await paint();
+  }
+  const event={local_position:{x:2,y:4},bounds:{width:140,height:27}};
+  await begin(true);
+  find(a.v.renderDocument(cx),'file-tab-'+first.id).handlers.on_mouse_up(event,cx);
+  await flush();
+  assert.equal(a.groupState('a').docs[0].id,second.id);
+  assert.equal(a.v.page.page.code.value(),draft);
+  // A failed drop must not evict an annotation draft or a recovery buffer.
+  const oldest=b.v.page;
+  oldest.page.notes={draft:{text:'unfinished'}};
+  for (const name of ['4.txt','5.txt','6.txt']){
+    b.routeDocument(file(name),'space','tab','b');
+    await flush();
+  }
+  const [,saving,recovery]=[...b.v.openViews.values()];
+  saving.page.notes={saving:true};
+  recovery.page.notes={detachedText:'recovery'};
+  await begin();
+  find(b.v.renderDocument(cx),'file-drop-middle').handlers.on_mouse_up(event,cx);
+  await flush();
+  assert.equal(a.v.page.page.code.value(),draft);
+  assert.equal(b.v.openViews.size,4);
+  assert.equal(oldest.page.closing,undefined);
+  saving.page.notes=null;
+  await begin();
+  find(b.v.renderDocument(cx),'pane-file-tabs').handlers.on_mouse_up(event,cx);
+  await flush();
+  assert.ok(!a.groupState('a').docs.some(d=>d.id===second.id));
+  assert.equal(b.groupState('b').active,second.id);
+  assert.equal(b.v.page.page.code.value(),draft);
+  assert.equal(b.v.page.page.editBaseline,'base');
+  assert.equal(b.v.page.page.editDirty,true);
+  assert.equal(saving.page.closing,true);
+  assert.equal(oldest.page.closing,undefined);
+  assert.equal(recovery.page.closing,undefined);
+  assert.equal(bodies.size,0);
+  assert.ok(!JSON.stringify([...state,commands]).includes(draft));
+  assert.ok(!JSON.stringify([...state,commands]).includes('test-token'));
+  for(const v of views)v.close();
+  console.log('Document drag, reorder and protected draft transfer between isolated panes passed');
 }

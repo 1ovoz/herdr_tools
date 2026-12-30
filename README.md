@@ -1,16 +1,22 @@
 # Herdr Tools
 
-## v2.0.0 다운로드
+## v2.0.1 다운로드
 
 | 다운로드 | 대상 | 압축을 푼 뒤 |
 | --- | --- | --- |
-| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v2.0.0.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
-| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v2.0.0.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
-| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v2.0.0.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
+| **[Mac 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-macOS-arm64-v2.0.1.zip)** | Apple Silicon · arm64 | `Install-macOS.command` 실행 · [설치 안내](work/herdr-mod-kit/README-macOS.md) |
+| **[Windows 설치 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Windows-x64-v2.0.1.zip)** | Windows x64 | `Install-Windows.cmd` 실행 · [설치 안내](work/herdr-mod-kit/README.md) |
+| **[개발용 ZIP](https://github.com/1ovoz/herdr_tools/raw/refs/heads/main/outputs/Herdr-Mod-Kit-Dev-v2.0.1.zip)** | Mac · Windows | 소스, 테스트, 빌드 도구와 설치 ZIP 두 개 포함 · [개발 안내](HANDOFF.md) |
 
 [다운로드 파일의 SHA-256 확인](outputs/SHA256SUMS) · 기존 설치를 업데이트할 때는 새 폴더에 압축을 풀고 설치하세요.
 
 Herdr에 파일 관리, 문서 뷰어, 분할 탭, 사용량 표시를 추가합니다.
+
+## v2.0.1 변경 사항
+
+- **Files**에서 파일을 더블클릭하면 같은 작업 공간의 문서 패널을 재사용합니다. 이미 열린 파일은 해당 탭으로 이동합니다.
+- **파일 탭**을 탭 막대로 끌면 순서를 바꿀 수 있습니다. 같은 화면의 다른 문서 패널 가운데에 놓으면 합쳐지고, 가장자리에 놓으면 분할됩니다. 저장 전 텍스트도 함께 옮깁니다. 주석을 작성 중이면 먼저 저장하거나 취소하세요.
+- **PDF·HTML 주석 목록**은 도구 모음 아래에서 열립니다. 항목이 많으면 목록 안에서 스크롤하세요.
 
 ## v2.0.0 변경 사항
 

@@ -1,7 +1,8 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Button, Editor, EditorState, TextView, ScrollHandle } from "gpui-base";
 import { theme, settings, props, checking, focused, panes, run, notify, openOverlay, window as appWindow } from "herdr";
-import { bridge, jobId } from "./actions.js";
+import { bridge, jobId, prepareTabDraft, takeTabDraft } from "./actions.js";
+import { fileDrag, startFileDrag, dropFileTab, updateFileDrag, movingDocument, splitFileTarget, commitFileTab, hasDocumentDraft } from "./document-drag.js";
 import { hitChar, selectedText, selectionRects, wheelPosition } from "./pdf-geometry.js";
 import { pageFlow, visiblePages, pageAt, restorePosition } from "./document-flow.js";
 import { attachGroup, choosePage, closePage, groupState, groupPaneFor, saveDocumentPosition, setDocumentDraft } from "./document-drag.js";
@@ -23,6 +24,13 @@ const PAGE_RETRY_MS = [2000, 8000, 30000];
 const RETAINED_VIEWS = 4;
 // The parent can protect a retained page without reading its editor or token.
 const editorPins = new Map();
+// Local to this pane runtime. Retained native editor handles never cross panes.
+const retainedPages = new Map();
+const incomingDrafts = new Map();
+
+function hasNoteEdit(page) {
+  return Boolean(page?.notes?.draft || page?.notes?.saving || page?.notes?.detachedText);
+}
 
 // Keep fenced code literal. Other blocks use native Markdown without embedded HTML or image requests.
 function markdownBlocks(source) {
@@ -59,6 +67,7 @@ export class DocumentView extends View {
     this.tabScroll = ScrollHandle.new();
     this.openViews = new Map();
     this.editorGroup = jobId();
+    retainedPages.set(this.editorGroup,new Map());
     this.tabFocus = cx.focus_handle();
     if (!checking()) this.groupId=attachGroup(this.groupProps,groupPaneFor(this.groupProps));
   }
@@ -79,6 +88,10 @@ export class DocumentView extends View {
     }
     const index=group?.docs.findIndex(doc=>doc.id===group.active) ?? -1;
     const active=group?.docs[index];
+    if (this.incoming && group?.docs.some(doc=>doc.id===this.incoming.id)) {
+      this.openViews.set(this.incoming.id,this.incoming.view);
+      this.incoming=null;
+    }
     for (const [id,view] of this.openViews) {
       if (!group?.docs.some(doc=>doc.id===id)) {
         this.openViews.delete(id);
@@ -89,17 +102,7 @@ export class DocumentView extends View {
     if ((active?.id ?? null)===this.pageId) return;
     if (active) {
       this.page=this.openViews.get(active.id);
-      if (!this.page && this.openViews.size>=RETAINED_VIEWS) {
-        const pins=editorPins.get(this.editorGroup);
-        const oldest=[...this.openViews].find(([id])=>!pins?.has(id));
-        if (oldest) {
-          const [id,view]=oldest;
-          this.openViews.delete(id);
-          view.set_props({closing:true});
-          view.release();
-        }
-      }
-      if (!this.page && this.openViews.size<RETAINED_VIEWS)
+      if (!this.page && this.makeRoom())
         this.page=cx.new(GroupPage,{...active,groupId:this.groupId,tab:group.tab,pane:group.pane,editorGroup:this.editorGroup});
       if (this.page) {
         this.openViews.delete(active.id);
@@ -111,7 +114,32 @@ export class DocumentView extends View {
     cx.notify();
   }
 
+  makeRoom(receiving=false) {
+    if (this.openViews.size+(this.incoming ? 1 : 0)<RETAINED_VIEWS) return true;
+    const pins=editorPins.get(this.editorGroup);
+    const retained=retainedPages.get(this.editorGroup);
+    const oldest=[...this.openViews].find(([id])=>!pins?.has(id) &&
+      !hasNoteEdit(retained?.get(id)) && (!receiving || id!==this.pageId));
+    if (!oldest) return false;
+    const [id,view]=oldest;
+    this.openViews.delete(id);
+    view.set_props({closing:true});
+    view.release();
+    return true;
+  }
+
+  releaseIncoming() {
+    if (!this.incoming) return;
+    this.incoming.view.set_props({closing:true});
+    this.incoming.view.release();
+    this.incoming=null;
+  }
+
   close() {
+    this.closed=true;
+    this.dragTimeout?.cancel();
+    this.releaseIncoming();
+    retainedPages.delete(this.editorGroup);
     for (const view of this.openViews?.values() || []) {
       view.set_props({closing:true});
       view.release();
@@ -120,10 +148,149 @@ export class DocumentView extends View {
     editorPins.delete(this.editorGroup);
   }
 
+  async sendTab(request,cx) {
+    let drag=request,ticket,split,done=false;
+    try {
+      let state=movingDocument(drag);
+      if (!state || fileDrag()?.nonce!==drag.nonce) return;
+      const page=retainedPages.get(this.editorGroup)?.get(drag.id);
+      const busy=()=>page?.closing || page?.editSaving || page?.editReloading ||
+        hasNoteEdit(page);
+      if (busy()) {
+        notify({title:"Finish the current edit before moving this tab.",level:"warning"});
+        return;
+      }
+      const dirty=page?.editToken && page.code?.value()!==page.editBaseline;
+      if (!dirty && hasDocumentDraft(state.from.pane,drag.id)) return;
+      const snapshot=dirty ? {nonce:drag.nonce,id:drag.id,source:state.item.source,on:state.item.on??null,
+        text:page.code.value(),baseline:page.editBaseline,editToken:page.editToken,
+        revision:page.revision,conflict:Boolean(page.editConflict),showSource:Boolean(page.showSource),
+        selection:page.code.selected_range?.()} : null;
+      if (snapshot) ticket=await prepareTabDraft(snapshot);
+      if (fileDrag()?.nonce!==drag.nonce || this.closed) return;
+      if (drag.side) {
+        split=await splitFileTarget(drag,cx);
+        if (!split) return;
+        drag={...drag,to:split,retainEmpty:drag.from===drag.to};
+      }
+      if (!updateFileDrag(drag,{to:drag.to,retainEmpty:drag.retainEmpty,stage:"offer",ticket})) return;
+      for (let i=0;i<160;i++) {
+        const current=fileDrag();
+        if (this.closed || current?.nonce!==drag.nonce || current.stage==="reject") return;
+        if (current.stage==="ready") {
+          if (busy() || !movingDocument(current)) return;
+          // A keystroke, save, or reload during transfer must never be lost.
+          if (snapshot ? page.code?.value()!==snapshot.text || page.editToken!==snapshot.editToken ||
+              Boolean(page.editConflict)!==snapshot.conflict : hasDocumentDraft(state.from.pane,drag.id)) return;
+          const position=page?.sizes?.length ? {anchor:page.anchor(),zoom:page.zoom,x:page.scroll.x} :
+            page?.code ? {selection:page.code.selected_range?.(),showSource:Boolean(page.showSource)} : null;
+          done=commitFileTab(current,position);
+          return;
+        }
+        await cx.sleep(40);
+      }
+    } finally {
+      const current=fileDrag();
+      if (current?.nonce===request.nonce) updateFileDrag(current,null);
+      if (!done) {
+        const empty=split && groupState(split);
+        if (empty?.pane && !empty.docs.length && panes().some(p=>p.pane===empty.pane && p.tab===empty.tab))
+          run("pane.close",{pane:empty.pane});
+        if (ticket) await bridge({action:"edit-discard",ticket,job:jobId()}).catch(()=>{});
+        notify({title:"Tab move cancelled. The original was kept.",level:"warning"});
+      }
+    }
+  }
+
+  async receiveTab(drag,cx) {
+    try {
+      const draft=drag.ticket ? await takeTabDraft(drag.ticket) : null;
+      const state=movingDocument(drag);
+      if (!state || this.closed || fileDrag()?.nonce!==drag.nonce || this.incoming ||
+          this.openViews.has(drag.id) || !this.makeRoom(true)) return;
+      if (draft) {
+        if (draft.nonce!==drag.nonce || draft.id!==drag.id || draft.source!==state.item.source ||
+            draft.on!==(state.item.on??null) || typeof draft.text!=="string" ||
+            typeof draft.baseline!=="string" || typeof draft.revision!=="string" || !draft.editToken) return;
+        incomingDrafts.set(drag.nonce,draft);
+        const view=cx.new(GroupPage,{...state.item,groupId:this.groupId,editorGroup:this.editorGroup,
+          tab:state.to.tab,pane:state.to.pane,incoming:drag.nonce});
+        this.incoming={view,id:drag.id,nonce:drag.nonce};
+        // A native host can defer child init until the current callback returns.
+        await cx.sleep(20);
+        const page=retainedPages.get(this.editorGroup)?.get(drag.id);
+        if (!page?.editDirty || page.code.value()!==draft.text) { this.releaseIncoming();return; }
+      }
+      if (updateFileDrag(drag,{stage:"ready"})) return;
+      this.releaseIncoming();
+    } finally {
+      incomingDrafts.delete(drag.nonce);
+      updateFileDrag(drag,{stage:"reject"});
+    }
+  }
+
+  watchTabMove(drag,group,cx) {
+    if (this.incoming && drag?.nonce!==this.incoming.nonce && !group?.docs.some(d=>d.id===this.incoming.id))
+      cx.timer.after(1,()=>{if (this.incoming && fileDrag()?.nonce!==this.incoming.nonce &&
+        !groupState(this.groupId)?.docs.some(d=>d.id===this.incoming.id)) this.releaseIncoming();});
+    if (!drag || this.handledDrag===drag.nonce) return;
+    const send=drag.stage==="request" && drag.from===this.groupId;
+    if (!send && !(drag.stage==="offer" && drag.to===this.groupId)) return;
+    this.handledDrag=drag.nonce;
+    cx.timer.after(1,task=>task.spawn(async worker=>{
+      try {
+        if (send) await this.sendTab(drag,worker);
+        else await this.receiveTab(drag,worker);
+      } catch { updateFileDrag(drag,null); }
+    }));
+  }
+
+  tabPointerMove(event,cx,windowEvent=false) {
+    const press=this.tabPress;
+    if (!press || press.nonce) return;
+    if ((windowEvent || event.pressed_button!=null) && event.pressed_button!=="left") {
+      this.tabPress=null;return;
+    }
+    if (Math.hypot(event.position.x-press.x,event.position.y-press.y)<5) return;
+    press.nonce=startFileDrag(this.groupId,press.id);
+    if (!press.nonce) return;
+    this.ignoreClick=press.id;
+    this.dragTimeout?.cancel();
+    this.dragTimeout=cx.timer.after(19900,()=>this.cancelTabPress(press));
+  }
+
+  cancelTabPress(press) {
+    if (!press || press!==this.tabPress) return;
+    this.tabPress=null;
+    const current=fileDrag();
+    if (current?.stage==="drag" && current.nonce===press.nonce) updateFileDrag(current,null);
+  }
+
+  tabDropZone(t,drag) {
+    const zone=(id,label,side)=>h_flex().id("file-drop-"+id)
+      .flex_1().min_w(0).min_h(0).items_center().justify_center().rounded(6)
+      .border(1).border_color(t.border).bg("#17203388").text_color(t.foreground)
+      .hover(s=>s.bg("#2563eb99").border_color(t.accent)).text_size(12)
+      .on_mouse_up("left",(_e,cx)=>{
+        cx.stop_propagation();
+        if (!side && drag.from===this.groupId) updateFileDrag(drag,null);
+        else dropFileTab(drag,this.groupId,null,side);
+      }).child(div().truncate().px(4).py(3).bg(t.raised).rounded(4).child(label));
+    return v_flex().absolute().top(0).left(0).size_full().gap(2).p(3)
+      .child(zone("up","↑ Split","up"))
+      .child(h_flex().w_full().flex_1().min_h(0).gap(2)
+        .child(zone("left","← Split","left"))
+        .child(zone("middle",drag.from===this.groupId?"Cancel":"Move here"))
+        .child(zone("right","Split →","right")))
+      .child(zone("down","↓ Split","down"));
+  }
+
   renderDocument(cx) {
     const t=theme();
     const group=this.groupId && groupState(this.groupId);
     const active=group?.docs.find(doc=>doc.id===group.active);
+    const drag=checking() ? null : fileDrag();
+    this.watchTabMove(drag,group,cx);
     const closed=[...(this.openViews?.keys() || [])].some(id=>!group?.docs.some(doc=>doc.id===id));
     if (!checking() && !this.mountPending && (!group?.pane || this.draftPane!==group.pane ||
         closed || (active?.id ?? null)!==this.pageId)) {
@@ -149,24 +316,55 @@ export class DocumentView extends View {
       else choosePage(this.groupId,doc.id);
     };
     const strip=h_flex().id("pane-file-tabs").w_full().h(32).flex_none().items_center().gap(2)
-      .px(4).bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scroll().track_scroll(this.tabScroll);
+      .px(4).bg(t.chrome).border_b(1).border_color(t.border).overflow_x_scroll().track_scroll(this.tabScroll)
+      .on_mouse_up("left",(_e,ctx)=>{
+        const current=fileDrag();
+        if (current?.stage==="drag") { ctx.stop_propagation();dropFileTab(current,this.groupId); }
+      });
     if (this.tabFocus) strip.track_focus(this.tabFocus);
-    for (const doc of group?.docs || []) {
+    for (const [index,doc] of (group?.docs || []).entries()) {
       const selected=doc.id===group.active;
       strip.child(h_flex().id("file-tab-"+doc.id).h(27).flex_none().max_w(210).px(7).gap(5).rounded(4)
         .items_center().cursor_pointer().bg(selected?t.selected:t.chrome).text_color(selected?t.foreground:t.muted)
-        .tooltip(doc.source).on_click((_e,c)=>select(doc,false,c))
+        .tooltip(doc.source)
+        .when(drag?.stage==="drag",el=>el.border(1).border_color(drag.id===doc.id?t.accent:t.border)
+          .hover(s=>s.border_color(t.accent).bg(t.hover)))
+        .on_mouse_down("left",(e,ctx)=>{
+          this.ignoreClick=null;
+          this.tabPress={id:doc.id,x:e.position.x,y:e.position.y};
+          ctx.notify();
+        })
+        .on_mouse_up("left",(e,ctx)=>{
+          const current=fileDrag();
+          if (current?.stage!=="drag") return;
+          ctx.stop_propagation();
+          const after=e.local_position && e.bounds && e.local_position.x>=e.bounds.width/2;
+          dropFileTab(current,this.groupId,after?group.docs[index+1]?.id:doc.id);
+        })
+        .on_click((_e,c)=>{if (this.ignoreClick!==doc.id) select(doc,false,c);})
         .child(div().min_w(0).truncate().text_size(12).child(doc.name))
         .child(div().id("close-file-tab-"+doc.id).w(17).h(19).flex().items_center().justify_center().rounded(3)
-          .hover(el=>el.bg(t.hover)).tooltip("Close file").on_click((_e,c)=>select(doc,true,c)).child("×")));
+          .hover(el=>el.bg(t.hover)).tooltip("Close file").on_mouse_down("left",(_e,c)=>c.stop_propagation())
+          .on_click((_e,c)=>select(doc,true,c)).child("×")));
     }
-    return v_flex().id("document-group").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+    const view=v_flex().id("document-group").size_full().min_h(0).bg(t.background).text_color(t.foreground);
+    if (typeof view.on_window_mouse_move==="function" && typeof view.on_window_mouse_up==="function") {
+      if (this.tabPress) view.on_window_mouse_move((e,c)=>this.tabPointerMove(e,c,true))
+        .on_window_mouse_up("left",(_e,c)=>{
+          const press=this.tabPress;
+          // Let the receiving pane handle the release before cancelling a missed drop.
+          c.timer.after(80,()=>this.cancelTabPress(press));
+        });
+    } else view.on_mouse_up("left",()=>this.cancelTabPress(this.tabPress));
+    return view.on_mouse_move((e,c)=>this.tabPointerMove(e,c))
+      .on_key_down((e,c)=>{if(e.key==="escape" && this.tabPress){c.stop_propagation();this.cancelTabPress(this.tabPress);}})
       .on_mouse_down("left",()=>{if (group?.pane && focused()?.pane!==group.pane) run("pane.focus",{pane:group.pane});})
-      .child(strip).child(div().flex_1().min_h(0).overflow_hidden()
+      .child(strip).child(div().relative().flex_1().min_h(0).overflow_hidden()
         .when(Boolean(this.page && active?.id===this.pageId),el=>el.child(this.page))
         .when(Boolean(active && active.id===this.pageId && !this.page),el=>el.child(div().p(12).text_color(t.muted)
           .child("Save or discard a draft in another file tab to open this file.")))
-        .when(!active,el=>el.child(div().p(12).text_color(t.muted).child("Open a file from Files"))));
+        .when(!active,el=>el.child(div().p(12).text_color(t.muted).child("Open a file from Files")))
+        .when(drag?.stage==="drag",el=>el.child(this.tabDropZone(t,drag))));
   }
 
   initPage(p,cx) {
@@ -196,7 +394,15 @@ export class DocumentView extends View {
     this.failed = new Map();
     this.docFocus = cx.focus_handle();
     if (checking() || !p.source) return;
-    this.checkForChanges(cx);
+    const draft=p.incoming && incomingDrafts.get(p.incoming);
+    if (draft) {
+      this.applyText({text:draft.text,revision:[draft.revision],editToken:draft.editToken},cx);
+      this.editBaseline=draft.baseline;
+      this.editConflict=draft.conflict;
+      this.showSource=draft.showSource;
+      if (draft.selection) this.code.set_selected_range?.(draft.selection);
+      this.syncEditor(cx);
+    } else this.checkForChanges(cx);
     this.changePoll=cx.timer.every(POLL_MS,tick=>{
       if (this.isShown() && appWindow()?.visible!==false) this.checkForChanges(tick);
     });
@@ -330,8 +536,13 @@ export class DocumentView extends View {
       value:displayed,
       syntax:{keyword:t.ansi5,string:t.ansi2,comment:t.dim,function:t.ansi4,type:t.ansi3,number:t.ansi1,constant:t.ansi6}});
     this.textStatus = null;
+    if (firstOpen) {
+      this.showSource=this.pendingPosition?.showSource ?? Boolean(editable && this.markdown);
+      const range=this.pendingPosition?.selection;
+      if (range && range.start>=0 && range.end<=displayed.length) this.code.set_selected_range?.(range);
+      this.pendingPosition=null;
+    }
     if (!editable) return;
-    if (firstOpen && this.markdown) this.showSource=true;
     this.editToken=editToken;
     this.editBaseline=this.code.value();
     this.editFocus ??= cx.focus_handle();
@@ -746,6 +957,7 @@ export class DocumentView extends View {
     this.failed = new Map();
     this.selection = null;
     this.scroll.y = index || fraction > 0 ? restorePosition(this.flow(),index,fraction) : 0;
+    if (this.pendingPosition?.x) this.scroll.x=Math.min(this.flow().maxX,this.pendingPosition.x);
     this.pendingPosition = null;
     this.queuePages(task);
   }
@@ -869,7 +1081,7 @@ export class DocumentView extends View {
     if (this.viewerPane && this.sizes.length) {
       this.savePositionTimer?.cancel();
       this.savePositionTimer=cx.timer.after(120,()=>{
-        if(this.viewerTab)saveDocumentPosition(this.viewerTab,this.viewerPane,this.documentId,{anchor:this.anchor(),zoom:this.zoom});
+        if(this.viewerTab)saveDocumentPosition(this.viewerTab,this.viewerPane,this.documentId,{anchor:this.anchor(),zoom:this.zoom,x:this.scroll.x});
       });
     }
     cx.notify();
@@ -1113,16 +1325,20 @@ export class DocumentView extends View {
     const notes=this.notes, ready=this.notesReady(), items=ready?notes.all():[];
     const confirmation=this.noteConfirmation;
     const canClear=this.canClearNotes() && items.length>0;
-    const listHeight=Math.min(160,Math.floor(this.height/(Number(settings().zoom)||1)*.24));
-    const panel=v_flex().id("annotation-list").w_full().flex_none().min_h(0)
-      .border_b(1).border_color(t.border).bg(t.surface);
-    const list=v_flex().id("annotation-rows").w_full().min_h(0).max_h(listHeight).overflow_y_scrollbar().p(5).gap(3);
-    if (!items.length) list.child(div().p(8).text_color(t.muted).child(ready?"저장된 주석이 없습니다.":this.notesStatus()));
+    const paneHeight=this.height/(Number(settings().zoom)||1);
+    const contentHeight=44+Math.max(1,items.length)*56+(confirmation?32:0);
+    const panelHeight=Math.max(1,Math.min(200,contentHeight,Math.floor(paneHeight*.48)));
+    // A definite height gives GPUI a scroll viewport even when the native pane is small.
+    const panel=v_flex().id("annotation-list").w_full().h(panelHeight).flex_none().flex_shrink(1).min_h(0)
+      .overflow_hidden().border_b(1).border_color(t.border).bg(t.surface);
+    const list=v_flex().id("annotation-rows").w_full().flex_1().min_h(0).overflow_y_scrollbar();
+    const rows=v_flex().w_full().flex_none().p(5).gap(3);
+    if (!items.length) rows.child(div().p(8).text_color(t.muted).child(ready?"저장된 주석이 없습니다.":this.notesStatus()));
     for (const note of items) {
       const label=typeof note.page==="number" ? (note.page+1)+"쪽" : String(note.page || "HTML").split(/[?#]/)[0].split(/[\\/]/).pop();
       const text=String(note.text ?? "");
       const selected=notes.draft?.id===note.id;
-      list.child(h_flex().w_full().flex_none().items_center().rounded(5).bg(selected?t.selected:t.surface)
+      rows.child(h_flex().w_full().flex_none().items_center().rounded(5).bg(selected?t.selected:t.surface)
         .child(v_flex().id("annotation-row-"+note.id).flex_1().min_w(0).p(8).gap(4).cursor_pointer()
           .hover(el=>el.bg(t.hover)).tooltip(text).on_click((_e,cx)=>this.openNote(note,cx))
           .child(div().text_size(11).text_color(t.muted).truncate().child("#"+note.number+" · "+label))
@@ -1131,7 +1347,7 @@ export class DocumentView extends View {
           if (this.notesReady() && this.canLeaveNote()) notes.removeNote(note,cx);
         },notes.saving).flex_none().text_size(12).tooltip("주석 #"+note.number+" 삭제")));
     }
-    return panel.child(h_flex().flex_none().flex_wrap().min_h(32).items_center().px(7).gap(3)
+    return panel.child(list.child(h_flex().flex_none().flex_wrap().min_h(32).items_center().px(7).gap(3)
       .child(div().flex_1().flex_basis(58).min_w(0).truncate().font_semibold().child("주석 "+items.length+"개"))
       .when(!confirmation,row=>row
         .child(this.button("annotation-add","+ 추가",cx=>{
@@ -1160,7 +1376,7 @@ export class DocumentView extends View {
           this.noteConfirmation=null;
           cx.notify();
         }).flex_none())))
-      .child(list);
+      .child(rows));
   }
 
   noteToolbar(t) {
@@ -1239,11 +1455,11 @@ export class DocumentView extends View {
         .when(isPdf && !compact,el=>el.child(this.button("pdf-copy","Copy text",cx=>this.copyDocumentText(cx),!this.selection)))
         )
       .when(this.annotating && !this.showSource,el=>el.child(this.noteToolbar(t)))
+      .when(this.annotating && this.listOpen && !this.showSource,el=>el.child(this.notePanel(t)))
       .when(Boolean(this.editToken),el=>el.child(this.editToolbar(t)))
       .when(this.editableType && Boolean(this.code) && !this.editToken,el=>el.child(div().id("document-edit-status")
         .px(8).py(4).text_color(t.muted).child("Read only")))
       .when(Boolean(this.notes?.detachedText),el=>el.child(this.noteRecovery(t)))
-      .when(this.annotating && this.listOpen && !this.showSource,el=>el.child(this.notePanel(t)))
       .when(hasHtml && !this.showSource,el=>el.child(this.htmlPreview(cx,t)))
       .when(!isPdf && this.markdown && !this.showSource,el=>el.child(v_flex().id("markdown-preview").flex_1().min_h(0)
         .overflow_y_scrollbar().px(18).py(12).gap(8).children(this.markdown.map((block,i)=>
@@ -1279,7 +1495,10 @@ export class DocumentView extends View {
 // Each retained page owns its timers, editor and bitmaps. Hidden pages skip
 // polling and are released on close or when evicted from the pane's four recent views.
 class GroupPage extends DocumentView {
-  init(p,cx) { this.initPage(p,cx); }
+  init(p,cx) {
+    this.initPage(p,cx);
+    retainedPages.get(this.editorGroup)?.set(this.documentId,this);
+  }
   update(p) {
     if (p?.pane && !this.closing) {
       const pin=editorPins.get(this.editorGroup)?.get(this.documentId);
@@ -1291,6 +1510,7 @@ class GroupPage extends DocumentView {
       if (protectedDraft) setDocumentDraft(p.pane,this.documentId,true);
     }
     if (!p?.closing) return;
+    retainedPages.get(this.editorGroup)?.delete(this.documentId);
     this.closing=true;
     this.pinEditor(null);
     this.code?.release();

@@ -1260,9 +1260,10 @@ def remove_edit_drop(folder):
 
 
 def edit_request(client, request):
+    action = request['action']
     temp = Path(tempfile.gettempdir()).resolve()
     try:
-        if request['action'] == 'edit-prepare':
+        if action == 'edit-prepare':
             # Only a crash between delivery and consumption can leave a handoff.
             for old in temp.glob('herdr-edit-*'):
                 with suppress(OSError):
@@ -1276,7 +1277,7 @@ def edit_request(client, request):
         if not isinstance(ticket, str) or not re.fullmatch('[a-f0-9]{32}', ticket):
             raise ValueError('Invalid ticket')
         folder = temp/('herdr-edit-'+ticket)
-        if request['action'] == 'edit-discard':
+        if action == 'edit-discard':
             with suppress(FileNotFoundError):
                 remove_edit_drop(folder)
             return {}
@@ -1296,6 +1297,14 @@ def edit_request(client, request):
         if len(raw)>2*1024*1024:
             raise Failure('edit_limit','File too large.')
         data = json.loads(raw)
+        if not isinstance(data,dict):
+            raise ValueError('Invalid editor handoff')
+        if action == 'edit-take':
+            if data.get('kind')!='tab-draft' or not isinstance(data.get('data'),dict):
+                raise ValueError('Invalid tab draft')
+            return {'data':data['data']}
+        if 'kind' in data:
+            raise ValueError('Invalid save handoff')
         if not isinstance(data['text'],str) or not isinstance(data['editToken'],str):
             raise ValueError('Invalid editor handoff')
         if len(data['text'].encode('utf8'))>256*1024:
@@ -1307,6 +1316,8 @@ def edit_request(client, request):
             raise Failure('edit_conflict','The file changed. Your edits are still open.') from None
         if isinstance(exc,Failure) and exc.code=='edit_limit':
             raise Failure('edit_limit','File too large.') from None
+        if action == 'edit-take':
+            raise Failure('edit_failed','Could not retrieve the tab draft.') from None
         raise Failure('edit_failed','Could not save the file. Check the file before retrying.') from None
 
 
@@ -1345,7 +1356,7 @@ def main():
         if action=='revision':
             result=client.request('revision',path=q['source']) if q.get('on') else {'revision':list(file_revision(Path(q['source'])))}
             result['revision']=[str(number) for number in result['revision']]
-        elif action in ('edit-prepare','edit-discard','save-text'):
+        elif action in ('edit-prepare','edit-discard','edit-take','save-text'):
             result=edit_request(client,q)
         elif action=='annotation-store':
             result=note_location(root,client,q)

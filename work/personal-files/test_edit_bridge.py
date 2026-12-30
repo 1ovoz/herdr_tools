@@ -74,3 +74,50 @@ class EditorBridge(unittest.TestCase):
         self.request('edit-discard', ticket=ready['ticket'])
         self.assertFalse(draft.parent.exists())
         self.assertEqual(sentinel.read_text(), 'unrelated')
+
+    def test_take_returns_tab_draft_once_without_contacting_host(self):
+        data = dict(nonce='panel-transfer', id='tab', source='/workspace/.env', on='lab',
+                    text='FAKE=한글', baseline='FAKE=base', editToken='private-token',
+                    revision='["1"]', conflict=True, showSource=True)
+        ready = self.request('edit-prepare')
+        body = Path(ready['path'])
+        body.write_text(json.dumps(dict(kind='tab-draft', data=data)), encoding='utf8')
+        with patch.object(bridge.RemoteClient, 'request', side_effect=AssertionError('Unexpected host request')):
+            self.assertEqual(self.request('edit-take', ticket=ready['ticket'])['data'], data)
+            with self.assertRaises(bridge.Failure) as error:
+                self.request('edit-take', ticket=ready['ticket'])
+        self.assertEqual(error.exception.code, 'edit_failed')
+        self.assertFalse(body.parent.exists())
+
+    def test_take_rejects_invalid_ticket_and_save_bodies(self):
+        with self.assertRaises(bridge.Failure) as error:
+            self.request('edit-take', ticket='../')
+        self.assertEqual(error.exception.code, 'edit_failed')
+        ready = self.request('edit-prepare')
+        body = Path(ready['path'])
+        body.write_text('{"text":"FAKE=secret","editToken":"save-token"}', encoding='utf8')
+        with self.assertRaises(bridge.Failure) as error:
+            self.request('edit-take', ticket=ready['ticket'])
+        self.assertEqual(error.exception.code, 'edit_failed')
+        self.assertNotIn('FAKE=secret', str(error.exception))
+        self.assertFalse(body.parent.exists())
+
+    def test_save_rejects_tagged_draft_even_with_save_fields(self):
+        ready = self.request('edit-prepare')
+        body = Path(ready['path'])
+        body.write_text('{"kind":"tab-draft","data":{},"text":"FAKE=secret","editToken":"save-token"}', encoding='utf8')
+        with patch.object(bridge.RemoteClient, 'request', return_value={'revision':[1], 'editToken':'new'}) as host, \
+             self.assertRaises(bridge.Failure) as error:
+            self.request('save-text', source='/workspace/.env', ticket=ready['ticket'])
+        host.assert_not_called()
+        self.assertEqual(error.exception.code, 'edit_failed')
+        self.assertFalse(body.parent.exists())
+
+    def test_take_enforces_the_two_mib_byte_limit_and_cleans_up(self):
+        ready = self.request('edit-prepare')
+        body = Path(ready['path'])
+        body.write_bytes(b'{"kind":"tab-draft","data":{}}' + b' ' * (2 * 1024 * 1024))
+        with self.assertRaises(bridge.Failure) as error:
+            self.request('edit-take', ticket=ready['ticket'])
+        self.assertEqual(error.exception.code, 'edit_limit')
+        self.assertFalse(body.parent.exists())

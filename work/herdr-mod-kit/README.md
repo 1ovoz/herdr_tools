@@ -1,6 +1,6 @@
-# Herdr Mod Kit · Windows x64 v2.0.0
+# Herdr Mod Kit · Windows x64 v2.0.1
 
-Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v2.0.0입니다.
+Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전송, 문서 뷰어, 탭 관리를 함께 설치하거나 골라서 사용할 수 있습니다. 배포 파일명과 설치 버전은 v2.0.1입니다.
 
 ## Usage 표시 설정
 
@@ -12,11 +12,11 @@ Windows x64용 Herdr 데스크톱 모드입니다. 사용량 표시, 파일 전�
 
 ## 기존 설치 업데이트
 
-Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v2.0.0 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
+Sheet 하단의 Usage·알림 줄이 왼쪽 머신 선택 줄보다 위로 올라와 있으면 갱신된 v2.0.1 ZIP으로 재설치하세요. 기본 하단바 높이는 양쪽 모두 32px입니다.
 
-Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v2.0.0 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
+Sheet 레이아웃에서 `tabs_structure_changed: default layout needs one Tabs block`으로 설치가 중단됐다면 갱신된 v2.0.1 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 다시 실행하세요. 기본 `layouts/main.json`은 수정할 필요가 없습니다.
 
-기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v2.0.0 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
+기존 설치에서 `unexpected_file: mods\herdr-kit-version/gpui-kit.d.ts`가 표시되면 v2.0.1 ZIP을 새 폴더에 풀고 `Install-Windows.cmd`를 실행하세요. 설치기는 모드 폴더의 편집기용 파일을 그대로 보존합니다.
 
 ## 새 Windows PC에 설치하기
 
@@ -30,7 +30,7 @@ py -3 -X utf8 .\kit.py install --usage-machine my-server --activate
 
 `py`가 없는 PC에서는 `python`을 사용합니다. Windows에 Codex·Claude Code를 직접 로그인해 사용하는 경우 `--usage-machine local`을 지정할 수 있습니다. 원격 조회는 해당 머신의 `python3` 및 두 CLI의 구독 로그인 파일이 필요합니다. Fable은 계정에서 별도 한도를 제공하는 경우에 표시됩니다. 로그인 파일이나 원격 연결 정보는 ZIP에 들어 있지 않습니다.
 
-업데이트가 적용되면 하단바 오른쪽에 `mod 2.0.0`이 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
+업데이트가 적용되면 하단바 오른쪽에 `mod 2.0.1`이 보입니다. 사용량 막대를 눌러 **Sources**를 열고, Codex, Claude Code, Antigravity가 읽을 머신을 각각 고르세요. 예를 들어 Codex는 **local**, Claude Code는 기존 Herdr 머신 **lab**을 선택할 수 있습니다. **Install default**는 설치 당시 공통 대상을 사용합니다. Antigravity는 조회할 머신에 설치한 `agy`에 로그인하면 Gemini와 Claude & GPT 그룹별로 5시간·주간 한도를 표시합니다. 하단바에서 각 사용률 옆에 초기화까지 남은 시간이 표시됩니다. 초기화 시각을 제공하지 않는 한도는 —, 초기화 시각이 지나 다음 조회를 기다리는 한도는 Due로 표시합니다.
 
 ## 기능
 

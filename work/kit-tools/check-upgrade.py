@@ -151,7 +151,7 @@ def main():
             old_spaces=next(node for node in nodes(prior_layout) if node.get('id')=='spaces')
             old_spaces['content']['mod']='herdr-kit-spaces'
             migrate_usage=(old['version'] in ('1.9.4','1.9.5')
-                           and new['version'] in ('1.9.6','1.9.7','1.9.8','1.9.9','2.0.0')
+                           and new['version'] in ('1.9.6','1.9.7','1.9.8','1.9.9','2.0.0','2.0.1')
                            and 'usage' in new['features'])
             for node in nodes(prior_layout):
                 if migrate_usage:

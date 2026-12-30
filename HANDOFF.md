@@ -1,4 +1,8 @@
-# Herdr Mod Kit 개발 인계 · v2.0.0
+# Herdr Mod Kit 개발 인계 · v2.0.1
+
+Mac과 Windows가 파일 탭과 주석 목록의 코드를 공유합니다. 같은 작업 공간의 문서 선택과 탭 이동은 `work/personal-files/document-drag.js`, 패널별 뷰와 주석 목록은 `document-view.js`에서 처리합니다. 패널 간 텍스트 초안은 임시 파일을 한 번 읽어 복원하고, 대상에서 복원을 확인한 후 원본 탭을 정리합니다. 탭 이동은 파일 저장을 대신하지 않습니다.
+
+## v2.0.0
 
 Windows x64와 macOS Apple Silicon에 Files 텍스트 편집기, 세션별 알림 정리, 탭과 폴더 재방문 개선을 함께 적용했습니다. [설치 파일과 사용법](README.md)은 두 플랫폼에 공통입니다.
 

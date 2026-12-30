@@ -16,7 +16,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '2.0.0'
+VERSION = '2.0.1'
 # The macOS staging step sets the target in its isolated copy.
 PACKAGE_TARGET = 'windows-x64'
 FEATURES = ('usage', 'transfer', 'pdf', 'tabs')
@@ -749,7 +749,7 @@ def install_locked(options, home, app, core):
     layout_modified=layout_previous is not None and (layout_previous!=saved_layout_hash or old_customized)
     previous_version=state.get('version')
     # These releases share the same editable layout. Keep future formats opt-in.
-    compatible_versions=('1.9.4','1.9.5','1.9.6','1.9.7','1.9.8','1.9.9','2.0.0')
+    compatible_versions=('1.9.4','1.9.5','1.9.6','1.9.7','1.9.8','1.9.9','2.0.0','2.0.1')
     compatible_layout_upgrade=(previous_version in compatible_versions and VERSION in compatible_versions
                                and compatible_versions.index(previous_version)<compatible_versions.index(VERSION))
     migrate_layout=(layout_modified and (previous_version==VERSION or compatible_layout_upgrade)

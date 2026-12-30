@@ -86,11 +86,16 @@ export function attachGroup(p, pane) {
   if (!id) return null;
   let group = groupState(id);
   if (!group) {
-    const seed = p.source ? {...fileDocument(p.source,p.on),...p,id:p.id || jobId()} : null;
+    const {opening,...document}=p;
+    const seed = p.source ? {...fileDocument(p.source,p.on),...document,id:p.id || jobId()} : null;
     group = {docs:seed?[seed]:[],active:seed?.id ?? null,anchorPane:p.anchorPane,
       tab:p.anchorTab,created:Date.now()};
+    if (opening) group.opening=opening;
   } else if (!pane || group.pane === pane.pane && group.tab === pane.tab) return id;
-  if (pane) group = {...group,pane:pane.pane,tab:pane.tab};
+  if (pane) {
+    const {opening,...attached}=group;
+    group = {...attached,pane:pane.pane,tab:pane.tab};
+  }
   writeGroup(id,group);
   publishActive(group);
   return id;
@@ -119,9 +124,12 @@ export function closePage(id,page) {
 }
 
 export function groupPaneFor(p) {
-  const all=groups(), list=panes().filter(entry=>entry.mod==="personal-files");
-  const known=all[p.groupId || p.id]?.pane || documentPane(p.id);
+  const all=groups(), group=all[p.groupId || p.id];
+  const list=panes().filter(entry=>entry.mod==="personal-files");
+  const known=group?.pane || documentPane(p.id);
   if (known) return list.find(entry=>entry.pane===known);
+  const opening=group?.opening || p.opening;
+  if (opening) return openingPane(opening);
   // Old link-created tabs may have no document id. Prefer their persisted pane registration.
   const old=shared(DOCUMENTS_AT_PANE) || {};
   const matching=list.find(entry=>old[entry.pane] && sameFile(old[entry.pane],p) &&
@@ -131,7 +139,18 @@ export function groupPaneFor(p) {
   return list.find(entry=>entry.pane===current?.pane && !Object.values(all).some(g=>g.pane===entry.pane));
 }
 
-export function routeDocument(doc,spaceId,tabId,paneId) {
+function openingPane(opening) {
+  const space=spaces().find(s=>s.id===opening.space);
+  const tabs=space?.tabs.filter(t=>opening.tab ? t.id===opening.tab :
+    !opening.before.includes(t.id) && t.name===opening.name);
+  if (!tabs?.length) return undefined;
+  const attached=new Set(Object.values(groups()).map(group=>group.pane));
+  const candidates=panes().filter(p=>p.mod==="personal-files" && !attached.has(p.pane) &&
+    tabs.some(t=>t.id===p.tab) && (!opening.tab || !opening.before.includes(p.pane)));
+  return candidates.length===1 ? candidates[0] : undefined;
+}
+
+export function routeDocument(doc,spaceId,tabId,paneId,{reuseWorkspace=false}={}) {
   const space=spaces().find(s=>s.id===spaceId);
   if (!space || !doc?.source) return false;
   const tabs=new Set(space.tabs.map(t=>t.id));
@@ -149,8 +168,9 @@ export function routeDocument(doc,spaceId,tabId,paneId) {
     run("pane.focus",{pane:p.pane});
   }
   const old=shared(DOCUMENTS_AT_PANE) || {};
-  for (const p of [owner,...live]) {
-    if (!p || p.mod!=="personal-files") continue;
+  const documents=live.filter(p=>p.mod==="personal-files" && p.pane!==owner?.pane);
+  if (owner?.mod==="personal-files") documents.unshift(owner);
+  for (const p of documents) {
     const entry=assigned(p);
     const hit=entry?.[1].docs.find(item=>sameFile(item,doc));
     if (hit || !entry && sameFile(old[p.pane],doc)) {
@@ -159,33 +179,69 @@ export function routeDocument(doc,spaceId,tabId,paneId) {
       return true;
     }
   }
-  let id=owner?.mod==="personal-files" ? assigned(owner)?.[0] : null;
-  if (!id && owner?.mod==="personal-files" && old[owner.pane])
-    id=attachGroup(old[owner.pane],owner);
-  if (!id && owner) id=all.find(([,g])=>g.tab===tab && g.anchorPane===owner.pane &&
-    (g.pane ? live.some(p=>p.pane===g.pane && p.mod==="personal-files") : Date.now()-g.created<3000))?.[0];
+  const now=Date.now();
+  const pending=all.filter(([,g])=>{
+    if (g.pane) return false;
+    const recent=now-g.created<10000;
+    const opening=g.opening;
+    if (!opening) return recent && tabs.has(g.tab);
+    return opening.space===space.id && (!opening.tab || tabs.has(opening.tab)) &&
+      (recent || Boolean(openingPane(opening)));
+  });
+  function focusPending(id,group) {
+    const pane=group.opening && openingPane(group.opening);
+    if (pane) {
+      attachGroup({groupId:id},pane);
+      focus(pane);
+    }
+  }
+  for (const [id,group] of pending) {
+    const hit=group.docs.find(item=>sameFile(item,doc));
+    if (hit) {
+      choosePage(id,hit.id);
+      focusPending(id,group);
+      return true;
+    }
+  }
+
+  const reusable=p=>assigned(p) || old[p.pane];
+  const target=reuseWorkspace ? documents.find(p=>p.tab===tab && reusable(p)) || documents.find(reusable) :
+    owner?.mod==="personal-files" ? owner : undefined;
+  let id=target && (assigned(target)?.[0] || (old[target.pane] && attachGroup(old[target.pane],target)));
+  if (!id && owner && !reuseWorkspace) id=all.find(([,g])=>g.tab===tab && g.anchorPane===owner.pane &&
+    documents.some(p=>p.pane===g.pane))?.[0];
+  if (!id) id=pending.find(([,g])=>reuseWorkspace || g.anchorPane===owner?.pane && g.tab===tab)?.[0];
   const page={...doc,id:jobId()};
   if (id) {
     const group=groupState(id);
-    const pending=group.docs.find(item=>sameFile(item,doc));
-    if (pending) { choosePage(id,pending.id); return true; }
     const next={...group,docs:[...group.docs,page],active:page.id};
     writeGroup(id,next);
     publishActive(next);
     if (next.pane) focus(next);
+    else focusPending(id,next);
     return true;
   }
   id=jobId();
-  const p={...page,groupId:id,anchorPane:owner?.pane,anchorTab:tab};
-  if (owner) {
-    run("pane.split",{pane:owner.pane,direction:"right",mod:"personal-files",props:p});
-  } else {
-    run("tab.new",{space:space.id,name:doc.name,mod:"personal-files",props:p});
+  const opening={space:space.id,tab:owner?.tab,name:doc.name,
+    before:owner ? live.filter(p=>p.tab===tab).map(p=>p.pane) : [...tabs]};
+  const p={...page,groupId:id,anchorPane:owner?.pane,anchorTab:tab,opening};
+  // The document view can mount within run() or after a later layout update.
+  attachGroup(p);
+  try {
+    if (owner) run("pane.split",{pane:owner.pane,direction:"right",mod:"personal-files",props:p});
+    else run("tab.new",{space:space.id,name:doc.name,mod:"personal-files",props:p});
+  } catch (error) {
+    const current={...groups()};
+    if (!current[id]?.pane) {
+      delete current[id];
+      setShared(GROUPS,current);
+    }
+    throw error;
   }
-  const before=new Set(live.map(item=>item.pane));
-  const created=panes().find(item=>!before.has(item.pane) && item.mod==="personal-files" &&
-    (owner ? item.tab===tab : spaces().find(s=>s.id===space.id)?.tabs.some(t=>t.id===item.tab)));
-  attachGroup(p,created);
+  if (!groupState(id)?.pane) {
+    const created=openingPane(opening);
+    if (created) attachGroup(p,created);
+  }
   return true;
 }
 
@@ -240,7 +296,9 @@ async function newDocumentTab(doc,space,anchorTab,cx) {
 
 export function openDocument(doc,cx,paneId) {
   const space=spaces().find(s=>s.active);
-  if (space) routeDocument(doc,space.id,focused()?.tab,paneId || focused()?.pane);
+  const current=focused();
+  if (space) return routeDocument(doc,space.id,current?.tab,paneId || current?.pane,{reuseWorkspace:true});
+  return false;
 }
 
 export async function liftPane(paneId,cx) {
@@ -321,5 +379,102 @@ export async function splitDocument(doc,side,cx) {
     closeMovedDocument(remaining[0].pane,doc,()=>run("tab.close",{id:doc.tab,confirmed:true}));
   }
   run("pane.focus",{pane:created.pane});
+  return true;
+}
+
+// The drag crosses separate pane runtimes. Only identifiers and the one-use
+// handoff ticket travel through Herdr. Never publish editor contents here.
+const FILE_DRAG="personal-files.file-tab-drag";
+export function fileDrag() {
+  const drag=shared(FILE_DRAG);
+  return drag && Date.now()<drag.expires ? drag : null;
+}
+
+export function startFileDrag(from,id) {
+  const source=groupState(from);
+  if (!source?.pane || !source.docs.some(item=>item.id===id)) return;
+  const current=fileDrag();
+  if (current && current.stage!=="drag") return;
+  const drag={nonce:jobId(),from,id,stage:"drag",expires:Date.now()+20000};
+  setShared(FILE_DRAG,drag);
+  return drag.nonce;
+}
+
+export function updateFileDrag(drag,next) {
+  const previous=shared(FILE_DRAG);
+  if (!drag || previous?.nonce!==drag.nonce || previous.stage!==drag.stage) return false;
+  setShared(FILE_DRAG,next ? {...drag,...next,expires:Date.now()+15000} : null);
+  return true;
+}
+
+export function dropFileTab(drag,to,before,side) {
+  const source=groupState(drag.from), target=groupState(to);
+  if (!source?.pane || !target?.pane || target.tab!==source.tab || drag.stage!=="drag") return;
+  if (drag.from===to && !side) {
+    if (!updateFileDrag(drag,null)) return;
+    const item=source.docs.find(doc=>doc.id===drag.id);
+    if (!item || drag.id===before) return;
+    const docs=source.docs.filter(doc=>doc!==item);
+    const index=before ? docs.findIndex(doc=>doc.id===before) : docs.length;
+    if (index<0) return;
+    docs.splice(index,0,item);
+    writeGroup(to,{...source,docs});
+    return;
+  }
+  updateFileDrag(drag,{to,before,side,stage:"request"});
+}
+
+export function movingDocument(drag) {
+  const all=groups(), from=all[drag.from], to=all[drag.to];
+  const item=from?.docs.find(doc=>doc.id===drag.id);
+  if (!item || !to || from.tab!==to.tab || focused()?.tab!==from.tab) return;
+  const live=panes().filter(p=>p.tab===from.tab && p.mod==="personal-files");
+  if (![from,to].every(g=>live.some(p=>p.pane===g.pane))) return;
+  if (drag.from!==drag.to && to.docs.some(doc=>sameFile(doc,item))) return;
+  return {all,from,to,item};
+}
+
+export async function splitFileTarget(drag,cx) {
+  const state=movingDocument(drag);
+  if (!state || !["left","right","up","down"].includes(drag.side)) return;
+  const anchor=state.to.pane;
+  const before=new Set(panes().map(p=>p.pane));
+  const groupId=jobId();
+  const p={mode:"group",groupId,anchorTab:state.to.tab,transfer:state.item.transfer};
+  const direction=["up","down"].includes(drag.side)?"down":"right";
+  run("pane.split",{pane:anchor,direction,mod:"personal-files",props:p});
+  for (let i=0;i<120;i++) {
+    if (fileDrag()?.nonce!==drag.nonce) return;
+    const added=panes().filter(row=>row.tab===state.to.tab && row.mod==="personal-files" && !before.has(row.pane));
+    const pane=added.find(row=>row.pane===groupState(groupId)?.pane) || (added.length===1 && added[0]);
+    if (pane) {
+      if (Object.entries(groups()).some(([key,g])=>key!==groupId && g.pane===pane.pane)) return;
+      attachGroup(p,pane);
+      if (drag.side==="left" || drag.side==="up") run("pane.swap",{pane:pane.pane,target:anchor});
+      return groupId;
+    }
+    await cx.sleep(50);
+  }
+}
+
+// Write both memberships together. No intermediate frame can lose the tab.
+export function commitFileTab(drag,position) {
+  const state=movingDocument(drag);
+  if (!state || drag.from===drag.to || fileDrag()?.nonce!==drag.nonce) return false;
+  const {all,from,to,item}=state;
+  const docs=[...to.docs], index=drag.before ? docs.findIndex(doc=>doc.id===drag.before) : docs.length;
+  if (index<0) return false;
+  const rest=from.docs.filter(doc=>doc!==item);
+  const active=from.active!==item.id ? from.active : rest[Math.min(rest.length-1,from.docs.indexOf(item))]?.id ?? null;
+  const old={...from,docs:rest,active};
+  docs.splice(index,0,{...item,groupId:drag.to,position:position || item.position});
+  const next={...to,docs,active:item.id};
+  setShared(GROUPS,{...all,[drag.from]:old,[drag.to]:next});
+  publishActive(old);
+  publishActive(next);
+  updateFileDrag(drag,null);
+  run("pane.focus",{pane:to.pane});
+  if (!rest.length && !drag.retainEmpty && !groupState(drag.from)?.docs.length)
+    run("pane.close",{pane:from.pane});
   return true;
 }

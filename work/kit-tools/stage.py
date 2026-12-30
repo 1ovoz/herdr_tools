@@ -181,7 +181,7 @@ actions = adapt(
     read(source / "actions.js"),
     ('"personal-files.changed"', '"herdr-kit-files.changed"'),
     ('/mods/personal-files/', '/data/herdr-mod-kit/helpers/'),
-    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","save-text","edit-prepare","edit-discard","html-preview","html-open","html-play","annotation-store","annotation-clip"].includes(request.action) ? "pdf" : "transfer";
+    ('''  const config = JSON.parse(await readTextFile''', '''  const feature = ["revision","preview","render","image","text","save-text","edit-prepare","edit-discard","edit-take","html-preview","html-open","html-play","annotation-store","annotation-clip"].includes(request.action) ? "pdf" : "transfer";
   try {
     const config = JSON.parse(await readTextFile'''),
     ('''  const result = await exec''', '''    const result = await exec'''),
@@ -205,7 +205,7 @@ bridge = adapt(
     ("Check the personal-files helper.", "Run the PDF diagnostics."),
     ('    parser=argparse.ArgumentParser()', '    global active_log\n    parser=argparse.ArgumentParser()'),
     ("    unfinished=False\n    try:", """    unfinished=False
-    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'save-text', 'edit-prepare', 'edit-discard', 'html-preview', 'html-open', 'html-play','annotation-store','annotation-clip') else 'transfer'
+    feature = 'pdf' if action in ('preview', 'render', 'revision', 'image', 'text', 'save-text', 'edit-prepare', 'edit-discard', 'edit-take', 'html-preview', 'html-open', 'html-play','annotation-store','annotation-clip') else 'transfer'
     active_log = (args.home, feature, action, job)
     log_request = action != 'revision' and (action != 'html-play' or q.get('op') in ('start', 'close'))
     if log_request:

@@ -301,9 +301,9 @@ class Reinstall(unittest.TestCase):
         with patch.object(kit, 'VERSION', '1.9.9'):
             self.check_layout_upgrade(('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8'))
 
-    def test_200_upgrade_preserves_user_layout_settings_and_updates_version_label(self):
-        self.assertEqual(kit.VERSION, '2.0.0')
-        self.check_layout_upgrade(('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8', '1.9.9'))
+    def test_201_upgrade_preserves_user_layout_settings_and_updates_version_label(self):
+        self.assertEqual(kit.VERSION, '2.0.1')
+        self.check_layout_upgrade(('1.9.4', '1.9.5', '1.9.6', '1.9.7', '1.9.8', '1.9.9', '2.0.0'))
 
     def check_layout_upgrade(self, previous_versions):
         self.install(('usage', 'transfer'))

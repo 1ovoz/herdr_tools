@@ -10,7 +10,7 @@ const panels=[{pane:'left',tab:'work',mod},{pane:'right',tab:'work',mod},
   {pane:'shell',tab:'work',terminal:'t1'},{pane:'old-pane',tab:'older',mod}];
 let focus='left',seq=0;
 const api=vm.runInNewContext(source.replace(/^import .*;$/gm,'').replace(/^export /gm,'')+
-  '\n({routeDocument,attachGroup,groupState,choosePage,closePage,saveDocumentPosition,registerDocument})',{
+  '\n({routeDocument,openDocument,attachGroup,groupState,choosePage,closePage,saveDocumentPosition,registerDocument})',{
   jobId:()=>String(++seq),shared:k=>store.get(k),setShared:(k,v)=>store.set(k,v),
   panes:()=>panels,spaces:()=>[{id:'s',active:true,tabs}],focused:()=>({space:'s',tab:tabs.find(t=>t.active).id,pane:focus}),
   run:(name,args)=>{
@@ -63,7 +63,7 @@ function element() {
 }
 const DocumentView=vm.runInNewContext(viewSource.replace(/^import .*;$/gm,'')
   .replace('export default class DocumentView','class DocumentView').replace('export class DocumentView','class DocumentView')
-  +'\nDocumentView',{View:class{},groupState:api.groupState,setDocumentDraft(){},theme:()=>({}),checking:()=>false,
+  +'\nDocumentView',{View:class{},groupState:api.groupState,setDocumentDraft(){},fileDrag:()=>null,theme:()=>({}),checking:()=>false,
     h_flex:element,v_flex:element,div:element});
 const view=new DocumentView();
 Object.assign(view,{groupId:'right',openViews:new Map(),tabScroll:{scroll_to_item(){}}});
@@ -103,6 +103,78 @@ assert.equal(view.openViews.size,4);
 assert.ok(released.includes(a.id));
 assert.ok(api.groupState('right').docs.some(d=>d.id===a.id));
 console.log('Independent pane tabs, path identity, legacy focus and terminal preservation passed');
+
+// A Files open from a terminal prefers a document group in the same tab.
+api.routeDocument(file('/src/5.txt'),'s','work','right');
+calls.length=0;
+api.openDocument(file('/src/4.txt'),{},'shell');
+assert.equal(focus,'right');
+assert.equal(api.groupState('right').docs.find(d=>d.id===api.groupState('right').active).source,'/src/4.txt');
+api.openDocument(file('/src/5.txt','lab'),{},'shell');
+assert.ok(api.groupState('right').docs.some(d=>d.source==='/src/5.txt' && d.on===null));
+assert.ok(api.groupState('left').docs.some(d=>d.source==='/src/5.txt' && d.on==='lab'));
+assert.ok(calls.every(([name])=>name==='pane.focus'));
+
+for (const first of ['pane.split','tab.new']) {
+  const cache=new Map(), actions=[];
+  const work={id:'work',active:true,tabs:first==='pane.split'?[{id:'shell',active:true}]:[]};
+  const other={id:'lab/other',active:false,tabs:[{id:'lab/docs',active:true}]};
+  const remote={pane:'lab/view',tab:'lab/docs',mod};
+  const layout=[remote];
+  if (first==='pane.split') layout.push({pane:'a',tab:'shell',terminal:'a'},
+    {pane:'b',tab:'shell',terminal:'b'});
+  let focusedPane='a', focusedTab=work.tabs[0]?.id, time=0;
+  const drag=vm.runInNewContext(source.replace(/^import .*;$/gm,'').replace(/^export /gm,'')+
+    '\n({openDocument,attachGroup,groupPaneFor,groupState})',{
+    Date:{now:()=>time},shared:key=>cache.get(key),setShared:(key,value)=>cache.set(key,value),jobId:()=>String(++seq),
+    panes:()=>layout,spaces:()=>[work,other],focused:()=>({tab:focusedTab,pane:focusedPane}),
+    run(name,args) {
+      actions.push([name,args]);
+      if (name===first) assert.equal(drag.groupState(args.props.groupId).docs.length,1);
+      if (name==='pane.focus') focusedPane=args.pane;
+      if (name==='tab.select') focusedTab=args.id;
+    },
+  });
+  drag.attachGroup({...file('C:/work/README.md'),id:'remote'},remote);
+  drag.openDocument(file('C:\\Work\\README.md'),{},focusedPane);
+  assert.equal(actions[0][0],first);
+  const props=actions[0][1].props;
+  assert.equal(drag.groupPaneFor(props),undefined);
+  drag.attachGroup(props,undefined);
+  focusedPane='b';
+  drag.openDocument(file('c:/work/./readme.md'),{},focusedPane);
+  drag.openDocument(file('/tmp/queued.md'),{},focusedPane);
+  assert.equal(drag.groupState(props.groupId).docs.length,2);
+
+  const newTab=first==='pane.split'?'shell':'documents';
+  time=4000;
+  drag.openDocument(file('/tmp/queued.md'),{},focusedPane);
+  assert.equal(actions.length,1);
+  if (first==='tab.new') work.tabs.push({id:newTab,name:props.name,active:true});
+  const created={pane:'view',tab:newTab,mod};
+  layout.push(created);
+  time=4000;
+  drag.openDocument(file('/tmp/queued.md'),{},focusedPane);
+  assert.equal(focusedPane,created.pane);
+  assert.equal(drag.groupPaneFor(props),created);
+  drag.attachGroup(props,drag.groupPaneFor(props));
+  assert.equal(drag.groupState(props.groupId).docs.length,2);
+  assert.equal(drag.groupState(props.groupId).pane,created.pane);
+  assert.equal(drag.groupState('remote').docs.length,1);
+
+  // Opening from a later terminal tab selects the existing documents tab.
+  work.tabs[0].active=false;
+  work.tabs.push({id:'later-shell',active:true});
+  layout.push({pane:'later',tab:'later-shell',terminal:'later'});
+  focusedTab='later-shell';
+  focusedPane='later';
+  drag.openDocument(file('/tmp/reused.md'),{},focusedPane);
+  assert.equal(drag.groupState(props.groupId).docs.length,3);
+  assert.equal(focusedTab,newTab);
+  assert.equal(focusedPane,created.pane);
+  assert.equal(actions.filter(([name])=>name==='pane.split'||name==='tab.new').length,1);
+}
+console.log('Files reuse, machine and workspace isolation, and delayed pane registration passed');
 
 for (const move of ['lift','split']) {
   for (const when of ['before','during','none']) {

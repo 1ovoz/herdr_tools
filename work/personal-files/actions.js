@@ -29,6 +29,37 @@ export async function bridge(request) {
   return result;
 }
 
+const EDIT_TICKET = /^[a-f0-9]{32}$/;
+const TAB_DRAFT_LIMIT = 2 * 1024 * 1024;
+
+export async function prepareTabDraft(data) {
+  const body = JSON.stringify({kind:"tab-draft", data});
+  if (body.length > TAB_DRAFT_LIMIT || encodeURIComponent(body).replace(/%[0-9a-f]{2}/gi,"x").length > TAB_DRAFT_LIMIT) {
+    throw new Error("The tab draft is too large to transfer.");
+  }
+  const job = jobId();
+  let ticket;
+  try {
+    const ready = await callHelper({action:"edit-prepare", job});
+    if (!ready.ok || typeof ready.ticket !== "string" || !EDIT_TICKET.test(ready.ticket)) throw new Error();
+    ticket = ready.ticket;
+    await writeTextFile(ready.path, body, null);
+    return ticket;
+  } catch {
+    if (ticket) await callHelper({action:"edit-discard", job, ticket}).catch(()=>{});
+    throw new Error("Could not prepare the tab draft.");
+  }
+}
+
+export async function takeTabDraft(ticket) {
+  if (typeof ticket !== "string" || !EDIT_TICKET.test(ticket)) throw new Error("Invalid tab draft ticket.");
+  const result = await callHelper({action:"edit-take", job:jobId(), ticket});
+  if (!result.ok || !result.data || typeof result.data !== "object" || Array.isArray(result.data)) {
+    throw new Error("Could not retrieve the tab draft.");
+  }
+  return result.data;
+}
+
 async function callHelper(request) {
   const home = appHome();
   const config = JSON.parse(await readTextFile(`${home}/mods/personal-files/runtime.json`));

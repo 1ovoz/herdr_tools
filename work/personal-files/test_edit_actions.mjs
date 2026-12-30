@@ -9,11 +9,17 @@ const context={
   appHome:()=>"/profile", readTextFile:async()=>JSON.stringify({python:"python",hc:"hc"}),
   exec:async (cmd,args)=>{
     assert.ok(!args.join(" ").includes(secret));
+    assert.ok(!args.join(" ").includes("draft-private-token"));
     const req=JSON.parse(args.at(-1));
     assert.ok(!("text" in req) && !("editToken" in req));
     sent.push(req);
     events.push(req.action);
     if(req.action==="edit-prepare")return {code:0,stdout:JSON.stringify({ok:true,path:"/tmp/body",ticket:"f".repeat(32)})};
+    if(req.action==="edit-take"){
+      const data=body?.data;
+      body=undefined;
+      return {code:0,stdout:JSON.stringify(data?{ok:true,data}:{ok:false,code:"edit_failed"})};
+    }
     if(req.action==="save-text" && mode==="stopped") throw new Error("stopped");
     if(req.action==="save-text" && mode==="conflict")return {code:0,stdout:JSON.stringify({ok:false,code:"edit_conflict"})};
     return {code:0,stdout:JSON.stringify({ok:true,revision:["2"],editToken:"next"})};
@@ -46,4 +52,28 @@ for(mode of ["failed","stopped","conflict"]){
   else assert.equal(events.at(-1),"edit-discard");
   assert.equal(changes.length,1);
 }
-console.log("Editor handoff keeps text out of process arguments and shared settings; conflict and cleanup checks passed.");
+const draft={nonce:"target-request",id:"source-tab",source:"/x/.env",on:null,text:secret,
+  baseline:"original",editToken:"draft-private-token",revision:'["2"]',conflict:true,showSource:true};
+mode=undefined;
+events.length=0;
+const ticket=await context.prepareTabDraft(draft);
+assert.equal(ticket,"f".repeat(32));
+assert.deepEqual(body,{kind:"tab-draft",data:draft});
+assert.deepEqual(events,["edit-prepare","write"]);
+assert.deepEqual(JSON.parse(JSON.stringify(await context.takeTabDraft(ticket))),draft);
+assert.deepEqual(events,["edit-prepare","write","edit-take"]);
+assert.deepEqual(Object.keys(sent.at(-1)).sort(),["action","job","ticket"]);
+await assert.rejects(context.takeTabDraft(ticket));
+assert.equal(changes.length,1);
+
+mode="failed";
+events.length=0;
+await assert.rejects(context.prepareTabDraft(draft),err=>!String(err).includes(secret));
+assert.deepEqual(events,["edit-prepare","write","edit-discard"]);
+assert.equal(sent.at(-1).ticket,ticket);
+
+mode=undefined;
+events.length=0;
+await assert.rejects(context.prepareTabDraft({...draft,text:"한".repeat(700000)}));
+assert.deepEqual(events,[]);
+console.log("Editor save and tab draft handoffs keep private values out of argv and shared settings, and clean up failed handoffs.");
